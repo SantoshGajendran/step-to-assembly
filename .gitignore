@@ -1,0 +1,22 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Node / Frontend / Electron
+node_modules/
+frontend/dist/
+desktop/dist/
+
+# Runtime cache & generated outputs
+cache/
+output/
+
+# Environment & OS
+.env
+.env.*
+.DS_Store
+Thumbs.db

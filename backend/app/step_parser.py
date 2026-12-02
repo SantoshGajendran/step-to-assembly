@@ -1,0 +1,426 @@
+"""STEP AP214/AP203 XCAF parser, Part No. normalizer, and BOM builder."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+from OCP.Bnd import Bnd_Box
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepGProp import BRepGProp
+from OCP.GProp import GProp_GProps
+from OCP.IFSelect import IFSelect_RetDone
+from OCP.Interface import Interface_Static
+from OCP.Quantity import Quantity_Color
+from OCP.STEPCAFControl import STEPCAFControl_Reader
+from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
+from OCP.TDataStd import TDataStd_Name
+from OCP.TDF import TDF_Label, TDF_LabelSequence, TDF_Tool
+from OCP.TDocStd import TDocStd_Document
+from OCP.TopAbs import TopAbs_SOLID
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
+from OCP.TopoDS import TopoDS, TopoDS_Shape
+from OCP.XCAFDoc import (
+    XCAFDoc_ColorCurv,
+    XCAFDoc_ColorGen,
+    XCAFDoc_ColorSurf,
+    XCAFDoc_ColorTool,
+    XCAFDoc_DocumentTool,
+)
+
+from .models import AssemblyNode, BomLine, BoundingBox
+
+_PART_CODE_RE = re.compile(r"^[A-Z0-9]+(?:-[A-Z0-9]+)*$")
+
+
+def normalize_part_no(step_name: str) -> str:
+    """Derive clean Part No. from raw STEP node name (matching sample.pdf conventions)."""
+    name = (step_name or "").strip()
+    if not name or name.upper() == "NONE":
+        return ""
+    if "_" in name:
+        prefix, rest = name.split("_", 1)
+        if rest.lower() == "default":
+            return prefix
+        if rest.startswith(prefix):
+            return rest.split()[0]
+        if _PART_CODE_RE.match(prefix) and (" " in rest or any(c.islower() for c in rest)):
+            return prefix
+    return name
+
+
+def _get_label_name(label: TDF_Label) -> str:
+    attr = TDataStd_Name()
+    if label.FindAttribute(TDataStd_Name.GetID_s(), attr):
+        return attr.Get().ToExtString().strip()
+    return ""
+
+
+def _get_label_entry(label: TDF_Label) -> str:
+    s = TCollection_AsciiString()
+    TDF_Tool.Entry_s(label, s)
+    return s.ToCString()
+
+
+def _loc_to_matrix(loc: TopLoc_Location) -> np.ndarray:
+    """Convert TopLoc_Location to 4x4 float64 numpy matrix (translation in mm)."""
+    trsf = loc.Transformation()
+    mat = np.eye(4, dtype=np.float64)
+    for r in range(3):
+        for c in range(4):
+            mat[r, c] = trsf.Value(r + 1, c + 1)
+    return mat
+
+
+def _get_color(color_tool, label: TDF_Label, ref_label: TDF_Label) -> Optional[list[float]]:
+    qc = Quantity_Color()
+    for lbl in (label, ref_label):
+        for ctype in (XCAFDoc_ColorSurf, XCAFDoc_ColorGen, XCAFDoc_ColorCurv):
+            if XCAFDoc_ColorTool.GetColor_s(lbl, ctype, qc):
+                return [round(qc.Red(), 4), round(qc.Green(), 4), round(qc.Blue(), 4)]
+    return None
+
+
+def _shape_volume_and_bbox(shape: TopoDS_Shape) -> tuple[float, Optional[tuple[np.ndarray, np.ndarray]]]:
+    if shape.IsNull():
+        return 0.0, None
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props, False)
+    vol = max(0.0, float(props.Mass()))
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape, box, True)
+    if box.IsVoid():
+        return vol, None
+    xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
+    return vol, (np.array([xmin, ymin, zmin]), np.array([xmax, ymax, zmax]))
+
+
+def _transform_bbox(
+    local_bbox: Optional[tuple[np.ndarray, np.ndarray]], mat: np.ndarray
+) -> Optional[BoundingBox]:
+    if local_bbox is None:
+        return None
+    bmin, bmax = local_bbox
+    corners = np.array(
+        [
+            [x, y, z, 1.0]
+            for x in (bmin[0], bmax[0])
+            for y in (bmin[1], bmax[1])
+            for z in (bmin[2], bmax[2])
+        ],
+        dtype=np.float64,
+    )
+    transformed = (mat @ corners.T).T[:, :3]
+    return BoundingBox(
+        min=[round(float(v), 4) for v in transformed.min(axis=0)],
+        max=[round(float(v), 4) for v in transformed.max(axis=0)],
+    )
+
+
+@dataclass
+class PrototypeShape:
+    mesh_id: str
+    step_name: str
+    part_no: str
+    shape: TopoDS_Shape
+    volume_mm3: float
+    local_bbox: Optional[tuple[np.ndarray, np.ndarray]]
+    color: Optional[list[float]] = None
+
+
+@dataclass
+class ParsedStep:
+    file_hash: str
+    filename: str
+    assembly_name: str
+    tree: AssemblyNode
+    prototypes: dict[str, PrototypeShape] = field(default_factory=dict)
+    leaf_instances: list[AssemblyNode] = field(default_factory=list)
+    single_part_subassemblies: list[str] = field(default_factory=list)
+
+
+def compute_file_hash(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def parse_step_file(
+    step_path: Path,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> ParsedStep:
+    """Parse a STEP file via OpenCascade XCAF into an AssemblyNode tree and prototype shapes."""
+    if not step_path.exists():
+        raise FileNotFoundError(f"STEP file not found: {step_path}")
+
+    if progress_cb:
+        progress_cb(5.0, "Hashing STEP file")
+    file_hash = compute_file_hash(step_path)
+
+    if progress_cb:
+        progress_cb(10.0, "Reading STEP geometry & XCAF assembly tree")
+
+    Interface_Static.SetCVal_s("xstep.cascade.unit", "MM")
+    doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
+    reader = STEPCAFControl_Reader()
+    reader.SetColorMode(True)
+    reader.SetNameMode(True)
+    reader.SetLayerMode(True)
+
+    status = reader.ReadFile(str(step_path))
+    if status != IFSelect_RetDone:
+        raise ValueError(f"Failed to read STEP file '{step_path.name}' (status={status}).")
+
+    if not reader.Transfer(doc):
+        raise ValueError(f"Failed to transfer STEP XCAF document for '{step_path.name}'.")
+
+    shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    color_tool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
+
+    roots = TDF_LabelSequence()
+    shape_tool.GetFreeShapes(roots)
+    if roots.Length() == 0:
+        raise ValueError(f"No free shapes found in '{step_path.name}'.")
+
+    prototypes: dict[str, PrototypeShape] = {}
+    leaf_instances: list[AssemblyNode] = []
+    single_part_subs: list[str] = []
+    seen_single_subs: set[str] = set()
+    node_counter = 0
+
+    def get_or_create_prototype(ref_lbl: TDF_Label, step_name: str, color: Optional[list[float]]) -> PrototypeShape:
+        entry = _get_label_entry(ref_lbl)
+        if entry not in prototypes:
+            shape = shape_tool.GetShape_s(ref_lbl)
+            vol, lbox = _shape_volume_and_bbox(shape)
+            mesh_id = hashlib.sha1(f"{entry}:{step_name}".encode("utf-8")).hexdigest()[:12]
+            prototypes[entry] = PrototypeShape(
+                mesh_id=mesh_id,
+                step_name=step_name,
+                part_no=normalize_part_no(step_name),
+                shape=shape,
+                volume_mm3=vol,
+                local_bbox=lbox,
+                color=color,
+            )
+        return prototypes[entry]
+
+    def walk(label: TDF_Label, parent_mat: np.ndarray, is_root: bool = False) -> AssemblyNode:
+        nonlocal node_counter
+        node_counter += 1
+        node_id = f"node_{node_counter}"
+        inst_name = _get_label_name(label)
+
+        local_loc = shape_tool.GetLocation_s(label)
+        world_mat = parent_mat @ _loc_to_matrix(local_loc)
+
+        ref_lbl = TDF_Label()
+        if shape_tool.IsReference_s(label):
+            shape_tool.GetReferredShape_s(label, ref_lbl)
+        else:
+            ref_lbl = label
+
+        ref_name = _get_label_name(ref_lbl)
+        step_name = ref_name or inst_name
+        part_no = normalize_part_no(step_name)
+        color = _get_color(color_tool, label, ref_lbl)
+
+        is_asm = shape_tool.IsAssembly_s(ref_lbl)
+        children_nodes: list[AssemblyNode] = []
+        if is_asm:
+            comps = TDF_LabelSequence()
+            shape_tool.GetComponents_s(ref_lbl, comps)
+            for idx in range(1, comps.Length() + 1):
+                children_nodes.append(walk(comps.Value(idx), world_mat, is_root=False))
+
+        if is_root and not children_nodes:
+            node_type = "assembly"
+            root_shape = shape_tool.GetShape_s(ref_lbl)
+            solids: list[TopoDS_Shape] = []
+            exp = TopExp_Explorer(root_shape, TopAbs_SOLID)
+            while exp.More():
+                solids.append(TopoDS.Solid_s(exp.Current()))
+                exp.Next()
+            if len(solids) > 1:
+                for s_idx, solid in enumerate(solids, start=1):
+                    node_counter += 1
+                    cid = f"node_{node_counter}"
+                    cname = f"{step_name}_{s_idx}"
+                    cpart = f"{part_no}-{s_idx}" if part_no else f"Part-{s_idx}"
+                    c_vol, c_lbox = _shape_volume_and_bbox(solid)
+                    c_mid = hashlib.sha1(f"{_get_label_entry(ref_lbl)}:{s_idx}:{cname}".encode("utf-8")).hexdigest()[:12]
+                    prototypes[f"{_get_label_entry(ref_lbl)}_{s_idx}"] = PrototypeShape(
+                        mesh_id=c_mid,
+                        step_name=cname,
+                        part_no=cpart,
+                        shape=solid,
+                        volume_mm3=c_vol,
+                        local_bbox=c_lbox,
+                        color=color,
+                    )
+                    c_node = AssemblyNode(
+                        id=cid,
+                        instance_name=cname,
+                        step_name=cname,
+                        part_no=cpart,
+                        node_type="part",
+                        transform=[round(float(x), 6) for x in world_mat.ravel().tolist()],
+                        color=color,
+                        volume_mm3=round(c_vol, 3),
+                        bbox=_transform_bbox(c_lbox, world_mat),
+                        mesh_id=c_mid,
+                        children=[],
+                    )
+                    children_nodes.append(c_node)
+                    leaf_instances.append(c_node)
+            else:
+                node_counter += 1
+                cid = f"node_{node_counter}"
+                proto = get_or_create_prototype(ref_lbl, step_name, color)
+                c_node = AssemblyNode(
+                    id=cid,
+                    instance_name=inst_name or step_name,
+                    step_name=step_name,
+                    part_no=part_no,
+                    node_type="part",
+                    transform=[round(float(x), 6) for x in world_mat.ravel().tolist()],
+                    color=color,
+                    volume_mm3=round(proto.volume_mm3, 3),
+                    bbox=_transform_bbox(proto.local_bbox, world_mat),
+                    mesh_id=proto.mesh_id,
+                    children=[],
+                )
+                children_nodes.append(c_node)
+                leaf_instances.append(c_node)
+        elif is_root:
+            node_type = "assembly"
+        elif children_nodes:
+            node_type = "subassembly"
+            if len(children_nodes) == 1 and part_no and part_no not in seen_single_subs:
+                seen_single_subs.add(part_no)
+                single_part_subs.append(part_no)
+        else:
+            node_type = "part"
+
+        mesh_id = None
+        vol = 0.0
+        bbox = None
+        if node_type == "part":
+            proto = get_or_create_prototype(ref_lbl, step_name, color)
+            mesh_id = proto.mesh_id
+            vol = proto.volume_mm3
+            bbox = _transform_bbox(proto.local_bbox, world_mat)
+        elif children_nodes:
+            # Aggregate volume & bbox from children
+            vol = sum(c.volume_mm3 for c in children_nodes)
+            child_boxes = [c.bbox for c in children_nodes if c.bbox is not None]
+            if child_boxes:
+                bbox = BoundingBox(
+                    min=[min(b.min[i] for b in child_boxes) for i in range(3)],
+                    max=[max(b.max[i] for b in child_boxes) for i in range(3)],
+                )
+
+        node = AssemblyNode(
+            id=node_id,
+            instance_name=inst_name or step_name,
+            step_name=step_name,
+            part_no=part_no,
+            node_type=node_type,
+            transform=[round(float(x), 6) for x in world_mat.ravel().tolist()],
+            color=color,
+            volume_mm3=round(vol, 3),
+            bbox=bbox,
+            mesh_id=mesh_id,
+            children=children_nodes,
+        )
+        if node_type == "part":
+            leaf_instances.append(node)
+        return node
+
+    identity = np.eye(4, dtype=np.float64)
+    if roots.Length() == 1:
+        tree = walk(roots.Value(1), identity, is_root=True)
+        assembly_name = tree.part_no or tree.step_name or step_path.stem
+    else:
+        children = [walk(roots.Value(i), identity, is_root=False) for i in range(1, roots.Length() + 1)]
+        assembly_name = step_path.stem
+        tree = AssemblyNode(
+            id="node_0",
+            instance_name=assembly_name,
+            step_name=assembly_name,
+            part_no=normalize_part_no(assembly_name),
+            node_type="assembly",
+            transform=[float(x) for x in identity.ravel().tolist()],
+            volume_mm3=round(sum(c.volume_mm3 for c in children), 3),
+            children=children,
+        )
+
+    if progress_cb:
+        progress_cb(35.0, f"Parsed {len(leaf_instances)} part instances ({len(prototypes)} unique)")
+
+    assign_instance_paths(tree)
+
+    return ParsedStep(
+        file_hash=file_hash,
+        filename=step_path.name,
+        assembly_name=assembly_name,
+        tree=tree,
+        prototypes=prototypes,
+        leaf_instances=leaf_instances,
+        single_part_subassemblies=single_part_subs,
+    )
+
+
+def assign_instance_paths(node: AssemblyNode, parent_path: str = "", occ_idx: int = 0) -> None:
+    """Assign deterministic, unique instance_path strings across the assembly tree."""
+    seg = node.part_no or node.step_name or node.id
+    cur = seg if not parent_path else f"{parent_path}/{seg}#{occ_idx}"
+    node.instance_path = cur
+    counts: dict[str, int] = {}
+    for child in node.children:
+        cseg = child.part_no or child.step_name or child.id
+        idx = counts.get(cseg, 0)
+        counts[cseg] = idx + 1
+        assign_instance_paths(child, cur, idx)
+
+
+def build_top_level_bom(tree: AssemblyNode) -> list[BomLine]:
+    """Build top-level BOM where each direct child (part or sub-assembly) counts as 1 line."""
+    counts: dict[tuple[str, str, str], dict] = {}
+    for child in tree.children:
+        ntype = "subassembly" if child.node_type == "subassembly" else "part"
+        key = (child.part_no or child.step_name, child.step_name, ntype)
+        if key not in counts:
+            counts[key] = {
+                "part_no": child.part_no or child.step_name,
+                "qty": 0,
+                "step_name": child.step_name,
+                "node_type": ntype,
+                "volume_mm3": child.volume_mm3,
+            }
+        counts[key]["qty"] += 1
+    return [BomLine(**v) for v in counts.values()]
+
+
+def build_flat_bom(leaf_instances: list[AssemblyNode]) -> list[BomLine]:
+    """Build flattened BOM across all leaf parts."""
+    counts: dict[tuple[str, str], dict] = {}
+    for leaf in leaf_instances:
+        key = (leaf.part_no or leaf.step_name, leaf.step_name)
+        if key not in counts:
+            counts[key] = {
+                "part_no": leaf.part_no or leaf.step_name,
+                "qty": 0,
+                "step_name": leaf.step_name,
+                "node_type": "part",
+                "volume_mm3": leaf.volume_mm3,
+            }
+        counts[key]["qty"] += 1
+    return [BomLine(**v) for v in counts.values()]

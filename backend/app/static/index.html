@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>STEP-to-Assembly — M1 Inspector</title>
+  <style>
+    :root { --navy: #0B2A4A; --blue: #3F7CCB; --cream: #FBF3D5; --border: #CBD5E1; --bg: #F8FAFC; }
+    * { box-sizing: border-box; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; background: var(--bg); color: #0F172A; }
+    header { background: var(--navy); color: #fff; padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; }
+    header h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+    .controls { display: flex; gap: 10px; align-items: center; }
+    button, label.btn { background: var(--blue); color: #fff; border: none; padding: 8px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button:hover, label.btn:hover { opacity: 0.92; }
+    input[type=file] { display: none; }
+    main { padding: 18px 24px; max-width: 1440px; margin: 0 auto; }
+    .progress-wrap { background: #E2E8F0; border-radius: 6px; height: 22px; overflow: hidden; margin-bottom: 16px; display: none; position: relative; }
+    .progress-bar { background: var(--blue); height: 100%; width: 0%; transition: width 0.2s; }
+    .progress-text { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; color: #0F172A; }
+    .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 16px; }
+    .kpi { background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+    .kpi .lbl { font-size: 11px; color: #64748B; text-transform: uppercase; font-weight: 600; }
+    .kpi .val { font-size: 18px; font-weight: 700; color: var(--navy); margin-top: 2px; }
+    .alert { background: var(--cream); border: 1.5px solid var(--navy); border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
+    .alert h3 { margin: 0 0 6px 0; font-size: 13px; color: var(--navy); text-transform: uppercase; }
+    .alert ul { margin: 0; padding-left: 18px; }
+    .grid { display: grid; grid-template-columns: 1fr 1.15fr; gap: 16px; }
+    .card { background: #fff; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }
+    .card-hdr { background: #F1F5F9; padding: 10px 14px; font-size: 13px; font-weight: 700; color: var(--navy); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; }
+    .tree { padding: 10px 14px; max-height: 620px; overflow: auto; font-size: 12px; line-height: 1.55; }
+    .tree ul { list-style: none; padding-left: 16px; margin: 2px 0; }
+    .tree > ul { padding-left: 0; }
+    .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; margin-right: 6px; }
+    .badge.asm { background: #0B2A4A; color: #fff; }
+    .badge.sub { background: #8FA9D0; color: #0B2A4A; }
+    .badge.part { background: #E2E8F0; color: #334155; }
+    .muted { color: #64748B; font-size: 11px; margin-left: 6px; }
+    .table-wrap { max-height: 620px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th { background: var(--navy); color: #fff; text-align: left; padding: 7px 10px; position: sticky; top: 0; font-weight: 700; }
+    td { padding: 5px 10px; border-bottom: 1px solid #E2E8F0; }
+    tr:nth-child(even) td { background: #F8FAFC; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>STEP-to-Assembly — Milestone M1 (Import, Tree, BOM &amp; Model Checks)</h1>
+    <div class="controls">
+      <button id="btnSample">Load MD3400-1-V2.STEP</button>
+      <label class="btn">Upload STEP<input id="fileInput" type="file" accept=".step,.stp" /></label>
+    </div>
+  </header>
+  <main>
+    <div id="progressWrap" class="progress-wrap">
+      <div id="progressBar" class="progress-bar"></div>
+      <div id="progressText" class="progress-text">Waiting...</div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><div class="lbl">Assembly</div><div class="val" id="kAsm">—</div></div>
+      <div class="kpi"><div class="lbl">Leaf Instances</div><div class="val" id="kInst">—</div></div>
+      <div class="kpi"><div class="lbl">Unique Parts (GLB)</div><div class="val" id="kUniq">—</div></div>
+      <div class="kpi"><div class="lbl">Sub-assemblies (2+ parts)</div><div class="val" id="kSub">—</div></div>
+      <div class="kpi"><div class="lbl">Top-Level BOM Lines</div><div class="val" id="kBom">—</div></div>
+    </div>
+
+    <div id="checksBox" class="alert" style="display:none;">
+      <h3>Model Checks &amp; Notes</h3>
+      <ul id="checksList"></ul>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-hdr"><span>Parsed Assembly Tree</span><span id="treeCount"></span></div>
+        <div id="treeContainer" class="tree">Upload a STEP file or click "Load MD3400-1-V2.STEP".</div>
+      </div>
+      <div class="card">
+        <div class="card-hdr"><span>Top-Level Bill of Materials (sub-assemblies count as 1 line)</span><span id="bomCount"></span></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Part No.</th><th>Qty</th><th>STEP name</th><th>Type</th></tr></thead>
+            <tbody id="bomBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const pWrap = document.getElementById('progressWrap');
+    const pBar = document.getElementById('progressBar');
+    const pText = document.getElementById('progressText');
+
+    async function pollJob(jobId) {
+      pWrap.style.display = 'block';
+      while (true) {
+        const res = await fetch(`/api/jobs/${jobId}`);
+        const job = await res.json();
+        pBar.style.width = `${job.progress}%`;
+        pText.textContent = `${job.stage} (${job.progress}%)`;
+        if (job.status === 'done') {
+          renderResult(job.result);
+          break;
+        }
+        if (job.status === 'error') {
+          pText.textContent = `Error: ${job.error}`;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 300));
+      }
+    }
+
+    function renderNode(n) {
+      const li = document.createElement('li');
+      const badgeCls = n.node_type === 'assembly' ? 'asm' : (n.node_type === 'subassembly' ? 'sub' : 'part');
+      const label = n.node_type === 'assembly' ? 'ASM' : (n.node_type === 'subassembly' ? 'SUB' : 'PART');
+      li.innerHTML = `<span class="badge ${badgeCls}">${label}</span><strong>${n.part_no || '(unnamed)'}</strong><span class="muted">${n.step_name}</span>`;
+      if (n.children && n.children.length) {
+        const ul = document.createElement('ul');
+        n.children.forEach(c => ul.appendChild(renderNode(c)));
+        li.appendChild(ul);
+      }
+      return li;
+    }
+
+    function renderResult(r) {
+      document.getElementById('kAsm').textContent = r.assembly_name;
+      document.getElementById('kInst').textContent = r.total_instances;
+      document.getElementById('kUniq').textContent = `${r.unique_parts} (${Object.keys(r.glb_files).length} GLB)`;
+      document.getElementById('kSub').textContent = r.subassembly_count;
+      document.getElementById('kBom').textContent = r.top_level_bom.length;
+
+      const checksList = document.getElementById('checksList');
+      checksList.innerHTML = '';
+      if (r.checks.single_part_subassemblies.length) {
+        const li = document.createElement('li');
+        li.textContent = `Single-part sub-assemblies (no exploded sheet): ${r.checks.single_part_subassemblies.join(', ')}.`;
+        checksList.appendChild(li);
+      }
+      r.checks.duplicates.forEach(d => {
+        const li = document.createElement('li');
+        li.innerHTML = `<strong>${d.message}</strong>`;
+        checksList.appendChild(li);
+      });
+      if (r.checks.unnamed_parts.length) {
+        const li = document.createElement('li');
+        li.textContent = `Unnamed parts: ${r.checks.unnamed_parts.length}`;
+        checksList.appendChild(li);
+      }
+      if (r.checks.zero_volume_parts.length) {
+        const li = document.createElement('li');
+        li.textContent = `Zero-volume parts: ${r.checks.zero_volume_parts.join(', ')}`;
+        checksList.appendChild(li);
+      }
+      if (r.checks.no_contact_parts.length) {
+        const li = document.createElement('li');
+        li.textContent = `Isolated parts (no AABB contact): ${r.checks.no_contact_parts.join(', ')}`;
+        checksList.appendChild(li);
+      }
+      document.getElementById('checksBox').style.display = checksList.children.length ? 'block' : 'none';
+
+      const tc = document.getElementById('treeContainer');
+      tc.innerHTML = '';
+      const rootUl = document.createElement('ul');
+      rootUl.appendChild(renderNode(r.tree));
+      tc.appendChild(rootUl);
+      document.getElementById('treeCount').textContent = `${r.tree.children.length} top-level nodes`;
+
+      const bb = document.getElementById('bomBody');
+      bb.innerHTML = '';
+      r.top_level_bom.forEach(line => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td><strong>${line.part_no}</strong></td><td>${line.qty}</td><td>${line.step_name}</td><td>${line.node_type}</td>`;
+        bb.appendChild(tr);
+      });
+      document.getElementById('bomCount').textContent = `${r.top_level_bom.length} lines`;
+    }
+
+    document.getElementById('btnSample').onclick = async () => {
+      const res = await fetch('/api/import-sample', { method: 'POST' });
+      const job = await res.json();
+      pollJob(job.job_id);
+    };
+
+    document.getElementById('fileInput').onchange = async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch('/api/upload', { method: 'POST', body: fd });
+      const job = await res.json();
+      pollJob(job.job_id);
+    };
+
+    if (new URLSearchParams(location.search).get('autoload') === '1') {
+      document.getElementById('btnSample').click();
+    }
+  </script>
+</body>
+</html>

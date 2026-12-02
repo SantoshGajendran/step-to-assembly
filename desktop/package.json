@@ -1,0 +1,40 @@
+{
+  "name": "step-to-assembly-desktop",
+  "version": "1.0.0",
+  "description": "Desktop application for STEP-to-Assembly 3D instruction generation",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.steptoassembly.app",
+    "productName": "STEP-to-Assembly",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js"
+    ],
+    "extraResources": [
+      { "from": "../backend", "to": "backend" },
+      { "from": "../frontend/dist", "to": "frontend/dist" },
+      { "from": "../sheet-renderer", "to": "sheet-renderer" },
+      { "from": "../frontend/node_modules/three", "to": "three" }
+    ],
+    "win": {
+      "target": "portable"
+    },
+    "mac": {
+      "target": "dmg"
+    },
+    "linux": {
+      "target": "AppImage"
+    }
+  }
+}
