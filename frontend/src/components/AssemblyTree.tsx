@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Search } from 'lucide-react';
 import type { AssemblyNode } from '../types';
 
@@ -14,6 +14,12 @@ function matchesSearch(node: AssemblyNode, q: string): boolean {
   return node.children.some((c) => matchesSearch(c, q));
 }
 
+function containsNodeId(node: AssemblyNode, targetId: string | null): boolean {
+  if (!targetId) return false;
+  if (node.id === targetId) return true;
+  return node.children.some((c) => containsNodeId(c, targetId));
+}
+
 const TreeNode: React.FC<{
   node: AssemblyNode;
   depth: number;
@@ -24,12 +30,29 @@ const TreeNode: React.FC<{
   onSelect: (id: string | null) => void;
 }> = ({ node, depth, search, hoveredId, selectedId, onHover, onSelect }) => {
   const [open, setOpen] = useState(depth < 1);
+  const rowRef = useRef<HTMLDivElement>(null);
   const visible = useMemo(() => matchesSearch(node, search), [node, search]);
+  const hasSelectedDescendant = useMemo(
+    () => !!selectedId && node.id !== selectedId && containsNodeId(node, selectedId),
+    [node, selectedId]
+  );
+
+  useEffect(() => {
+    if (hasSelectedDescendant) setOpen(true);
+  }, [hasSelectedDescendant]);
+
+  const isHovered = hoveredId === node.id;
+  const isSelected = selectedId === node.id;
+
+  useEffect(() => {
+    if (isSelected && rowRef.current) {
+      rowRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [isSelected]);
+
   if (!visible) return null;
 
   const hasChildren = node.children.length > 0;
-  const isHovered = hoveredId === node.id;
-  const isSelected = selectedId === node.id;
   const isExpanded = search.length > 0 || open;
 
   const badgeCls =
@@ -42,6 +65,7 @@ const TreeNode: React.FC<{
   return (
     <div>
       <div
+        ref={rowRef}
         className={`flex items-center gap-1.5 px-2 py-1 rounded cursor-pointer text-xs transition-colors ${
           isHovered
             ? 'bg-[#FBF3D5] ring-1 ring-[#E4572E]'

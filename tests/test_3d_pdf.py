@@ -7,6 +7,7 @@ import sys
 import time
 import urllib.request
 
+import pytest
 from pypdf import PdfReader
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,9 +68,10 @@ def _verify_3d_pdf(pdf_path: Path, expected_views: int, expected_names: list[str
         assert nm in sa_names
 
 
+@pytest.mark.slow
 def test_3d_pdf_e2e_both_step_files():
     proc = subprocess.Popen(
-        ["python", "-m", "uvicorn", "app.main:app", "--app-dir", str(ROOT / "backend"), "--port", "8775"],
+        [sys.executable, "-m", "uvicorn", "app.main:app", "--app-dir", str(ROOT / "backend"), "--port", "8775"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

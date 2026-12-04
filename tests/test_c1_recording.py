@@ -8,12 +8,12 @@ from fastapi.testclient import TestClient
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.main import app, match_recorded_sequence, process_step_sync  # noqa: E402
+from app.main import SAMPLES_DIR, app, match_recorded_sequence, process_step_sync  # noqa: E402
 from app.models import RecordedSequence  # noqa: E402
 
 
 def test_c1_instance_paths_base_suggestion_and_autofill():
-    step_path = ROOT / "samples" / "MD3400-1-V2.STEP"
+    step_path = SAMPLES_DIR / "MD3400-1-V2.STEP"
     res = process_step_sync(step_path)
 
     # Every top-level unit has a unique non-empty instance_path
@@ -39,7 +39,7 @@ def test_c1_instance_paths_base_suggestion_and_autofill():
 
 
 def test_c1_recorded_sequence_persistence_and_reimport_matching():
-    step_path = ROOT / "samples" / "MD3400-1-V2.STEP"
+    step_path = SAMPLES_DIR / "MD3400-1-V2.STEP"
     proj_path = step_path.with_suffix(".project.json")
     if proj_path.exists():
         proj_path.unlink()
@@ -47,9 +47,10 @@ def test_c1_recorded_sequence_persistence_and_reimport_matching():
     res = process_step_sync(step_path)
     client = TestClient(app)
 
-    # Build a 2-step recorded sequence using first 2 parts from step 1
-    p1 = res.steps[0].parts[0]
-    p2 = res.steps[0].parts[1]
+    # Build a 2-step recorded sequence using first 2 sequenced parts
+    all_parts = [p for st in res.steps for p in st.parts]
+    p1 = all_parts[0]
+    p2 = all_parts[1]
     rec = {
         "steps": [
             {

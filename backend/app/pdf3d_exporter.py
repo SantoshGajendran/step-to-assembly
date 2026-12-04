@@ -4,29 +4,13 @@ from __future__ import annotations
 
 import io
 import time
-import zlib
+from datetime import date
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
-import fitz
 import numpy as np
-from pypdf import PdfReader, PdfWriter
-from pypdf.generic import (
-    ArrayObject,
-    BooleanObject,
-    DecodedStreamObject,
-    DictionaryObject,
-    FloatObject,
-    NameObject,
-    NumberObject,
-    TextStringObject,
-)
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A3, landscape
-from reportlab.lib.utils import ImageReader
-from reportlab.pdfgen import canvas as rl_canvas
-from reportlab.platypus import Table, TableStyle
 
+from .browser_utils import launch_chromium_browser
 from .models import AssemblyNode, ImportResult
 from .pdf_exporter import _resolve_steps_for_export, export_interactive_html, export_pdf_and_pngs
 from .u3d_writer import QualityTier, build_u3d_bytes
@@ -87,7 +71,16 @@ def _make_3d_view(
     c2w: list[float],
     co: float,
     node_states: Optional[list[dict]] = None,
-) -> DictionaryObject:
+):
+    from pypdf.generic import (
+        ArrayObject,
+        BooleanObject,
+        DictionaryObject,
+        FloatObject,
+        NameObject,
+        TextStringObject,
+    )
+
     v = DictionaryObject()
     v[NameObject("/Type")] = NameObject("/3DView")
     v[NameObject("/XN")] = TextStringObject(name)
@@ -135,9 +128,7 @@ def _render_poster_png(
 
         spec = build_sheet_specs(result)[0]
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                channel="msedge", headless=True, args=["--enable-webgl", "--use-gl=angle"]
-            )
+            browser = launch_chromium_browser(p)
             page = browser.new_page(viewport={"width": 1200, "height": 900})
             page.goto(f"{base_url}/sheet-renderer/sheet_renderer.html", wait_until="networkidle")
             page.evaluate("async (g) => await window.preloadMeshes(g)", result.glb_files)
@@ -156,6 +147,12 @@ def _build_cover_pdf_bytes(
     include_step_list: bool,
 ) -> bytes:
     """Build A3 landscape Page 1 with title, BOM table, optional step list, and poster fallback."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A3, landscape
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.platypus import Table, TableStyle
+
     buf = io.BytesIO()
     w, h = landscape(A3)  # 1190.55 x 841.89 pt
     c = rl_canvas.Canvas(buf, pagesize=(w, h))
@@ -226,35 +223,36 @@ def _build_cover_pdf_bytes(
                 break
             c.drawString(rx, sy - 12 - idx * 10, s.title[:58])
 
-    # Bottom-left legend
+    # Bottom-left legend (accurate for PDF 1.7 /3DNode visibility + exploded states)
     c.setFillColorRGB(0.33, 0.33, 0.33)
     c.setFont("Helvetica", 8)
-    c.drawString(16, 20, "3D PDF Colors: Blue = new parts in step | Grey = previously installed | Light Blue = base / overview")
+    c.drawString(16, 20, "3D PDF Colors: Light Blue = assembly parts (use Acrobat Views menu for step visibility & exploded views)")
 
-    # Bottom-right title block
-    tb_w, tb_h = 420, 52
+    # Bottom-right title block (aligned with sheet_renderer.html fields)
+    tb_w, tb_h = 430, 56
     tb_x, tb_y = w - m - tb_w, m
     c.setStrokeColorRGB(0, 0, 0)
     c.setLineWidth(1.0)
     c.rect(tb_x, tb_y, tb_w, tb_h)
-    c.line(tb_x, tb_y + 24, tb_x + tb_w, tb_y + 24)
-    c.line(tb_x + 190, tb_y, tb_x + 190, tb_y + tb_h)
-    c.line(tb_x + 320, tb_y, tb_x + 320, tb_y + tb_h)
+    c.line(tb_x, tb_y + 25, tb_x + tb_w, tb_y + 25)
+    c.line(tb_x + 195, tb_y, tb_x + 195, tb_y + tb_h)
+    c.line(tb_x + 330, tb_y, tb_x + 330, tb_y + tb_h)
     c.setFillColorRGB(0, 0, 0)
     c.setFont("Helvetica", 6.5)
-    c.drawString(tb_x + 6, tb_y + 42, "ASSEMBLY")
-    c.drawString(tb_x + 196, tb_y + 42, "SOURCE")
-    c.drawString(tb_x + 326, tb_y + 42, "FORMAT")
+    c.drawString(tb_x + 6, tb_y + 45, "ASSEMBLY")
+    c.drawString(tb_x + 201, tb_y + 45, "SOURCE")
+    c.drawString(tb_x + 336, tb_y + 45, "SHEET")
     c.setFont("Helvetica-Bold", 11)
-    c.drawString(tb_x + 6, tb_y + 29, result.assembly_name[:22])
-    c.drawString(tb_x + 326, tb_y + 29, "3D PDF (U3D)")
+    c.drawString(tb_x + 6, tb_y + 31, result.assembly_name[:22])
+    c.drawString(tb_x + 336, tb_y + 31, "3D COVER")
     c.setFont("Helvetica", 8.5)
-    c.drawString(tb_x + 196, tb_y + 29, result.filename[:22])
-    c.setFont("Helvetica-Bold", 8.5)
-    c.drawString(tb_x + 6, tb_y + 8, "INTERACTIVE 3D ASSEMBLY")
+    c.drawString(tb_x + 201, tb_y + 31, result.filename[:22])
+    c.setFont("Helvetica-Bold", 8.0)
+    org_lbl = f"{result.settings.company_name} — 3D ASSEMBLY" if result.settings.company_name else "INTERACTIVE 3D ASSEMBLY"
+    c.drawString(tb_x + 6, tb_y + 9, org_lbl[:34])
     c.setFont("Helvetica", 8.5)
-    c.drawString(tb_x + 196, tb_y + 8, f"UNITS  {result.units}")
-    c.drawString(tb_x + 326, tb_y + 8, "A3 LANDSCAPE")
+    c.drawString(tb_x + 201, tb_y + 9, f"DATE  {date.today().isoformat()}")
+    c.drawString(tb_x + 336, tb_y + 9, f"UNITS  {result.units}")
 
     c.showPage()
     c.save()
@@ -272,7 +270,10 @@ def export_3d_pdf(
     include_instruction_pages: bool = False,
     include_exploded_views: bool = True,
     sequence_source: Literal["automatic", "recorded"] = "automatic",
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[list[str]] = None,
     filename: Optional[str] = None,
+    warnings_acknowledged: bool = False,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict:
@@ -289,7 +290,7 @@ def export_3d_pdf(
 
     if progress_cb:
         progress_cb(10.0, "Generating standalone interactive 3D HTML")
-    html_path = export_interactive_html(result, cache_dir, output_dir)
+    html_path = export_interactive_html(result, cache_dir, output_dir, sequence_source=sequence_source)
 
     if cancel_check and cancel_check():
         raise RuntimeError("Export cancelled by user.")
@@ -321,6 +322,17 @@ def export_3d_pdf(
     if progress_cb:
         progress_cb(70.0, "Assembling PDF 3D annotation & step views")
 
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import (
+        ArrayObject,
+        BooleanObject,
+        DecodedStreamObject,
+        DictionaryObject,
+        FloatObject,
+        NameObject,
+        NumberObject,
+    )
+
     cover_bytes = _build_cover_pdf_bytes(result, poster_png, include_step_list=(scope != "whole"))
     reader = PdfReader(io.BytesIO(cover_bytes))
     writer = PdfWriter()
@@ -347,7 +359,9 @@ def export_3d_pdf(
             view_objs.append(_make_3d_view(vname, c2w, co))
 
         # Per-step preset views
-        all_leaf_ids = [l.id for l in _collect_leaves(result.tree)]
+        all_leaves = _collect_leaves(result.tree)
+        all_leaf_ids = [l.id for l in all_leaves]
+        leaf_transform_by_id = {l.id: l.transform for l in all_leaves}
         iso_c2w, iso_co = _c2w_matrix(center, np.array([-0.65, 0.45, 0.72]), dist)
 
         active_steps, src_label = _resolve_steps_for_export(result, sequence_source)
@@ -375,7 +389,7 @@ def export_3d_pdf(
                     states.append({"name": uname, "visible": vis, "opacity": 1.0})
                 view_objs.append(_make_3d_view(s.title, iso_c2w, iso_co, states))
 
-                # Optional exploded step view
+                # Optional exploded step view (compose offset onto node's world transform)
                 if include_exploded_views:
                     exp_states = []
                     for lid in all_leaf_ids:
@@ -386,8 +400,18 @@ def export_3d_pdf(
                         mat12 = None
                         if lid in cur_new:
                             rdir, edist = cur_new[lid]
-                            dx, dy, dz = (v * edist * 0.75 for v in rdir)
-                            mat12 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, dx, dy, dz]
+                            dx, dy, dz = (v * float(edist) for v in rdir)
+                            base_t = leaf_transform_by_id.get(lid)
+                            if base_t and len(base_t) == 16:
+                                m = np.array(base_t, dtype=np.float64).reshape(4, 4)
+                                mat12 = [
+                                    float(m[0, 0]), float(m[1, 0]), float(m[2, 0]),
+                                    float(m[0, 1]), float(m[1, 1]), float(m[2, 1]),
+                                    float(m[0, 2]), float(m[1, 2]), float(m[2, 2]),
+                                    float(m[0, 3]) + dx, float(m[1, 3]) + dy, float(m[2, 3]) + dz,
+                                ]
+                            else:
+                                mat12 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, dx, dy, dz]
                         exp_states.append({"name": uname, "visible": vis, "opacity": 1.0, "matrix": mat12})
                     view_objs.append(_make_3d_view(f"{s.title} (Exploded)", iso_c2w, iso_co, exp_states))
 
@@ -430,18 +454,26 @@ def export_3d_pdf(
         if progress_cb:
             progress_cb(85.0, "Appending static instruction sheets")
         static_pdf, _ = export_pdf_and_pngs(
-            result, base_url=base_url, cache_dir=cache_dir, export_pngs=False, sequence_source=sequence_source
+            result,
+            base_url=base_url,
+            cache_dir=cache_dir,
+            export_pngs=False,
+            sequence_source=sequence_source,
+            include_subassemblies=include_subassemblies,
+            included_subassembly_ids=included_subassembly_ids,
+            warnings_acknowledged=warnings_acknowledged,
         )
         static_reader = PdfReader(str(static_pdf))
         for p in static_reader.pages:
             writer.add_page(p)
 
     _, src_label_meta = _resolve_steps_for_export(result, sequence_source)
+    ack_suffix = "; Warnings acknowledged by operator" if warnings_acknowledged else ""
     writer.add_metadata(
         {
             "/Title": f"{result.assembly_name} - Interactive 3D",
-            "/Subject": f"Sequence source: {src_label_meta}",
-            "/Keywords": f"STEP-to-Assembly, Sequence source: {src_label_meta}",
+            "/Subject": f"Sequence source: {src_label_meta}{ack_suffix}",
+            "/Keywords": f"STEP-to-Assembly, Sequence source: {src_label_meta}" + (", WarningsAcknowledged" if warnings_acknowledged else ""),
         }
     )
 

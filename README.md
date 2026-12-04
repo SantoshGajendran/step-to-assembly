@@ -11,6 +11,7 @@ Convert any STEP (`.stp`/`.step`) 3D CAD assembly file into an interactive 3D as
   chmod +x setup.sh start.sh
   ./setup.sh
   ```
+- **Pinned Lockfile Note**: `backend/requirements.lock` is generated from Windows (Python 3.11). On macOS or Linux, install from `backend/requirements.txt` and regenerate `backend/requirements.lock` (`pip freeze > backend/requirements.lock`) on that platform.
 
 ### 2. Launch the Application
 - **Windows**: Double-click `start.bat` (launches the Electron desktop window automatically and shuts down the Python backend on close; falls back to browser at `http://127.0.0.1:8000` if Electron is not installed).

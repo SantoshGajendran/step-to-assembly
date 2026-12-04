@@ -1,22 +1,34 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
+  Clapperboard,
   Crosshair,
   Eye,
   EyeOff,
   Layers,
   Plus,
   Redo2,
+  Search,
   Sparkles,
   Trash2,
   Undo2,
   X,
 } from 'lucide-react';
-import type { AssemblyNode, AssemblyStep, SequenceMatchReport, StepPart } from '../types';
+import type {
+  AssemblyNode,
+  AssemblyStep,
+  JobStatus,
+  SequenceMatchReport,
+  StepPart,
+  UnitChoice,
+} from '../types';
+import { formatDim, fromDisplayUnits, toDisplayUnits } from '../utils/units';
 
 export type SelectionLevel = 'part' | 'subassembly' | 'identical';
+export type AutoRecordGranularity = 'units' | 'leaves';
 
 const AXES: { label: string; vec: [number, number, number] }[] = [
   { label: '+X', vec: [1, 0, 0] },
@@ -35,19 +47,147 @@ export interface BaseSuggestion {
   volume_mm3?: number;
 }
 
+function collectLeafIds(node: AssemblyNode): string[] {
+  if (node.node_type === 'part') return [node.id];
+  return node.children.flatMap(collectLeafIds);
+}
+
+function matchesFilter(node: AssemblyNode, q: string): boolean {
+  if (!q) return true;
+  const low = q.toLowerCase();
+  if (
+    (node.part_no || '').toLowerCase().includes(low) ||
+    (node.step_name || '').toLowerCase().includes(low)
+  ) {
+    return true;
+  }
+  return node.children.some((c) => matchesFilter(c, q));
+}
+
+const RecordTreeNode: React.FC<{
+  node: AssemblyNode;
+  depth: number;
+  search: string;
+  sequencedLeafIds: Set<string>;
+  onHighlightIn3D: (node: AssemblyNode) => void;
+  onAddNode: (node: AssemblyNode) => void;
+}> = ({ node, depth, search, sequencedLeafIds, onHighlightIn3D, onAddNode }) => {
+  const [open, setOpen] = useState(false);
+  const visible = useMemo(() => matchesFilter(node, search), [node, search]);
+  const leafIds = useMemo(() => collectLeafIds(node), [node]);
+  const seqCount = useMemo(
+    () => leafIds.reduce((acc, lid) => acc + (sequencedLeafIds.has(lid) ? 1 : 0), 0),
+    [leafIds, sequencedLeafIds]
+  );
+
+  if (!visible || leafIds.length === 0) return null;
+
+  const isSub = node.node_type === 'subassembly';
+  const isFull = seqCount === leafIds.length;
+  const isPartial = seqCount > 0 && seqCount < leafIds.length;
+  const isExpanded = search.length > 0 || isPartial || open;
+
+  return (
+    <div>
+      <div
+        className={`px-2 py-1 flex items-center justify-between gap-1 hover:bg-slate-50 ${
+          isFull ? 'opacity-55' : ''
+        }`}
+        style={{ paddingLeft: `${depth * 12 + 6}px` }}
+      >
+        <div
+          className="flex items-center gap-1 min-w-0 flex-1 cursor-pointer"
+          onClick={() => isSub && setOpen((o) => !o)}
+        >
+          {isSub ? (
+            <span className="text-slate-400 shrink-0">
+              {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </span>
+          ) : (
+            <span className="w-3 shrink-0" />
+          )}
+          <span
+            className={`px-1 py-0.2 rounded text-[9px] font-bold shrink-0 ${
+              isSub
+                ? isFull
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : isPartial
+                  ? 'bg-amber-100 text-amber-800'
+                  : 'bg-[#8FA9D0]/40 text-[#0B2A4A]'
+                : isFull
+                ? 'bg-emerald-100 text-emerald-800'
+                : 'bg-slate-200 text-slate-700'
+            }`}
+          >
+            {isSub ? `${seqCount}/${leafIds.length}` : isFull ? 'DONE' : 'PART'}
+          </span>
+          <span className="truncate font-medium text-slate-800">{node.part_no || node.step_name}</span>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            onClick={() => onHighlightIn3D(node)}
+            className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] hover:bg-slate-100 flex items-center gap-0.5"
+            title="Locate in 3D"
+          >
+            <Crosshair size={10} />
+            3D
+          </button>
+          {!isFull && (
+            <button
+              onClick={() => onAddNode(node)}
+              className="px-1.5 py-0.5 rounded bg-[#3F7CCB] text-white text-[10px] font-semibold"
+              title={isSub ? 'Add remaining leaves of sub-assembly' : 'Add part to active step'}
+            >
+              +Add
+            </button>
+          )}
+        </div>
+      </div>
+
+      {isSub && isExpanded && (
+        <div>
+          {node.children.map((c) => (
+            <RecordTreeNode
+              key={c.id}
+              node={c}
+              depth={depth + 1}
+              search={search}
+              sequencedLeafIds={sequencedLeafIds}
+              onHighlightIn3D={onHighlightIn3D}
+              onAddNode={onAddNode}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const RecordSequencePanel: React.FC<{
-  allUnits: AssemblyNode[];
+  rootTree: AssemblyNode;
+  totalLeafCount: number;
+  suppressedLeafIds?: Set<string>;
+  validating?: boolean;
+  onValidateSequence?: () => void;
   recordedSteps: AssemblyStep[];
   activeStepIdx: number;
   selectedSeqUnitId: string | null;
   selectionLevel: SelectionLevel;
+  matchIdenticalByGeometry: boolean;
   showGhosts: boolean;
   xrayMode: boolean;
   canUndo: boolean;
   canRedo: boolean;
+  units: UnitChoice;
+  modelDiagMm: number;
   baseSuggestion: BaseSuggestion | null;
   matchReport: SequenceMatchReport | null;
+  autoRecordJob: JobStatus | null;
+  autoRecordWarnings: string[];
+  hardwareClusters: Array<{ part_no: string; mesh_id: string; count: number; leaf_ids: string[] }>;
   onChangeSelectionLevel: (lvl: SelectionLevel) => void;
+  onToggleMatchGeometry: () => void;
   onToggleGhosts: () => void;
   onToggleXray: () => void;
   onHideSelected: () => void;
@@ -62,24 +202,38 @@ export const RecordSequencePanel: React.FC<{
   onSelectSeqPart: (unitId: string | null) => void;
   onRemoveSeqPart: (stepIdx: number, unitId: string) => void;
   onMoveSeqPart: (fromStepIdx: number, unitId: string, toStepIdx: number, toIndex?: number) => void;
-  onInsertUnsequenced: (unitId: string, stepIdx: number, insertAt?: number) => void;
+  onInsertNode: (node: AssemblyNode, stepIdx: number, insertAt?: number) => void;
   onUpdatePartDir: (stepIdx: number, unitId: string, dir: [number, number, number], dist?: number) => void;
-  onAutofillRest: () => void;
+  onAutoRecord: (mode: 'full' | 'remaining', granularity: AutoRecordGranularity) => void;
+  onGroupFastener: (partNo: string) => void;
+  onCancelAutoRecord: () => void;
+  onWatchPlayback: () => void;
   onClearSequence: () => void;
-  onHighlightIn3D: (unit: AssemblyNode) => void;
+  onHighlightIn3D: (node: AssemblyNode) => void;
 }> = ({
-  allUnits,
+  rootTree,
+  totalLeafCount,
+  suppressedLeafIds,
+  validating = false,
+  onValidateSequence,
   recordedSteps,
   activeStepIdx,
   selectedSeqUnitId,
   selectionLevel,
+  matchIdenticalByGeometry,
   showGhosts,
   xrayMode,
   canUndo,
   canRedo,
+  units,
+  modelDiagMm,
   baseSuggestion,
   matchReport,
+  autoRecordJob,
+  autoRecordWarnings,
+  hardwareClusters,
   onChangeSelectionLevel,
+  onToggleMatchGeometry,
   onToggleGhosts,
   onToggleXray,
   onHideSelected,
@@ -94,34 +248,71 @@ export const RecordSequencePanel: React.FC<{
   onSelectSeqPart,
   onRemoveSeqPart,
   onMoveSeqPart,
-  onInsertUnsequenced,
+  onInsertNode,
   onUpdatePartDir,
-  onAutofillRest,
+  onAutoRecord,
+  onGroupFastener,
+  onCancelAutoRecord,
+  onWatchPlayback,
   onClearSequence,
   onHighlightIn3D,
 }) => {
-  const [showUnseq, setShowUnseq] = useState(true);
+  const [recSubTab, setRecSubTab] = useState<'sequence' | 'tree'>('sequence');
+  const [treeSearch, setTreeSearch] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [showAllWarnings, setShowAllWarnings] = useState(false);
   const [editingDirUnitId, setEditingDirUnitId] = useState<string | null>(null);
-  const [customAxis, setCustomAxis] = useState('0,1,0');
+  const [customAxisByUnit, setCustomAxisByUnit] = useState<Record<string, string>>({});
   const [insertTarget, setInsertTarget] = useState<{ stepIdx: number; index: number } | null>(null);
+  const [autoGranularity, setAutoGranularity] = useState<AutoRecordGranularity>('units');
 
-  const sequencedIds = useMemo(() => {
-    const s = new Set<string>();
-    for (const st of recordedSteps) {
-      for (const p of st.parts) s.add(p.unit_id);
-    }
-    return s;
-  }, [recordedSteps]);
-
-  const unsequencedUnits = useMemo(
-    () => allUnits.filter((u) => !sequencedIds.has(u.id)),
-    [allUnits, sequencedIds]
+  const fastenerSuggestions = useMemo(
+    () =>
+      hardwareClusters.filter((cluster) => {
+        if (cluster.count < 4) return false;
+        const clusterLeafIds = new Set(cluster.leaf_ids);
+        const coveredLeafIds = new Set<string>();
+        const ownerSteps = new Set<number>();
+        recordedSteps.forEach((step, stepIdx) => {
+          for (const part of step.parts) {
+            if (part.part_no !== cluster.part_no) continue;
+            const matchingIds = part.leaf_ids.filter((id) => clusterLeafIds.has(id));
+            if (matchingIds.length === 0) continue;
+            matchingIds.forEach((id) => coveredLeafIds.add(id));
+            ownerSteps.add(stepIdx);
+          }
+        });
+        const hasUnassignedParts = cluster.leaf_ids.some((id) => !coveredLeafIds.has(id));
+        return hasUnassignedParts || ownerSteps.size !== 1;
+      }),
+    [hardwareClusters, recordedSteps]
   );
 
-  const totalUnits = allUnits.length;
-  const sequencedCount = sequencedIds.size;
-  const pct = totalUnits > 0 ? Math.round((sequencedCount / totalUnits) * 100) : 0;
+  const sequencedLeafIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const st of recordedSteps) {
+      for (const p of st.parts) {
+        for (const lid of p.leaf_ids) {
+          if (!suppressedLeafIds?.has(lid)) s.add(lid);
+        }
+      }
+    }
+    return s;
+  }, [recordedSteps, suppressedLeafIds]);
+
+  const activeTotalCount = Math.max(0, totalLeafCount - (suppressedLeafIds?.size ?? 0));
+  const sequencedCount = sequencedLeafIds.size;
+  const remainingLeafCount = Math.max(0, activeTotalCount - sequencedCount);
+  const pct = activeTotalCount > 0 ? Math.round((sequencedCount / activeTotalCount) * 100) : 0;
+  const isAutoRunning =
+    autoRecordJob &&
+    autoRecordJob.status !== 'done' &&
+    autoRecordJob.status !== 'error' &&
+    autoRecordJob.status !== 'cancelled';
+
+  // Window top-level nodes when huge (> 1000 leaves) to keep DOM snappy
+  const treeLimit = totalLeafCount > 1000 && !treeSearch ? 250 : rootTree.children.length;
+  const visibleChildren = rootTree.children.slice(0, treeLimit);
 
   let globalCounter = 0;
 
@@ -131,7 +322,12 @@ export const RecordSequencePanel: React.FC<{
       <div className="p-2.5 border-b border-slate-200 space-y-2 bg-slate-50">
         <div className="flex items-center justify-between">
           <span className="font-bold text-[#0B2A4A]">
-            {sequencedCount} of {totalUnits} parts sequenced
+            {sequencedCount} of {activeTotalCount} parts sequenced
+            {(suppressedLeafIds?.size ?? 0) > 0 && (
+              <span className="ml-1 text-[10px] font-normal text-amber-700">
+                ({suppressedLeafIds?.size} suppressed)
+              </span>
+            )}
           </span>
           <div className="flex items-center gap-1">
             <button
@@ -152,7 +348,7 @@ export const RecordSequencePanel: React.FC<{
             </button>
             <button
               onClick={() => setConfirmClear(true)}
-              disabled={sequencedCount === 0}
+              disabled={recordedSteps.length === 0}
               className="p-1 rounded border border-slate-300 bg-white hover:bg-red-50 text-red-600 disabled:opacity-35"
               title="Clear sequence"
             >
@@ -164,26 +360,123 @@ export const RecordSequencePanel: React.FC<{
         <div className="w-full h-1.5 bg-slate-200 rounded overflow-hidden">
           <div className="h-full bg-[#3F7CCB] transition-all" style={{ width: `${pct}%` }} />
         </div>
+        {remainingLeafCount === 0 && activeTotalCount > 0 && (
+          <div className="text-[11px] text-emerald-700 font-semibold">
+            All {activeTotalCount} parts sequenced!
+          </div>
+        )}
 
-        {/* 3 Click-Selection Levels */}
-        <div className="grid grid-cols-3 gap-1">
-          {([
-            ['part', 'Single part'],
-            ['subassembly', 'Sub-asm'],
-            ['identical', 'All identical'],
-          ] as const).map(([lvl, lbl]) => (
-            <button
-              key={lvl}
-              onClick={() => onChangeSelectionLevel(lvl)}
-              className={`py-1 rounded border text-[11px] font-semibold ${
-                selectionLevel === lvl
-                  ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]'
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-              }`}
+        {/* Single Unified Click Selection Control */}
+        <div className="space-y-1">
+          <div className="grid grid-cols-3 gap-1">
+            {([
+              ['part', 'Part'],
+              ['subassembly', 'Sub-assembly'],
+              ['identical', 'All identical'],
+            ] as const).map(([lvl, lbl]) => (
+              <button
+                key={lvl}
+                onClick={() => onChangeSelectionLevel(lvl)}
+                className={`py-1 rounded border text-[11px] font-semibold ${
+                  selectionLevel === lvl
+                    ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {selectionLevel === 'identical' && (
+            <label className="flex items-center gap-1.5 text-[10px] text-slate-600">
+              <input
+                type="checkbox"
+                checked={matchIdenticalByGeometry}
+                onChange={onToggleMatchGeometry}
+              />
+              Match identical geometry (mesh) instead of Part No.
+            </label>
+          )}
+        </div>
+
+        {/* Dynamic Auto-Recorder Controls */}
+        <div className="p-1.5 rounded bg-white border border-slate-200 space-y-1.5">
+          <div className="flex items-center justify-between gap-1">
+            <select
+              value={autoGranularity}
+              onChange={(e) => setAutoGranularity(e.target.value as AutoRecordGranularity)}
+              aria-label="Auto-record granularity"
+              className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[10px] font-semibold text-slate-700"
             >
-              {lbl}
+              <option value="units">Auto: Sub-asms + loose parts</option>
+              <option value="leaves">Auto: Individual parts</option>
+            </select>
+            <button
+              onClick={() =>
+                onAutoRecord(sequencedCount > 0 && remainingLeafCount > 0 ? 'remaining' : 'full', autoGranularity)
+              }
+              disabled={!!isAutoRunning}
+              className="px-2 py-1 rounded bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[10px] font-semibold flex items-center gap-1 disabled:opacity-50"
+            >
+              <Sparkles size={11} />
+              {sequencedCount > 0 && remainingLeafCount > 0 ? 'Auto-Record Rest' : 'Auto-Record'}
             </button>
-          ))}
+          </div>
+          {fastenerSuggestions.length > 0 && (
+            <div className="p-1.5 rounded border border-amber-200 bg-amber-50/70 space-y-1">
+              <div className="text-[10px] font-semibold text-amber-950">
+                Repeated fasteners to group
+              </div>
+              {fastenerSuggestions.slice(0, 3).map((cluster) => (
+                <button
+                  key={`${cluster.part_no}-${cluster.mesh_id}`}
+                  type="button"
+                  onClick={() => onGroupFastener(cluster.part_no)}
+                  className="w-full px-1.5 py-1 rounded border border-amber-200 bg-white hover:bg-amber-100 text-left text-[10px] font-semibold text-[#0B2A4A]"
+                  title="Move identical loose fasteners into one sequence step; validate the result before export"
+                >
+                  Group {cluster.count} x {cluster.part_no} into one step
+                </button>
+              ))}
+            </div>
+          )}
+          {recordedSteps.length > 0 && (
+            <div className="flex items-center gap-1">
+              <button
+                onClick={onWatchPlayback}
+                className="flex-1 py-1 rounded border border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[10px] font-semibold flex items-center justify-center gap-1"
+              >
+                <Clapperboard size={11} />
+                Watch playback
+              </button>
+              {onValidateSequence && (
+                <button
+                  onClick={onValidateSequence}
+                  disabled={validating}
+                  className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] text-[10px] font-semibold disabled:opacity-45"
+                  title="Validate support & clearance without changing order"
+                >
+                  {validating ? 'Checking...' : 'Validate'}
+                </button>
+              )}
+            </div>
+          )}
+          {isAutoRunning && autoRecordJob && (
+            <div className="space-y-1">
+              <div className="w-full h-1.5 bg-slate-200 rounded overflow-hidden">
+                <div className="h-full bg-[#3F7CCB]" style={{ width: `${autoRecordJob.progress}%` }} />
+              </div>
+              <div className="flex items-center justify-between text-[10px] text-slate-600">
+                <span>{autoRecordJob.stage}</span>
+                <button
+                  onClick={onCancelAutoRecord}
+                  className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-semibold"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Visibility / Reachability Controls */}
@@ -227,7 +520,7 @@ export const RecordSequencePanel: React.FC<{
             Show All
           </button>
         </div>
-        <div className="text-[10px] text-slate-500">Tip: Shift+Drag in 3D for Box Select</div>
+        <div className="text-[10px] text-slate-500">Click part in 3D or Shift+Drag for Box Select</div>
       </div>
 
       {/* Clear Confirmation */}
@@ -251,6 +544,31 @@ export const RecordSequencePanel: React.FC<{
               Cancel
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Auto-Record Support / Interlock Warnings */}
+      {autoRecordWarnings.length > 0 && (
+        <div className="p-2 bg-amber-50 border-b border-amber-200 text-[11px] text-amber-900 space-y-0.5">
+          <div className="font-bold flex items-center justify-between gap-1">
+            <span className="flex items-center gap-1">
+              <AlertTriangle size={12} className="text-amber-600 shrink-0" />
+              Review Warnings ({autoRecordWarnings.length})
+            </span>
+            {autoRecordWarnings.length > 3 && (
+              <button
+                onClick={() => setShowAllWarnings((v) => !v)}
+                className="text-[10px] text-[#3F7CCB] hover:underline font-semibold"
+              >
+                {showAllWarnings ? 'Show fewer' : `Show all ${autoRecordWarnings.length}`}
+              </button>
+            )}
+          </div>
+          {(showAllWarnings ? autoRecordWarnings : autoRecordWarnings.slice(0, 3)).map((w, i) => (
+            <div key={i} className="text-[10px] leading-tight">
+              • {w}
+            </div>
+          ))}
         </div>
       )}
 
@@ -282,22 +600,47 @@ export const RecordSequencePanel: React.FC<{
         </div>
       )}
 
-      {/* Step Controls */}
-      <div className="px-2.5 py-1.5 border-b border-slate-200 flex items-center justify-between bg-white">
-        <span className="font-bold text-[#0B2A4A]">Steps ({recordedSteps.length})</span>
+      {/* Record Sub-Tab Switcher: [Sequence | Tree] */}
+      <div className="px-2.5 py-1.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-white">
+        <div className="flex rounded border border-slate-300 overflow-hidden text-[11px] font-semibold">
+          <button
+            onClick={() => setRecSubTab('sequence')}
+            className={`px-2 py-0.5 ${
+              recSubTab === 'sequence' ? 'bg-[#0B2A4A] text-white' : 'bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Sequence ({recordedSteps.length})
+          </button>
+          <button
+            onClick={() => setRecSubTab('tree')}
+            className={`px-2 py-0.5 ${
+              recSubTab === 'tree' ? 'bg-[#0B2A4A] text-white' : 'bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Tree ({remainingLeafCount} left)
+          </button>
+        </div>
         <button
-          onClick={onStartNewStep}
-          className="px-2 py-1 rounded bg-[#3F7CCB] text-white font-semibold text-[11px] flex items-center gap-1"
+          onClick={() => {
+            setRecSubTab('sequence');
+            onStartNewStep();
+          }}
+          className="px-2 py-1 rounded bg-[#3F7CCB] text-white font-semibold text-[11px] flex items-center gap-1 shrink-0"
         >
           <Plus size={12} />
           Start new step
         </button>
       </div>
 
-      {/* Scrollable Steps + Unsequenced */}
+      {/* Full-Height Active Record Sub-View (Sequence Steps or Expandable Parts Tree) */}
       <div className="flex-1 overflow-auto p-2 space-y-2">
-        {recordedSteps.map((st, sIdx) => {
+        {recSubTab === 'sequence' ? (
+          <>
+            {recordedSteps.map((st, sIdx) => {
           const isTarget = sIdx === activeStepIdx;
+          const stepHasWarning = st.parts.some(
+            (p) => (p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6) || p.collision_free === false
+          );
           return (
             <div
               key={`${st.step_number}-${sIdx}`}
@@ -310,7 +653,11 @@ export const RecordSequencePanel: React.FC<{
                 if (d.unitId) onMoveSeqPart(d.fromStepIdx, d.unitId, sIdx);
               }}
               className={`rounded-lg border p-2 ${
-                isTarget ? 'border-[#3F7CCB] bg-blue-50/40' : 'border-slate-200 bg-white'
+                isTarget
+                  ? 'border-[#3F7CCB] bg-blue-50/40'
+                  : stepHasWarning
+                  ? 'border-amber-300 bg-amber-50/30'
+                  : 'border-slate-200 bg-white'
               }`}
             >
               <div className="flex items-center gap-1.5 mb-1.5">
@@ -329,6 +676,11 @@ export const RecordSequencePanel: React.FC<{
                   onChange={(e) => onRenameStep(sIdx, e.target.value)}
                   className="flex-1 min-w-0 px-1.5 py-0.5 text-[11px] font-bold text-[#0B2A4A] bg-transparent border border-transparent hover:border-slate-300 focus:border-[#3F7CCB] focus:bg-white rounded focus:outline-none"
                 />
+                {st.source && (
+                  <span className="px-1 py-0.2 rounded bg-slate-100 text-slate-500 text-[9px] font-semibold uppercase shrink-0">
+                    {st.source}
+                  </span>
+                )}
               </div>
 
               <div className="space-y-1">
@@ -336,6 +688,8 @@ export const RecordSequencePanel: React.FC<{
                   globalCounter += 1;
                   const isSel = selectedSeqUnitId === p.unit_id;
                   const isEditingDir = editingDirUnitId === p.unit_id;
+                  const customAxisVal = customAxisByUnit[p.unit_id] ?? p.remove_dir.map((v) => v.toFixed(2)).join(',');
+                  const dispDist = Math.round(toDisplayUnits(p.explode_dist, units) * 100) / 100;
                   return (
                     <div
                       key={p.unit_id}
@@ -361,16 +715,30 @@ export const RecordSequencePanel: React.FC<{
                       className={`p-1.5 rounded border text-[11px] cursor-pointer ${
                         isSel
                           ? 'bg-[#FBF3D5] border-[#0B2A4A]'
+                          : p.collision_free === false
+                          ? 'bg-amber-50 border-amber-300'
                           : 'bg-slate-50 border-slate-200 hover:border-slate-300'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1 min-w-0">
                           <span className="font-bold text-slate-500 w-5 shrink-0">{globalCounter}.</span>
                           <span className="font-semibold text-[#0B2A4A] truncate">{p.part_no}</span>
-                          {p.suggested && (
-                            <span className="px-1 py-0.2 rounded bg-amber-100 text-amber-800 text-[9px] font-bold shrink-0">
-                              Suggested
+                          {p.role && (
+                            <span
+                              className={`px-1 py-0.2 rounded text-[9px] font-semibold shrink-0 ${
+                                p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-slate-200 text-slate-700'
+                              }`}
+                              title={p.confidence ? `Confidence ${Math.round(p.confidence * 100)}%` : undefined}
+                            >
+                              {p.role}
+                            </span>
+                          )}
+                          {p.collision_free === false && (
+                            <span title="Clearance interlock warning" className="inline-flex shrink-0">
+                              <AlertTriangle size={11} className="text-amber-600" />
                             </span>
                           )}
                         </div>
@@ -402,44 +770,74 @@ export const RecordSequencePanel: React.FC<{
                       {isEditingDir && (
                         <div className="mt-1.5 pt-1.5 border-t border-slate-200 space-y-1" onClick={(e) => e.stopPropagation()}>
                           <div className="flex items-center gap-1 flex-wrap">
-                            {AXES.map((ax) => (
-                              <button
-                                key={ax.label}
-                                onClick={() => onUpdatePartDir(sIdx, p.unit_id, ax.vec)}
-                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-white border border-slate-300 hover:bg-[#3F7CCB] hover:text-white"
-                              >
-                                {ax.label}
-                              </button>
-                            ))}
+                            {AXES.map((ax) => {
+                              const dot =
+                                p.remove_dir[0] * ax.vec[0] +
+                                p.remove_dir[1] * ax.vec[1] +
+                                p.remove_dir[2] * ax.vec[2];
+                              const activeAx = dot > 0.99;
+                              return (
+                                <button
+                                  key={ax.label}
+                                  onClick={() => {
+                                    setCustomAxisByUnit((prev) => {
+                                      const next = { ...prev };
+                                      delete next[p.unit_id];
+                                      return next;
+                                    });
+                                    onUpdatePartDir(sIdx, p.unit_id, ax.vec);
+                                  }}
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                    activeAx
+                                      ? 'bg-[#3F7CCB] text-white border-[#3F7CCB]'
+                                      : 'bg-white border-slate-300 hover:bg-[#3F7CCB] hover:text-white'
+                                  }`}
+                                >
+                                  {ax.label}
+                                </button>
+                              );
+                            })}
                             <input
                               type="number"
-                              value={Math.round(p.explode_dist)}
-                              onChange={(e) =>
+                              min={0}
+                              step="any"
+                              value={dispDist}
+                              onChange={(e) => {
+                                const valMm = fromDisplayUnits(parseFloat(e.target.value) || 0, units);
                                 onUpdatePartDir(
                                   sIdx,
                                   p.unit_id,
                                   p.remove_dir,
-                                  Math.max(20, parseFloat(e.target.value) || 200)
-                                )
-                              }
+                                  Math.max(0, Math.min(Math.max(1200, modelDiagMm * 2), valMm))
+                                );
+                              }}
                               className="w-16 px-1 py-0.5 text-[10px] border border-slate-300 rounded bg-white"
-                              title="Travel distance (mm)"
+                              title={`Travel distance (${formatDim(p.explode_dist, units)})`}
                             />
                           </div>
                           <div className="flex items-center gap-1">
                             <input
                               type="text"
-                              value={customAxis}
-                              onChange={(e) => setCustomAxis(e.target.value)}
+                              value={customAxisVal}
+                              onChange={(e) =>
+                                setCustomAxisByUnit((prev) => ({ ...prev, [p.unit_id]: e.target.value }))
+                              }
                               placeholder="dx,dy,dz"
                               className="flex-1 px-1.5 py-0.5 text-[10px] border border-slate-300 rounded bg-white"
                             />
                             <button
                               onClick={() => {
-                                const parts = customAxis.split(',').map((v) => parseFloat(v.trim()));
+                                const parts = customAxisVal.split(',').map((v) => parseFloat(v.trim()));
                                 if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
-                                  const len = Math.hypot(parts[0], parts[1], parts[2]) || 1;
-                                  onUpdatePartDir(sIdx, p.unit_id, [parts[0] / len, parts[1] / len, parts[2] / len]);
+                                  const len = Math.hypot(parts[0], parts[1], parts[2]);
+                                  if (len > 1e-6) {
+                                    onUpdatePartDir(sIdx, p.unit_id, [parts[0] / len, parts[1] / len, parts[2] / len]);
+                                    setCustomAxisByUnit((prev) => {
+                                      const next = { ...prev };
+                                      delete next[p.unit_id];
+                                      return next;
+                                    });
+                                  }
                                 }
                               }}
                               className="px-1.5 py-0.5 rounded bg-[#0B2A4A] text-white text-[10px] font-semibold"
@@ -457,78 +855,61 @@ export const RecordSequencePanel: React.FC<{
           );
         })}
 
-        {insertTarget && (
-          <div className="p-1.5 rounded bg-blue-50 border border-[#3F7CCB] text-[10px] flex items-center justify-between">
-            <span>
-              Inserting before item #{insertTarget.index + 1} in S{insertTarget.stepIdx + 1}
-            </span>
-            <button onClick={() => setInsertTarget(null)} className="text-slate-600 font-bold">
-              Cancel
-            </button>
-          </div>
-        )}
-
-        {/* Unsequenced Parts + Auto-fill */}
-        <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
-          <div
-            onClick={() => setShowUnseq(!showUnseq)}
-            className="px-2.5 py-1.5 bg-slate-100 flex items-center justify-between cursor-pointer"
-          >
-            <span className="font-bold text-slate-700 flex items-center gap-1">
-              {showUnseq ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              Unsequenced ({unsequencedUnits.length})
-            </span>
-            {unsequencedUnits.length > 0 && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onAutofillRest();
-                }}
-                className="px-2 py-0.5 rounded bg-[#0B2A4A] text-white text-[10px] font-semibold flex items-center gap-1 hover:bg-[#133b66]"
-              >
-                <Sparkles size={11} />
-                Auto-fill the rest
-              </button>
+            {insertTarget && (
+              <div className="p-1.5 rounded bg-blue-50 border border-[#3F7CCB] text-[10px] flex items-center justify-between">
+                <span>
+                  Inserting before item #{insertTarget.index + 1} in S{insertTarget.stepIdx + 1}
+                </span>
+                <button onClick={() => setInsertTarget(null)} className="text-slate-600 font-bold">
+                  Cancel
+                </button>
+              </div>
             )}
-          </div>
-          {showUnseq && (
-            <div className="max-h-48 overflow-auto divide-y divide-slate-100">
-              {unsequencedUnits.map((u) => (
-                <div key={u.id} className="px-2 py-1 flex items-center justify-between gap-1 hover:bg-slate-50">
-                  <span className="truncate font-medium text-slate-700">{u.part_no || u.step_name}</span>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      onClick={() => onHighlightIn3D(u)}
-                      className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] hover:bg-slate-100 flex items-center gap-0.5"
-                      title="Select in 3D"
-                    >
-                      <Crosshair size={10} />
-                      3D
-                    </button>
-                    <button
-                      onClick={() => {
-                        if (insertTarget) {
-                          onInsertUnsequenced(u.id, insertTarget.stepIdx, insertTarget.index);
-                          setInsertTarget(null);
-                        } else {
-                          onInsertUnsequenced(u.id, activeStepIdx);
-                        }
-                      }}
-                      className="px-1.5 py-0.5 rounded bg-[#3F7CCB] text-white text-[10px] font-semibold"
-                    >
-                      +Add
-                    </button>
-                  </div>
-                </div>
+          </>
+        ) : (
+          <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+            <div className="p-1.5 border-b border-slate-100 relative">
+              <Search size={12} className="absolute left-3 top-3 text-slate-400" />
+              <input
+                type="text"
+                value={treeSearch}
+                onChange={(e) => setTreeSearch(e.target.value)}
+                placeholder="Filter parts or sub-assemblies..."
+                className="w-full pl-6 pr-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#3F7CCB]"
+              />
+            </div>
+            <div className="divide-y divide-slate-100">
+              {visibleChildren.map((node) => (
+                <RecordTreeNode
+                  key={node.id}
+                  node={node}
+                  depth={0}
+                  search={treeSearch}
+                  sequencedLeafIds={sequencedLeafIds}
+                  onHighlightIn3D={onHighlightIn3D}
+                  onAddNode={(targetNode) => {
+                    if (insertTarget) {
+                      onInsertNode(targetNode, insertTarget.stepIdx, insertTarget.index);
+                      setInsertTarget(null);
+                    } else {
+                      onInsertNode(targetNode, activeStepIdx);
+                    }
+                  }}
+                />
               ))}
-              {unsequencedUnits.length === 0 && (
+              {rootTree.children.length > treeLimit && (
+                <div className="p-2 text-center text-[10px] text-slate-500">
+                  Showing first {treeLimit} of {rootTree.children.length} units — use filter to locate parts.
+                </div>
+              )}
+              {remainingLeafCount === 0 && (
                 <div className="p-2 text-center text-[11px] text-emerald-700 font-semibold">
-                  All parts sequenced!
+                  All {totalLeafCount} parts sequenced!
                 </div>
               )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

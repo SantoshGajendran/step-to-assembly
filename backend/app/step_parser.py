@@ -35,14 +35,18 @@ from OCP.XCAFDoc import (
 
 from .models import AssemblyNode, BomLine, BoundingBox
 
+PARSER_VERSION = 2
+
 _PART_CODE_RE = re.compile(r"^[A-Z0-9]+(?:-[A-Z0-9]+)*$")
+_STEP_EXT_RE = re.compile(r"\.(?:step|stp)$", re.IGNORECASE)
 
 
 def normalize_part_no(step_name: str) -> str:
-    """Derive clean Part No. from raw STEP node name (matching sample.pdf conventions)."""
+    """Derive clean Part No. from raw STEP node name."""
     name = (step_name or "").strip()
     if not name or name.upper() == "NONE":
         return ""
+    name = _STEP_EXT_RE.sub("", name).strip()
     if "_" in name:
         prefix, rest = name.split("_", 1)
         if rest.lower() == "default":
@@ -155,15 +159,20 @@ def compute_file_hash(path: Path) -> str:
 def parse_step_file(
     step_path: Path,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> ParsedStep:
     """Parse a STEP file via OpenCascade XCAF into an AssemblyNode tree and prototype shapes."""
     if not step_path.exists():
         raise FileNotFoundError(f"STEP file not found: {step_path}")
+    if cancel_check and cancel_check():
+        raise RuntimeError("STEP import cancelled by user.")
 
     if progress_cb:
         progress_cb(5.0, "Hashing STEP file")
     file_hash = compute_file_hash(step_path)
 
+    if cancel_check and cancel_check():
+        raise RuntimeError("STEP import cancelled by user.")
     if progress_cb:
         progress_cb(10.0, "Reading STEP geometry & XCAF assembly tree")
 
@@ -177,9 +186,13 @@ def parse_step_file(
     status = reader.ReadFile(str(step_path))
     if status != IFSelect_RetDone:
         raise ValueError(f"Failed to read STEP file '{step_path.name}' (status={status}).")
+    if cancel_check and cancel_check():
+        raise RuntimeError("STEP import cancelled by user.")
 
     if not reader.Transfer(doc):
         raise ValueError(f"Failed to transfer STEP XCAF document for '{step_path.name}'.")
+    if cancel_check and cancel_check():
+        raise RuntimeError("STEP import cancelled by user.")
 
     shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     color_tool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
@@ -196,6 +209,8 @@ def parse_step_file(
     node_counter = 0
 
     def get_or_create_prototype(ref_lbl: TDF_Label, step_name: str, color: Optional[list[float]]) -> PrototypeShape:
+        if cancel_check and cancel_check():
+            raise RuntimeError("STEP import cancelled by user.")
         entry = _get_label_entry(ref_lbl)
         if entry not in prototypes:
             shape = shape_tool.GetShape_s(ref_lbl)
@@ -344,23 +359,103 @@ def parse_step_file(
             leaf_instances.append(node)
         return node
 
+    def _split_compound_node(target: AssemblyNode, ref_shape: TopoDS_Shape, entry_key: str) -> list[AssemblyNode]:
+        """Split a multi-solid compound part into individual solid part nodes."""
+        solids: list[TopoDS_Shape] = []
+        exp = TopExp_Explorer(ref_shape, TopAbs_SOLID)
+        while exp.More():
+            solids.append(TopoDS.Solid_s(exp.Current()))
+            exp.Next()
+        if len(solids) <= 1:
+            return []
+        w_mat = np.array(target.transform, dtype=np.float64).reshape(4, 4)
+        base_name = target.step_name or target.part_no or "Part"
+        base_pno = target.part_no or base_name
+        split_nodes: list[AssemblyNode] = []
+        for s_idx, solid in enumerate(solids, start=1):
+            nonlocal node_counter
+            node_counter += 1
+            cid = f"node_{node_counter}"
+            cname = f"{base_name}_{s_idx}"
+            cpart = f"{base_pno}-{s_idx}" if base_pno else f"Part-{s_idx}"
+            c_vol, c_lbox = _shape_volume_and_bbox(solid)
+            c_mid = hashlib.sha1(f"{entry_key}:{s_idx}:{cname}".encode("utf-8")).hexdigest()[:12]
+            prototypes[f"{entry_key}_{s_idx}"] = PrototypeShape(
+                mesh_id=c_mid,
+                step_name=cname,
+                part_no=cpart,
+                shape=solid,
+                volume_mm3=c_vol,
+                local_bbox=c_lbox,
+                color=target.color,
+            )
+            c_node = AssemblyNode(
+                id=cid,
+                instance_name=cname,
+                step_name=cname,
+                part_no=cpart,
+                node_type="part",
+                transform=target.transform,
+                color=target.color,
+                volume_mm3=round(c_vol, 3),
+                bbox=_transform_bbox(c_lbox, w_mat),
+                mesh_id=c_mid,
+                children=[],
+            )
+            split_nodes.append(c_node)
+        return split_nodes
+
+    def _recompute_root_metrics(root_node: AssemblyNode) -> None:
+        root_node.volume_mm3 = round(sum(c.volume_mm3 for c in root_node.children), 3)
+        child_boxes = [c.bbox for c in root_node.children if c.bbox is not None]
+        if child_boxes:
+            root_node.bbox = BoundingBox(
+                min=[min(b.min[i] for b in child_boxes) for i in range(3)],
+                max=[max(b.max[i] for b in child_boxes) for i in range(3)],
+            )
+
     identity = np.eye(4, dtype=np.float64)
     if roots.Length() == 1:
         tree = walk(roots.Value(1), identity, is_root=True)
         assembly_name = tree.part_no or tree.step_name or step_path.stem
     else:
         children = [walk(roots.Value(i), identity, is_root=False) for i in range(1, roots.Length() + 1)]
-        assembly_name = step_path.stem
+        assembly_name = normalize_part_no(step_path.stem) or step_path.stem
         tree = AssemblyNode(
             id="node_0",
             instance_name=assembly_name,
             step_name=assembly_name,
-            part_no=normalize_part_no(assembly_name),
+            part_no=assembly_name,
             node_type="assembly",
             transform=[float(x) for x in identity.ravel().tolist()],
             volume_mm3=round(sum(c.volume_mm3 for c in children), 3),
             children=children,
         )
+        _recompute_root_metrics(tree)
+
+    # Unwrap redundant single-child wrapper subassemblies (e.g. Root -> Wrapper.STEP -> Actual Parts/Subs)
+    while (
+        tree.node_type == "assembly"
+        and len(tree.children) == 1
+        and tree.children[0].node_type == "subassembly"
+        and len(tree.children[0].children) > 0
+    ):
+        wrapper = tree.children[0]
+        tree.children = wrapper.children
+        _recompute_root_metrics(tree)
+
+    # If the unwrapped tree still holds only a single leaf part whose shape is a multi-solid compound, split it
+    if len(tree.children) == 1 and tree.children[0].node_type == "part":
+        sole = tree.children[0]
+        proto_entry = next((k for k, v in prototypes.items() if v.mesh_id == sole.mesh_id), None)
+        if proto_entry is not None:
+            split_children = _split_compound_node(sole, prototypes[proto_entry].shape, proto_entry)
+            if split_children:
+                prototypes.pop(proto_entry, None)
+                leaf_instances[:] = [l for l in leaf_instances if l.id != sole.id]
+                leaf_instances.extend(split_children)
+                tree.children = split_children
+                _recompute_root_metrics(tree)
 
     if progress_cb:
         progress_cb(35.0, f"Parsed {len(leaf_instances)} part instances ({len(prototypes)} unique)")

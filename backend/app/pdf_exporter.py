@@ -1,4 +1,4 @@
-"""A3 landscape vector PDF, PNG, and BOM CSV/XLSX exporters."""
+"""Unified sheet layout planner, A3/A4 vector PDF, interactive HTML, PNG, and BOM exporters."""
 
 from __future__ import annotations
 
@@ -6,19 +6,18 @@ import base64
 import csv
 import io
 import json
+import re
 import zipfile
 from datetime import date
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
-import fitz
 import numpy as np
-import openpyxl
-import trimesh
-from openpyxl.styles import Font, PatternFill
-from playwright.sync_api import sync_playwright
 
-from .models import AssemblyNode, ImportResult
+from .browser_utils import launch_chromium_browser
+from .i18n.translator import get_strings, tr
+from .models import AssemblyNode, ImportResult, SubassemblySpec
+from .project_migration import recompute_step_boms
 
 
 def _collect_leaves(node: AssemblyNode) -> list[AssemblyNode]:
@@ -42,60 +41,84 @@ def _resolve_steps_for_export(
     result: ImportResult,
     sequence_source: Literal["automatic", "recorded"] = "automatic",
 ):
-    """Return (active_steps, source_label) for PDF export."""
+    """Return (active_steps, source_label) for PDF/HTML export."""
     if (
         sequence_source == "recorded"
         and result.recorded_sequence is not None
         and len(result.recorded_sequence.steps) > 0
     ):
-        from .models import AssemblyStep, BomLine
+        from .models import AssemblyStep
 
         resolved: list[AssemblyStep] = []
         for idx, st in enumerate(result.recorded_sequence.steps, start=1):
-            bom_counts: dict[tuple[str, str], dict] = {}
-            for p in st.parts:
-                key = (p.part_no, p.step_name)
-                if key not in bom_counts:
-                    bom_counts[key] = {
-                        "part_no": p.part_no,
-                        "qty": 0,
-                        "step_name": p.step_name,
-                        "node_type": "subassembly" if p.node_type == "subassembly" else "part",
-                        "volume_mm3": 0.0,
-                    }
-                bom_counts[key]["qty"] += 1
             title = (st.title or "").strip()
             if not title:
                 pns = ", ".join(list(dict.fromkeys(p.part_no for p in st.parts))[:3])
                 title = f"Step {idx} - {pns or 'Assembly'}"
+            notes = st.notes or f"PRELIMINARY: Install {', '.join(dict.fromkeys(p.part_no for p in st.parts))}."
             resolved.append(
-                AssemblyStep(
-                    step_number=idx,
-                    title=title,
-                    notes=st.notes or f"PRELIMINARY: Install {', '.join(k[0] for k in bom_counts)}.",
-                    bom=[BomLine(**v) for v in bom_counts.values()],
-                    parts=st.parts,
+                st.model_copy(
+                    update={
+                        "step_number": idx,
+                        "title": title,
+                        "notes": notes,
+                    }
                 )
             )
-        return resolved, "My clicked sequence"
+        return recompute_step_boms(resolved, result.tree), "My clicked sequence"
     return result.steps, "Automatic"
 
 
-def build_sheet_specs(
+def _subassembly_key(sub: SubassemblySpec) -> str:
+    return sub.subassembly_id or sub.representative_id or sub.part_no
+
+
+def filter_subassemblies(
+    result: ImportResult,
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[list[str]] = None,
+) -> list[SubassemblySpec]:
+    """Filter sub-assemblies according to toggle + explicit ID selection."""
+    inc = result.settings.include_subassemblies if include_subassemblies is None else include_subassemblies
+    if not inc:
+        return []
+    ids = result.settings.included_subassembly_ids if included_subassembly_ids is None else included_subassembly_ids
+    if ids is None:
+        return list(result.subassemblies)
+    allowed = set(ids)
+    return [s for s in result.subassemblies if _subassembly_key(s) in allowed]
+
+
+def plan_sheets(
     result: ImportResult,
     lock_camera: bool = False,
     sequence_source: Literal["automatic", "recorded"] = "automatic",
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[list[str]] = None,
 ) -> list[dict]:
-    """Build ordered sheet specification dicts (Overview, Sub-assemblies, Steps, Rear view)."""
-    all_leaves = _collect_leaves(result.tree)
+    """
+    Single canonical sheet layout planner consumed by 2D PDF, 3D cover/instruction pages,
+    PNG export, and Live Export Preview.
+    """
+    suppressed_set = set(result.settings.suppressed_leaf_ids or [])
+    all_leaves = [l for l in _collect_leaves(result.tree) if l.id not in suppressed_set]
     leaf_by_id = {l.id: l for l in all_leaves}
     today_str = date.today().isoformat()
     active_steps, _ = _resolve_steps_for_export(result, sequence_source)
+    active_subs = filter_subassemblies(result, include_subassemblies, included_subassembly_ids)
+    page_size = result.settings.page_size
+    company_name = result.settings.company_name or ""
+    lang = result.settings.export_language or "en"
+    strings = get_strings(lang)
+    brand_ctx = {
+        "doc_number": result.settings.doc_number or "",
+        "revision": result.settings.revision or "",
+        "logo_data_uri": result.settings.logo_data_uri or "",
+        "monochrome_print": bool(result.settings.monochrome_print),
+        "strings": strings,
+    }
 
-    total_sheets = 1 + len(result.subassemblies) + len(active_steps) + 1
-    specs: list[dict] = []
-
-    # Sheet 1: Overview — order top-level BOM by installation sequence
+    # Sheet 1: Overview — order top-level BOM by installation sequence (BOM invariant across sub toggle)
     bom_by_key = {(b.part_no, b.step_name): b for b in result.top_level_bom}
     ordered_bom = []
     seen_bom_keys = set()
@@ -111,10 +134,37 @@ def build_sheet_specs(
             seen_bom_keys.add(k)
             ordered_bom.append(b)
 
-    overview_notes = [
-        f"Build order: sub-assemblies (sheets 2-{1 + len(result.subassemblies)}), then main steps 1-{len(active_steps)}."
+    base_overview_rows = 24 if page_size == "A4" else 38
+    max_cont_rows = 34 if page_size == "A4" else 52
+    # Reserve space for extra duplicate/subassembly notes so BOM never pushes notes over title block
+    max_overview_rows = max(14, base_overview_rows)
+    if len(result.checks.duplicates) + len(result.checks.single_part_subassemblies) > 2:
+        extra_lines = len(result.checks.duplicates) + (1 if result.checks.single_part_subassemblies else 0)
+        max_overview_rows = max(14, base_overview_rows - extra_lines * 2)
+    overview_bom = ordered_bom[:max_overview_rows]
+    overflow_bom = ordered_bom[max_overview_rows:]
+    cont_chunks = [
+        overflow_bom[i : i + max_cont_rows] for i in range(0, len(overflow_bom), max_cont_rows)
     ]
-    if result.checks.single_part_subassemblies:
+
+    sub_start = 2 + len(cont_chunks)
+    sub_end = sub_start + len(active_subs) - 1
+
+    overview_notes: list[str] = []
+    if len(active_subs) > 0:
+        overview_notes.append(
+            f"Build order: sub-assemblies (sheets {sub_start}-{sub_end}), then main steps 1-{len(active_steps)}."
+        )
+    else:
+        overview_notes.append(f"Build order: main assembly steps 1-{len(active_steps)}.")
+
+    if cont_chunks:
+        overview_notes.append(
+            f"Top-level BOM continued on sheet{'s' if len(cont_chunks) > 1 else ''} 2"
+            + (f"-{1 + len(cont_chunks)}" if len(cont_chunks) > 1 else "")
+            + "."
+        )
+    if result.checks.single_part_subassemblies and len(active_subs) > 0:
         overview_notes.append(
             "Single-part sub-assemblies (no exploded sheet): "
             + ", ".join(result.checks.single_part_subassemblies)
@@ -123,20 +173,27 @@ def build_sheet_specs(
     for d in result.checks.duplicates:
         overview_notes.append(d.message)
 
+    specs: list[dict] = []
+
+    overview_title = f"{result.assembly_name} - {tr(lang, 'overview_title')}"
     specs.append(
         {
+            "kind": "overview",
             "sheet_num": 1,
-            "total_sheets": total_sheets,
-            "title": f"{result.assembly_name} - Assembly Overview",
+            "total_sheets": 0,
+            "title": overview_title,
             "subtitle": "Top-level bill of materials (sub-assemblies count as one line)",
             "assembly_name": result.assembly_name,
+            "company_name": company_name,
             "filename": result.filename,
             "date_str": today_str,
             "units": result.units,
-            "bom": [b.model_dump() for b in ordered_bom],
+            "page_size": page_size,
+            "bom": [b.model_dump() for b in overview_bom],
             "notes": overview_notes,
             "fixed_quadrant": 0,
             "auto_quadrant": False,
+            **brand_ctx,
             "instances": [
                 {
                     "mesh_id": l.mesh_id,
@@ -152,9 +209,34 @@ def build_sheet_specs(
         }
     )
 
-    # Sheets 2..k: Multi-part sub-assemblies
-    sheet_idx = 2
-    for sub in result.subassemblies:
+    for c_idx, chunk in enumerate(cont_chunks, start=1):
+        cont_title = tr(lang, "bom_cont_title", cur=c_idx, total=len(cont_chunks))
+        specs.append(
+            {
+                "kind": "bom_cont",
+                "sheet_num": 0,
+                "total_sheets": 0,
+                "title": f"{result.assembly_name} - {cont_title}",
+                "subtitle": "Continued bill of materials from Assembly Overview",
+                "assembly_name": result.assembly_name,
+                "company_name": company_name,
+                "filename": result.filename,
+                "date_str": today_str,
+                "units": result.units,
+                "page_size": page_size,
+                "bom": [b.model_dump() for b in chunk],
+                "notes": ["See Sheet 1 for full assembly overview."],
+                "fixed_quadrant": 0,
+                "auto_quadrant": False,
+                **brand_ctx,
+                "instances": [],
+                "arrows": [],
+            }
+        )
+
+    # Multi-part sub-assemblies (only when included)
+    sub_cams = result.settings.subassembly_cameras or {}
+    for sub in active_subs:
         sub_instances = []
         sub_arrows = []
         label_counter = 1
@@ -163,21 +245,19 @@ def build_sheet_specs(
             if not leaf or not leaf.mesh_id:
                 continue
             if sp.is_base:
-                tr = leaf.transform
-                role = "overview"  # light blue
+                tr_mat = leaf.transform
+                role = "overview"
             else:
-                dx, dy, dz = (v * sp.explode_dist * 0.85 for v in sp.explode_dir)
-                tr = _translate_matrix(leaf.transform, dx, dy, dz)
-                role = "new"  # blue
+                dx, dy, dz = (v * sp.explode_dist for v in sp.explode_dir)
+                tr_mat = _translate_matrix(leaf.transform, dx, dy, dz)
+                role = "new"
                 if leaf.bbox:
                     c = [0.5 * (leaf.bbox.min[i] + leaf.bbox.max[i]) for i in range(3)]
-                    sub_arrows.append(
-                        {"start": [c[0] + dx, c[1] + dy, c[2] + dz], "end": c}
-                    )
+                    sub_arrows.append({"start": [c[0] + dx, c[1] + dy, c[2] + dz], "end": c})
             sub_instances.append(
                 {
                     "mesh_id": leaf.mesh_id,
-                    "transform": tr,
+                    "transform": tr_mat,
                     "role": role,
                     "label_id": label_counter,
                     "part_no": sp.part_no,
@@ -185,27 +265,34 @@ def build_sheet_specs(
             )
             label_counter += 1
 
+        skey = _subassembly_key(sub)
+        scam = sub_cams.get(skey)
         specs.append(
             {
-                "sheet_num": sheet_idx,
-                "total_sheets": total_sheets,
-                "title": f"Sub-assembly {sub.part_no}",
+                "kind": "subassembly",
+                "subassembly_id": skey,
+                "sheet_num": 0,
+                "total_sheets": 0,
+                "title": f"Sub-assembly {sub.part_no}" if lang == "en" else tr(lang, "sub_prefix", part_no=sub.part_no, qty=sub.qty_per_top_level),
                 "subtitle": f"STEP name: {sub.step_name}  |  quantity per {result.assembly_name}: {sub.qty_per_top_level}",
                 "assembly_name": result.assembly_name,
+                "company_name": company_name,
                 "filename": result.filename,
                 "date_str": today_str,
                 "units": result.units,
+                "page_size": page_size,
                 "bom": [b.model_dump() for b in sub.bom],
                 "notes": sub.notes,
                 "fixed_quadrant": 0,
-                "auto_quadrant": not lock_camera,
+                "auto_quadrant": not lock_camera and scam is None,
+                "custom_camera": scam.model_dump() if scam is not None else None,
+                **brand_ctx,
                 "instances": sub_instances,
                 "arrows": sub_arrows,
             }
         )
-        sheet_idx += 1
 
-    # Main Steps 1..M
+    # Main Steps 1..M (single source of truth for explode_dist & remove_dir)
     prev_leaf_ids: set[str] = set()
     for step in active_steps:
         step_instances = []
@@ -213,27 +300,19 @@ def build_sheet_specs(
         new_leaf_map = {}
         label_counter = 1
 
-        # Group by unique part_no installation order so identical parts align & later parts sit higher
-        part_ranks: dict[str, int] = {}
         for sp in step.parts:
-            if sp.part_no not in part_ranks:
-                part_ranks[sp.part_no] = len(part_ranks)
-
-        for p_idx, sp in enumerate(step.parts):
+            active_sp_lids = [lid for lid in sp.leaf_ids if lid not in suppressed_set]
+            if not active_sp_lids:
+                continue
             rdir = list(sp.remove_dir)
-            # Ensure vertical moves explode upward (+Y) so install arrows point top-to-down (-Y)
-            if rdir[1] < -0.25:
-                rdir = [rdir[0], abs(rdir[1]), rdir[2]]
-            rank = part_ranks[sp.part_no]
-            stagger_mult = 0.0 if (step.step_number == 1 and rank == 0) else (0.55 + 0.55 * (rank - (1 if step.step_number == 1 else 0)))
-            eff_dist = sp.explode_dist * stagger_mult
+            eff_dist = float(sp.explode_dist)
             dx, dy, dz = (v * eff_dist for v in rdir)
             c = sp.center
             if eff_dist > 10.0:
                 step_arrows.append({"start": [c[0] + dx, c[1] + dy, c[2] + dz], "end": c})
             lid_id = label_counter
             label_counter += 1
-            for lid in sp.leaf_ids:
+            for lid in active_sp_lids:
                 new_leaf_map[lid] = (sp, (dx, dy, dz), lid_id)
 
         for l in all_leaves:
@@ -261,45 +340,62 @@ def build_sheet_specs(
                     }
                 )
 
+        step_meta = {
+            "tools_required": list(step.tools_required or []),
+            "torque_spec": step.torque_spec or "",
+            "safety_warning": step.safety_warning or "",
+            "estimated_minutes": step.estimated_minutes,
+        }
         specs.append(
             {
-                "sheet_num": sheet_idx,
-                "total_sheets": total_sheets,
+                "kind": "step",
+                "step_number": step.step_number,
+                "sheet_num": 0,
+                "total_sheets": 0,
                 "title": step.title,
                 "subtitle": f"Main assembly step {step.step_number} of {len(active_steps)}",
                 "assembly_name": result.assembly_name,
+                "company_name": company_name,
                 "filename": result.filename,
                 "date_str": today_str,
                 "units": result.units,
+                "page_size": page_size,
                 "bom": [b.model_dump() for b in step.bom],
                 "notes": [step.notes],
+                "step_meta": step_meta,
                 "fixed_quadrant": 0,
-                "auto_quadrant": not lock_camera,
+                "auto_quadrant": not lock_camera and step.camera is None,
+                "custom_camera": step.camera.model_dump() if step.camera is not None else None,
+                **brand_ctx,
                 "instances": step_instances,
                 "arrows": step_arrows,
             }
         )
-        sheet_idx += 1
         prev_leaf_ids.update(new_leaf_map.keys())
 
     # Final sheet: Completed Assembly (rear view)
+    rear_title = tr(lang, "rear_title")
     specs.append(
         {
-            "sheet_num": total_sheets,
-            "total_sheets": total_sheets,
-            "title": f"{result.assembly_name} - Completed Assembly (rear view)",
+            "kind": "rear",
+            "sheet_num": 0,
+            "total_sheets": 0,
+            "title": f"{result.assembly_name} - {rear_title}",
             "subtitle": "",
             "assembly_name": result.assembly_name,
+            "company_name": company_name,
             "filename": result.filename,
             "date_str": today_str,
             "units": result.units,
+            "page_size": page_size,
             "bom": [],
             "notes": [
-                "Front view: see sheet 1.",
+                tr(lang, "front_ref"),
                 "Check all fasteners tight, doors aligned, panels flush.",
             ],
             "fixed_quadrant": 2,
             "auto_quadrant": False,
+            **brand_ctx,
             "instances": [
                 {
                     "mesh_id": l.mesh_id,
@@ -314,24 +410,94 @@ def build_sheet_specs(
             "arrows": [],
         }
     )
+
+    total_sheets = len(specs)
+    for idx, sp in enumerate(specs, start=1):
+        sp["sheet_num"] = idx
+        sp["total_sheets"] = total_sheets
     return specs
 
 
-def _parse_page_range(page_range: Optional[str], total_sheets: int) -> set[int]:
+def summarize_sheet_plan(
+    result: ImportResult,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[list[str]] = None,
+) -> dict:
+    """Return lightweight sheet count breakdown for Live Export Preview."""
+    specs = plan_sheets(
+        result,
+        sequence_source=sequence_source,
+        include_subassemblies=include_subassemblies,
+        included_subassembly_ids=included_subassembly_ids,
+    )
+    counts = {"overview": 0, "bom_cont": 0, "subassembly": 0, "step": 0, "rear": 0}
+    for s in specs:
+        k = s.get("kind", "step")
+        if k in counts:
+            counts[k] += 1
+    parts_txt = ["overview"]
+    if counts["bom_cont"] > 0:
+        parts_txt.append(f"{counts['bom_cont']} BOM cont.")
+    if counts["subassembly"] > 0:
+        parts_txt.append(f"{counts['subassembly']} sub-assembl{'y' if counts['subassembly'] == 1 else 'ies'}")
+    parts_txt.append(f"{counts['step']} step{'' if counts['step'] == 1 else 's'}")
+    parts_txt.append("rear")
+    return {
+        "total_sheets": len(specs),
+        "counts": counts,
+        "summary_text": f"{len(specs)} sheets: {', '.join(parts_txt)}",
+    }
+
+
+def build_sheet_specs(
+    result: ImportResult,
+    lock_camera: bool = False,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[list[str]] = None,
+) -> list[dict]:
+    """Alias for canonical `plan_sheets`."""
+    return plan_sheets(
+        result,
+        lock_camera=lock_camera,
+        sequence_source=sequence_source,
+        include_subassemblies=include_subassemblies,
+        included_subassembly_ids=included_subassembly_ids,
+    )
+
+
+def parse_page_range(page_range: Optional[str], total_sheets: int) -> set[int]:
     if not page_range or page_range.strip().lower() in ("all", "*"):
         return set(range(1, total_sheets + 1))
     selected: set[int] = set()
     for part in page_range.split(","):
         part = part.strip()
+        if not part:
+            continue
         if "-" in part:
             a, b = part.split("-", 1)
-            lo, hi = max(1, int(a)), min(total_sheets, int(b))
-            selected.update(range(lo, hi + 1))
+            if not (a.strip().isdigit() and b.strip().isdigit()):
+                raise ValueError(f"Invalid page range segment '{part}'. Use e.g. '1-5, 8'.")
+            lo, hi = int(a), int(b)
+            if lo > hi:
+                lo, hi = hi, lo
+            lo, hi = max(1, lo), min(total_sheets, hi)
+            if lo <= hi:
+                selected.update(range(lo, hi + 1))
         elif part.isdigit():
             v = int(part)
             if 1 <= v <= total_sheets:
                 selected.add(v)
-    return selected or set(range(1, total_sheets + 1))
+        else:
+            raise ValueError(f"Invalid page number '{part}'. Use numbers or ranges like '1-5, 8'.")
+    if not selected:
+        raise ValueError(f"No valid sheets matched range '{page_range}' (total {total_sheets} sheets).")
+    return selected
+
+
+def _parse_page_range(page_range: Optional[str], total_sheets: int) -> set[int]:
+    return parse_page_range(page_range, total_sheets)
 
 
 def export_pdf_and_pngs(
@@ -345,22 +511,36 @@ def export_pdf_and_pngs(
     page_range: Optional[str] = None,
     step_number: Optional[int] = None,
     sequence_source: Literal["automatic", "recorded"] = "automatic",
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[list[str]] = None,
+    warnings_acknowledged: bool = False,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> tuple[Path, Optional[Path]]:
-    """Render selected sheets via headless Chromium/Edge + Three.js into A3 landscape vector PDF."""
+    """Render selected sheets via headless Chromium + Three.js into A3/A4 vector PDF."""
+    from pypdf import PdfReader, PdfWriter
+    from playwright.sync_api import sync_playwright
+
     out_dir = output_dir if output_dir is not None else (cache_dir / result.file_hash / "exports")
     out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_name = filename or f"{result.assembly_name}_Assembly_Steps.pdf"
+    safe_asm = re.sub(r"[^\w.\- ()]", "_", result.assembly_name or "").strip() or "assembly"
+    raw_name = Path(filename).name if filename else f"{safe_asm}_Assembly_Steps.pdf"
+    pdf_name = re.sub(r"[^\w.\- ()]", "_", raw_name).strip() or f"{safe_asm}_Assembly_Steps.pdf"
     if not pdf_name.lower().endswith(".pdf"):
         pdf_name += ".pdf"
     pdf_path = out_dir / pdf_name
-    png_zip_path = out_dir / f"{result.assembly_name}_Sheets_PNG.zip" if export_pngs else None
+    png_zip_path = out_dir / f"{safe_asm}_Sheets_PNG.zip" if export_pngs else None
 
-    all_specs = build_sheet_specs(result, lock_camera=lock_camera, sequence_source=sequence_source)
+    all_specs = plan_sheets(
+        result,
+        lock_camera=lock_camera,
+        sequence_source=sequence_source,
+        include_subassemblies=include_subassemblies,
+        included_subassembly_ids=included_subassembly_ids,
+    )
     _, src_label = _resolve_steps_for_export(result, sequence_source)
     if step_number is not None:
-        target_sheet = 1 + len(result.subassemblies) + step_number
-        specs = [s for s in all_specs if s["sheet_num"] == target_sheet]
+        specs = [s for s in all_specs if s.get("step_number") == step_number]
     else:
         allowed = _parse_page_range(page_range, len(all_specs))
         specs = [s for s in all_specs if s["sheet_num"] in allowed]
@@ -368,22 +548,20 @@ def export_pdf_and_pngs(
     if not specs:
         specs = all_specs
 
-    page_w = "297mm" if result.settings.page_size == "A4" else "420mm"
-    page_h = "210mm" if result.settings.page_size == "A4" else "297mm"
+    is_a4 = result.settings.page_size == "A4"
+    page_w = "297mm" if is_a4 else "420mm"
+    page_h = "210mm" if is_a4 else "297mm"
+    vp_w, vp_h = (1123, 794) if is_a4 else (1587, 1123)
 
-    merged_doc = fitz.open()
+    writer = PdfWriter()
     png_files: list[tuple[str, bytes]] = []
 
     if progress_cb:
         progress_cb(5.0, "Starting headless renderer")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            channel="msedge",
-            headless=True,
-            args=["--enable-webgl", "--use-gl=angle"],
-        )
-        page = browser.new_page(viewport={"width": 1587, "height": 1123})
+        browser = launch_chromium_browser(p)
+        page = browser.new_page(viewport={"width": vp_w, "height": vp_h})
         page.goto(f"{base_url}/sheet-renderer/sheet_renderer.html", wait_until="networkidle")
         if progress_cb:
             progress_cb(15.0, "Preloading 3D meshes")
@@ -391,6 +569,9 @@ def export_pdf_and_pngs(
 
         total = len(specs)
         for idx, spec in enumerate(specs):
+            if cancel_check and cancel_check():
+                browser.close()
+                raise RuntimeError("PDF export cancelled by user.")
             page.evaluate("async (s) => await window.renderSheet(s)", spec)
             page_pdf_bytes = page.pdf(
                 width=page_w,
@@ -398,9 +579,9 @@ def export_pdf_and_pngs(
                 print_background=True,
                 margin={"top": "0mm", "right": "0mm", "bottom": "0mm", "left": "0mm"},
             )
-            sub_doc = fitz.open(stream=page_pdf_bytes, filetype="pdf")
-            merged_doc.insert_pdf(sub_doc)
-            sub_doc.close()
+            sub_reader = PdfReader(io.BytesIO(page_pdf_bytes))
+            for pdf_page in sub_reader.pages:
+                writer.add_page(pdf_page)
 
             if export_pngs:
                 png_bytes = page.screenshot(type="png")
@@ -411,16 +592,17 @@ def export_pdf_and_pngs(
 
         browser.close()
 
-    merged_doc.set_metadata(
+    ack_suffix = "; Warnings acknowledged by operator" if warnings_acknowledged else ""
+    writer.add_metadata(
         {
-            "title": f"{result.assembly_name} - Assembly Sequence",
-            "subject": f"Sequence source: {src_label}",
-            "keywords": f"STEP-to-Assembly, Sequence source: {src_label}",
-            "creator": "STEP-to-Assembly",
+            "/Title": f"{result.assembly_name} - Assembly Sequence",
+            "/Subject": f"Sequence source: {src_label}{ack_suffix}",
+            "/Keywords": f"STEP-to-Assembly, Sequence source: {src_label}" + (", WarningsAcknowledged" if warnings_acknowledged else ""),
+            "/Creator": "STEP-to-Assembly",
         }
     )
-    merged_doc.save(str(pdf_path))
-    merged_doc.close()
+    with pdf_path.open("wb") as f:
+        writer.write(f)
 
     if export_pngs and png_zip_path is not None:
         with zipfile.ZipFile(png_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -432,12 +614,36 @@ def export_pdf_and_pngs(
     return pdf_path, png_zip_path
 
 
-def export_interactive_html(result: ImportResult, cache_dir: Path, out_dir: Path) -> Path:
-    """Export a standalone offline interactive 3D HTML file with embedded meshes & steps."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    html_path = out_dir / f"{result.assembly_name}_3D_Interactive.html"
+def _find_three_module_path() -> Optional[Path]:
+    root = Path(__file__).resolve().parents[2]
+    candidates = [
+        root / "three" / "build" / "three.module.min.js",
+        root / "frontend" / "node_modules" / "three" / "build" / "three.module.min.js",
+        root / "three" / "build" / "three.module.js",
+        root / "frontend" / "node_modules" / "three" / "build" / "three.module.js",
+    ]
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
 
-    # Embed compact mesh JSON (vertices + faces) per unique mesh_id
+
+def export_interactive_html(
+    result: ImportResult,
+    cache_dir: Path,
+    out_dir: Path,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+) -> Path:
+    """Export standalone offline interactive 3D HTML with pan/orbit/touch, edges, and active sequence."""
+    import html as html_lib
+    import trimesh
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^\w.\- ()]", "_", result.assembly_name or "").strip() or "assembly"
+    html_path = out_dir / f"{safe_stem}_3D_Interactive.html"
+
+    active_steps, src_label = _resolve_steps_for_export(result, sequence_source)
+
     mesh_dir = cache_dir / result.file_hash / "meshes"
     meshes_json: dict[str, dict] = {}
     for mid in result.glb_files:
@@ -458,38 +664,69 @@ def export_interactive_html(result: ImportResult, cache_dir: Path, out_dir: Path
     ]
     payload = {
         "assembly_name": result.assembly_name,
+        "sequence_source": src_label,
         "meshes": meshes_json,
         "instances": instances,
-        "steps": [s.model_dump() for s in result.steps],
+        "steps": [s.model_dump() for s in active_steps],
+        "part_metadata": {k: v.model_dump() for k, v in (result.settings.part_metadata or {}).items()},
+        "doc_number": result.settings.doc_number or "",
+        "revision": result.settings.revision or "",
     }
+    safe_payload_json = (
+        json.dumps(payload)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
-    three_path = Path(__file__).resolve().parents[2] / "frontend" / "node_modules" / "three" / "build" / "three.module.min.js"
-    three_b64 = base64.b64encode(three_path.read_bytes()).decode("ascii") if three_path.exists() else ""
+    three_path = _find_three_module_path()
+    three_b64 = base64.b64encode(three_path.read_bytes()).decode("ascii") if three_path else ""
+    safe_title = html_lib.escape(result.assembly_name)
 
     html = f"""<!doctype html>
-<html lang="en">
+<html lang="{html_lib.escape(result.settings.export_language or 'en')}">
 <head>
   <meta charset="UTF-8" />
-  <title>{result.assembly_name} — Interactive 3D Assembly</title>
+  <title>{safe_title} — Interactive 3D SOP</title>
   <style>
     * {{ box-sizing: border-box; font-family: Inter, Segoe UI, Arial, sans-serif; }}
-    body {{ margin: 0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }}
+    body {{ margin: 0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: #f8fafc; }}
     header {{ background: #0B2A4A; color: #fff; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 700; }}
-    #wrap {{ flex: 1; position: relative; }}
+    #main {{ flex: 1; display: flex; min-height: 0; }}
+    #wrap {{ flex: 1; position: relative; touch-action: none; background: #fff; }}
+    #sopPanel {{ width: 320px; border-left: 1px solid #cbd5e1; background: #fff; padding: 12px; overflow: auto; font-size: 12px; display: flex; flex-direction: column; gap: 10px; }}
+    .badge {{ display: inline-block; padding: 2px 6px; border: 1px solid #0B2A4A; border-radius: 4px; background: #f1f5f9; font-size: 10px; font-weight: 700; color: #0B2A4A; margin: 2px 4px 2px 0; }}
+    .badge.warn {{ border-color: #991b1b; background: #fef2f2; color: #991b1b; }}
+    table.bom {{ width: 100%; border-collapse: collapse; font-size: 11px; }}
+    table.bom th {{ background: #0B2A4A; color: #fff; text-align: left; padding: 4px 6px; }}
+    table.bom td {{ border-bottom: 1px solid #e2e8f0; padding: 4px 6px; }}
     canvas {{ width: 100%; height: 100%; display: block; }}
     #bar {{ background: #f8fafc; border-top: 1px solid #cbd5e1; padding: 8px 14px; display: flex; gap: 6px; overflow-x: auto; align-items: center; }}
     button {{ padding: 5px 10px; border: 1px solid #cbd5e1; background: #fff; border-radius: 4px; cursor: pointer; font-size: 12px; font-weight: 600; }}
     button.active {{ background: #3F7CCB; color: #fff; border-color: #3F7CCB; }}
     #info {{ position: absolute; top: 12px; left: 12px; background: rgba(255,255,255,0.95); border: 1px solid #0B2A4A; border-radius: 6px; padding: 8px 12px; font-size: 12px; max-width: 360px; }}
+    #resetBtn {{ position: absolute; top: 12px; right: 12px; background: rgba(255,255,255,0.95); border: 1px solid #cbd5e1; color: #0B2A4A; }}
+    .ctrl-group {{ display: flex; align-items: center; gap: 6px; font-size: 11px; margin-left: auto; }}
   </style>
 </head>
 <body>
-  <header><span>{result.assembly_name} — Standalone Interactive 3D</span><span>Drag to Orbit • Scroll to Zoom</span></header>
-  <div id="wrap"><div id="info">Overview — {len(instances)} parts</div></div>
-  <div id="bar"><button class="active" data-step="-1">Overview</button></div>
+  <header><span id="hdrTitle">{safe_title} — Interactive 3D SOP</span><span>Drag: Orbit • Right/Shift+Drag: Pan • Scroll: Zoom</span></header>
+  <div id="main">
+    <div id="wrap"><div id="info">Overview — {len(instances)} parts</div><button id="resetBtn">Reset View</button></div>
+    <aside id="sopPanel">
+      <div><strong id="sopTitle">Assembly Overview</strong><div id="sopMeta" style="margin-top:4px;"></div></div>
+      <div id="sopNotes" style="color:#334155;"></div>
+      <table class="bom"><thead><tr><th>Part No.</th><th>Qty</th><th>Material/Spec</th></tr></thead><tbody id="sopBom"></tbody></table>
+    </aside>
+  </div>
+  <div id="bar">
+    <button id="playBtn">Play</button>
+    <button class="active" data-step="-1">Overview</button>
+    <span class="ctrl-group">Explode <input id="explodeSlider" type="range" min="0" max="1" step="0.05" value="1" /></span>
+  </div>
   <script type="module">
     import * as THREE from "data:text/javascript;base64,{three_b64}";
-    const DATA = {json.dumps(payload)};
+    const DATA = {safe_payload_json};
     const wrap = document.getElementById('wrap');
     const renderer = new THREE.WebGLRenderer({{ antialias: true }});
     renderer.setSize(wrap.clientWidth, wrap.clientHeight);
@@ -507,7 +744,7 @@ def export_interactive_html(result: ImportResult, cache_dir: Path, out_dir: Path
       g.setAttribute('position', new THREE.Float32BufferAttribute(m.v, 3));
       g.setIndex(m.f);
       g.computeVertexNormals();
-      geoms.set(mid, g);
+      geoms.set(mid, {{ geom: g, edges: new THREE.EdgesGeometry(g, 24) }});
     }}
 
     const group = new THREE.Group();
@@ -515,52 +752,122 @@ def export_interactive_html(result: ImportResult, cache_dir: Path, out_dir: Path
     const meshById = new Map();
     const bounds = new THREE.Box3();
     for (const inst of DATA.instances) {{
-      const g = geoms.get(inst.mesh_id); if (!g) continue;
-      const mat = new THREE.MeshStandardMaterial({{ color: 0x8FA9D0, roughness: 0.55 }});
-      const mesh = new THREE.Mesh(g, mat);
+      const asset = geoms.get(inst.mesh_id); if (!asset) continue;
+      const mat = new THREE.MeshStandardMaterial({{ color: 0x8FA9D0, roughness: 0.55, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }});
+      const mesh = new THREE.Mesh(asset.geom, mat);
       const m4 = new THREE.Matrix4().fromArray(inst.transform).transpose();
       m4.decompose(mesh.position, mesh.quaternion, mesh.scale);
+      const edge = new THREE.LineSegments(asset.edges, new THREE.LineBasicMaterial({{ color: 0x0B2A4A }}));
+      mesh.add(edge);
       mesh.userData = {{ origPos: mesh.position.clone() }};
       group.add(mesh);
       meshById.set(inst.id, mesh);
       bounds.expandByObject(mesh);
     }}
 
-    const center = new THREE.Vector3(); const size = new THREE.Vector3();
-    bounds.getCenter(center); bounds.getSize(size);
+    const baseCenter = new THREE.Vector3(); const size = new THREE.Vector3();
+    bounds.getCenter(baseCenter); bounds.getSize(size);
     const maxDim = Math.max(size.x, size.y, size.z, 100);
     const camera = new THREE.PerspectiveCamera(35, wrap.clientWidth / wrap.clientHeight, 1, maxDim * 20);
-    let theta = -0.7, phi = 1.1, radius = maxDim * 2.1;
+    let target = baseCenter.clone(), theta = -0.7, phi = 1.1, radius = maxDim * 2.1;
     function updateCam() {{
       camera.position.set(
-        center.x + radius * Math.sin(phi) * Math.sin(theta),
-        center.y + radius * Math.cos(phi),
-        center.z + radius * Math.sin(phi) * Math.cos(theta)
+        target.x + radius * Math.sin(phi) * Math.sin(theta),
+        target.y + radius * Math.cos(phi),
+        target.z + radius * Math.sin(phi) * Math.cos(theta)
       );
-      camera.lookAt(center);
+      camera.lookAt(target);
     }}
     updateCam();
 
-    let dragging = false, lx = 0, ly = 0;
-    renderer.domElement.addEventListener('pointerdown', e => {{ dragging = true; lx = e.clientX; ly = e.clientY; }});
-    window.addEventListener('pointerup', () => dragging = false);
+    document.getElementById('resetBtn').onclick = () => {{
+      target.copy(baseCenter); theta = -0.7; phi = 1.1; radius = maxDim * 2.1; updateCam();
+    }};
+    window.addEventListener('resize', () => {{
+      camera.aspect = wrap.clientWidth / Math.max(1, wrap.clientHeight);
+      camera.updateProjectionMatrix();
+      renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+    }});
+
+    let dragMode = null, lx = 0, ly = 0;
+    renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+    renderer.domElement.addEventListener('pointerdown', e => {{
+      dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
+      lx = e.clientX; ly = e.clientY;
+    }});
+    window.addEventListener('pointerup', () => dragMode = null);
     window.addEventListener('pointermove', e => {{
-      if (!dragging) return;
-      theta -= (e.clientX - lx) * 0.008;
-      phi = Math.max(0.15, Math.min(Math.PI - 0.15, phi - (e.clientY - ly) * 0.008));
+      if (!dragMode) return;
+      const dx = e.clientX - lx, dy = e.clientY - ly;
+      if (dragMode === 'orbit') {{
+        theta -= dx * 0.008;
+        phi = Math.max(0.15, Math.min(Math.PI - 0.15, phi - dy * 0.008));
+      }} else {{
+        const panScale = radius * 0.0012;
+        const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+        const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+        target.addScaledVector(right, -dx * panScale).addScaledVector(up, dy * panScale);
+      }}
       lx = e.clientX; ly = e.clientY; updateCam();
     }});
-    renderer.domElement.addEventListener('wheel', e => {{ radius = Math.max(maxDim * 0.4, Math.min(maxDim * 6, radius * (1 + e.deltaY * 0.001))); updateCam(); }});
+    renderer.domElement.addEventListener('wheel', e => {{
+      e.preventDefault();
+      radius = Math.max(maxDim * 0.4, Math.min(maxDim * 6, radius * (1 + e.deltaY * 0.001)));
+      updateCam();
+    }}, {{ passive: false }});
+
+    let currentIdx = -1;
+    let explodeFactor = 1.0;
+    let playTimer = null;
 
     function showStep(idx) {{
-      document.querySelectorAll('#bar button').forEach(b => b.classList.toggle('active', parseInt(b.dataset.step) === idx));
+      currentIdx = idx;
+      document.querySelectorAll('#bar button[data-step]').forEach(b => b.classList.toggle('active', parseInt(b.dataset.step) === idx));
+      const infoEl = document.getElementById('info');
+      const sopTitle = document.getElementById('sopTitle');
+      const sopMeta = document.getElementById('sopMeta');
+      const sopNotes = document.getElementById('sopNotes');
+      const sopBom = document.getElementById('sopBom');
+      infoEl.textContent = '';
+      sopMeta.textContent = '';
+      sopBom.textContent = '';
+
       if (idx < 0) {{
-        document.getElementById('info').textContent = `Overview — ${{DATA.instances.length}} parts`;
+        infoEl.textContent = `Overview — ${{DATA.instances.length}} parts (${{DATA.sequence_source}})`;
+        sopTitle.textContent = `${{DATA.assembly_name}} — Overview`;
+        sopNotes.textContent = DATA.doc_number ? `Doc: ${{DATA.doc_number}} ${{DATA.revision || ''}}` : '';
         for (const m of meshById.values()) {{ m.visible = true; m.material.color.setHex(0x8FA9D0); m.position.copy(m.userData.origPos); }}
         return;
       }}
       const s = DATA.steps[idx];
-      document.getElementById('info').innerHTML = `<strong>${{s.title}}</strong><br>${{s.notes}}`;
+      const stTitle = document.createElement('strong'); stTitle.textContent = s.title;
+      const br = document.createElement('br');
+      const stNotes = document.createTextNode(s.notes || '');
+      infoEl.appendChild(stTitle); infoEl.appendChild(br); infoEl.appendChild(stNotes);
+
+      sopTitle.textContent = s.title;
+      sopNotes.textContent = s.notes || '';
+      const addBadge = (txt, warn) => {{
+        const sp = document.createElement('span');
+        sp.className = 'badge' + (warn ? ' warn' : '');
+        sp.textContent = txt;
+        sopMeta.appendChild(sp);
+      }};
+      if (s.tools_required && s.tools_required.length) addBadge('Tools: ' + s.tools_required.join(', '), false);
+      if (s.torque_spec) addBadge('Torque: ' + s.torque_spec, false);
+      if (s.estimated_minutes) addBadge(s.estimated_minutes + ' min', false);
+      if (s.safety_warning) addBadge('Safety: ' + s.safety_warning, true);
+
+      for (const b of (s.bom || [])) {{
+        const tr = document.createElement('tr');
+        const td1 = document.createElement('td'); td1.textContent = b.part_no;
+        const td2 = document.createElement('td'); td2.textContent = String(b.qty);
+        const pm = (DATA.part_metadata || {{}})[b.part_no] || {{}};
+        const td3 = document.createElement('td'); td3.textContent = [pm.material, pm.finish, pm.vendor].filter(Boolean).join(' / ') || '-';
+        tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3);
+        sopBom.appendChild(tr);
+      }}
+
       const prev = new Set();
       for (let i = 0; i < idx; i++) for (const p of DATA.steps[i].parts) for (const lid of p.leaf_ids) prev.add(lid);
       const curMap = new Map();
@@ -569,7 +876,7 @@ def export_interactive_html(result: ImportResult, cache_dir: Path, out_dir: Path
         if (curMap.has(id)) {{
           const sp = curMap.get(id);
           m.visible = true; m.material.color.setHex(0x3F7CCB);
-          m.position.copy(m.userData.origPos).add(new THREE.Vector3(...sp.remove_dir).multiplyScalar(sp.explode_dist * 0.7));
+          m.position.copy(m.userData.origPos).add(new THREE.Vector3(...sp.remove_dir).multiplyScalar(sp.explode_dist * explodeFactor));
         }} else if (prev.has(id)) {{
           m.visible = true; m.material.color.setHex(0xB9BCC1); m.position.copy(m.userData.origPos);
         }} else {{
@@ -579,13 +886,33 @@ def export_interactive_html(result: ImportResult, cache_dir: Path, out_dir: Path
     }}
 
     const bar = document.getElementById('bar');
-    bar.querySelector('button').onclick = () => showStep(-1);
+    const slider = document.getElementById('explodeSlider');
+    bar.querySelector('button[data-step="-1"]').onclick = () => showStep(-1);
     DATA.steps.forEach((s, i) => {{
       const b = document.createElement('button');
       b.dataset.step = i; b.textContent = `S${{s.step_number}}`;
       b.onclick = () => showStep(i);
-      bar.appendChild(b);
+      bar.insertBefore(b, slider.parentElement);
     }});
+    slider.oninput = (e) => {{
+      explodeFactor = parseFloat(e.target.value) || 0;
+      if (currentIdx >= 0) showStep(currentIdx);
+    }};
+    const playBtn = document.getElementById('playBtn');
+    playBtn.onclick = () => {{
+      if (playTimer) {{
+        clearInterval(playTimer); playTimer = null; playBtn.textContent = 'Play'; return;
+      }}
+      if (currentIdx < 0) showStep(0);
+      playBtn.textContent = 'Pause';
+      playTimer = setInterval(() => {{
+        const nxt = currentIdx + 1;
+        if (nxt >= DATA.steps.length) {{
+          clearInterval(playTimer); playTimer = null; playBtn.textContent = 'Play'; return;
+        }}
+        showStep(nxt);
+      }}, 1600);
+    }};
 
     (function animate() {{ requestAnimationFrame(animate); renderer.render(scene, camera); }})();
   </script>
@@ -595,29 +922,60 @@ def export_interactive_html(result: ImportResult, cache_dir: Path, out_dir: Path
     return html_path
 
 
+def _safe_csv_cell(val: object) -> str:
+    s = str(val or "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
 
 def export_bom_csv_bytes(result: ImportResult) -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["Part No.", "Qty", "STEP name", "Type"])
+    meta_map = result.settings.part_metadata or {}
+    writer.writerow(["Part No.", "Qty", "STEP name", "Type", "Material", "Finish", "Vendor", "Source"])
     for b in result.top_level_bom:
-        writer.writerow([b.part_no, b.qty, b.step_name, b.node_type])
+        pm = meta_map.get(b.part_no)
+        writer.writerow([
+            _safe_csv_cell(b.part_no),
+            b.qty,
+            _safe_csv_cell(b.step_name),
+            b.node_type,
+            _safe_csv_cell(pm.material if pm else ""),
+            _safe_csv_cell(pm.finish if pm else ""),
+            _safe_csv_cell(pm.vendor if pm else ""),
+            _safe_csv_cell(pm.make_or_buy if pm else ""),
+        ])
     return buf.getvalue().encode("utf-8")
 
 
 def export_bom_xlsx_bytes(result: ImportResult) -> bytes:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Top-Level BOM"
-    headers = ["Part No.", "Qty", "STEP name", "Type"]
+    headers = ["Part No.", "Qty", "STEP name", "Type", "Material", "Finish", "Vendor", "Source"]
     ws.append(headers)
     fill = PatternFill(start_color="0B2A4A", end_color="0B2A4A", fill_type="solid")
     font = Font(color="FFFFFF", bold=True)
     for cell in ws[1]:
         cell.fill = fill
         cell.font = font
+    meta_map = result.settings.part_metadata or {}
     for b in result.top_level_bom:
-        ws.append([b.part_no, b.qty, b.step_name, b.node_type])
+        pm = meta_map.get(b.part_no)
+        ws.append([
+            _safe_csv_cell(b.part_no),
+            b.qty,
+            _safe_csv_cell(b.step_name),
+            b.node_type,
+            _safe_csv_cell(pm.material if pm else ""),
+            _safe_csv_cell(pm.finish if pm else ""),
+            _safe_csv_cell(pm.vendor if pm else ""),
+            _safe_csv_cell(pm.make_or_buy if pm else ""),
+        ])
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()

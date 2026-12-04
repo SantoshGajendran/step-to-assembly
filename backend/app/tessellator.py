@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional
@@ -87,8 +89,9 @@ def export_prototypes_to_glb(
     cache_dir: Path,
     file_hash: str,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict[str, str]:
-    """Tessellate unique prototype shapes in parallel and export GLBs into cache/<hash>/meshes/."""
+    """Tessellate unique prototype shapes in parallel and export GLBs atomically into cache/<hash>/meshes/."""
     mesh_dir = cache_dir / file_hash / "meshes"
     mesh_dir.mkdir(parents=True, exist_ok=True)
 
@@ -97,17 +100,29 @@ def export_prototypes_to_glb(
     total = max(1, len(items))
 
     def _work(proto: PrototypeShape) -> tuple[str, bool]:
+        if cancel_check and cancel_check():
+            raise RuntimeError("STEP import cancelled by user.")
         glb_path = mesh_dir / f"{proto.mesh_id}.glb"
         if not glb_path.exists():
             mesh = _tessellate_shape_to_trimesh(proto)
             if mesh is not None:
-                mesh.export(str(glb_path), file_type="glb")
+                tmp_glb = mesh_dir / f".{proto.mesh_id}.{uuid.uuid4().hex[:8]}.glb"
+                try:
+                    mesh.export(str(tmp_glb), file_type="glb")
+                    os.replace(tmp_glb, glb_path)
+                finally:
+                    if tmp_glb.exists():
+                        tmp_glb.unlink(missing_ok=True)
         return proto.mesh_id, glb_path.exists()
 
     done_cnt = 0
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(_work, p) for p in items]
         for fut in as_completed(futures):
+            if cancel_check and cancel_check():
+                for pending in futures:
+                    pending.cancel()
+                raise RuntimeError("STEP import cancelled by user.")
             mid, ok = fut.result()
             if ok:
                 glb_map[mid] = f"/api/cache/{file_hash}/meshes/{mid}.glb"

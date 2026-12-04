@@ -12,6 +12,7 @@ export const StepTimeline: React.FC<{
   onTogglePlay: () => void;
   onExplodeChange: (val: number) => void;
   onPrevModeChange: (mode: 'grey' | 'transparent') => void;
+  onOpenBuildPlayback?: () => void;
 }> = ({
   steps,
   activeStepIdx,
@@ -22,6 +23,7 @@ export const StepTimeline: React.FC<{
   onTogglePlay,
   onExplodeChange,
   onPrevModeChange,
+  onOpenBuildPlayback,
 }) => {
   if (steps.length === 0) return null;
   const cur = activeStepIdx ?? -1;
@@ -100,6 +102,15 @@ export const StepTimeline: React.FC<{
         >
           Prev: {prevMode === 'grey' ? 'Grey' : 'Ghost'}
         </button>
+        {onOpenBuildPlayback && (
+          <button
+            onClick={onOpenBuildPlayback}
+            className="px-2 py-1 rounded border border-[#0B2A4A] bg-slate-50 hover:bg-blue-50 text-[11px] font-semibold text-[#0B2A4A]"
+            title="Switch bottom transport to animated Build From Empty mode"
+          >
+            Build View
+          </button>
+        )}
       </div>
     </div>
   );

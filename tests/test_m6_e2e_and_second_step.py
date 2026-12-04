@@ -7,7 +7,8 @@ import time
 import urllib.request
 
 import cadquery as cq
-import fitz
+import pytest
+from pypdf import PdfReader
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
@@ -46,6 +47,7 @@ def _ensure_second_step(path: Path) -> Path:
     return path
 
 
+@pytest.mark.slow
 def test_second_step_e2e_pdf_html_and_cache_perf():
     step_path = _ensure_second_step(ROOT / "samples" / "Gearbox_Assembly.step")
     assert step_path.exists()
@@ -70,7 +72,7 @@ def test_second_step_e2e_pdf_html_and_cache_perf():
 
     # Full PDF + page-range PDF export
     proc = subprocess.Popen(
-        ["python", "-m", "uvicorn", "app.main:app", "--app-dir", str(ROOT / "backend"), "--port", "8773"],
+        [sys.executable, "-m", "uvicorn", "app.main:app", "--app-dir", str(ROOT / "backend"), "--port", "8773"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -89,11 +91,10 @@ def test_second_step_e2e_pdf_html_and_cache_perf():
             output_dir=OUTPUT_DIR,
         )
         assert full_pdf.exists()
-        doc = fitz.open(str(full_pdf))
+        reader = PdfReader(str(full_pdf))
         expected_pages = 1 + len(res.subassemblies) + len(res.steps) + 1
-        assert len(doc) == expected_pages
-        assert "HS100-BASE" in doc[0].get_text()
-        doc.close()
+        assert len(reader.pages) == expected_pages
+        assert "HS100-BASE" in (reader.pages[0].extract_text() or "")
 
         # Page range test (pages 1-2)
         range_pdf, _ = export_pdf_and_pngs(
@@ -104,9 +105,8 @@ def test_second_step_e2e_pdf_html_and_cache_perf():
             filename="Gearbox_Range.pdf",
             page_range="1-2",
         )
-        rdoc = fitz.open(str(range_pdf))
-        assert len(rdoc) == 2
-        rdoc.close()
+        r_reader = PdfReader(str(range_pdf))
+        assert len(r_reader.pages) == 2
     finally:
         proc.terminate()
         proc.wait(timeout=5)

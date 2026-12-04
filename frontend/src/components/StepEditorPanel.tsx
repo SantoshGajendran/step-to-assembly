@@ -1,6 +1,7 @@
-import React from 'react';
-import { ArrowDown, ArrowUp, Merge, Scissors } from 'lucide-react';
-import type { AssemblyStep, StepPart } from '../types';
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, ArrowDown, ArrowUp, Camera, CheckCircle2, ChevronDown, ChevronUp, CircleDot, Lock, Merge, Redo2, Scissors, ShieldCheck, Undo2, Unlock, Wrench } from 'lucide-react';
+import type { AssemblyStep, StepCamera, StepPart, UnitChoice } from '../types';
+import { formatDim } from '../utils/units';
 
 const AXES: { label: string; vec: [number, number, number] }[] = [
   { label: '+X', vec: [1, 0, 0] },
@@ -14,57 +15,179 @@ const AXES: { label: string; vec: [number, number, number] }[] = [
 export const StepListEditor: React.FC<{
   steps: AssemblyStep[];
   activeStepIdx: number | null;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  validating?: boolean;
+  validationNote?: string | null;
+  reachableNextCount?: number;
+  onHighlightReachable?: () => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onValidateSequence?: () => void;
+  onEnterRecordMode?: () => void;
   onSelectStep: (idx: number) => void;
   onMovePart: (fromStepIdx: number, unitId: string, toStepIdx: number) => void;
   onReorderStep: (idx: number, delta: -1 | 1) => void;
+  onToggleLock?: (idx: number) => void;
   onSplitStep: (idx: number) => void;
   onMergeNext: (idx: number) => void;
+  onHoverPart?: (leafId: string | null) => void;
+  onSelectPart?: (leafId: string | null) => void;
 }> = ({
   steps,
   activeStepIdx,
+  canUndo = false,
+  canRedo = false,
+  validating = false,
+  validationNote,
+  reachableNextCount = 0,
+  onHighlightReachable,
+  onUndo,
+  onRedo,
+  onValidateSequence,
+  onEnterRecordMode,
   onSelectStep,
   onMovePart,
   onReorderStep,
+  onToggleLock,
   onSplitStep,
   onMergeNext,
+  onHoverPart,
+  onSelectPart,
 }) => {
   return (
     <div className="p-2.5 space-y-2">
+      {(onUndo || onValidateSequence || onEnterRecordMode) && (
+        <div className="p-1.5 rounded bg-slate-50 border border-slate-200 space-y-1.5">
+          <div className="flex items-center justify-between gap-1">
+            <div className="flex items-center gap-1">
+              {onUndo && (
+                <button
+                  onClick={onUndo}
+                  disabled={!canUndo}
+                  className="p-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-35"
+                  title="Global Undo (Ctrl+Z)"
+                >
+                  <Undo2 size={12} />
+                </button>
+              )}
+              {onRedo && (
+                <button
+                  onClick={onRedo}
+                  disabled={!canRedo}
+                  className="p-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-35"
+                  title="Global Redo (Ctrl+Y)"
+                >
+                  <Redo2 size={12} />
+                </button>
+              )}
+              {onValidateSequence && (
+                <button
+                  onClick={onValidateSequence}
+                  disabled={validating || steps.length === 0}
+                  className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] text-[10px] font-semibold flex items-center gap-1 disabled:opacity-45"
+                  title="Validate support dependencies & swept collisions without changing step order"
+                >
+                  <ShieldCheck size={11} />
+                  {validating ? 'Checking...' : 'Validate Order'}
+                </button>
+              )}
+            </div>
+            {onEnterRecordMode && (
+              <button
+                onClick={onEnterRecordMode}
+                className="px-2 py-1 rounded bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[10px] font-semibold flex items-center gap-1"
+                title="Switch to 3D Click-to-Sequence picker"
+              >
+                <CircleDot size={11} />
+                Pick 3D
+              </button>
+            )}
+          </div>
+          {validationNote && (
+            <div className="text-[10px] font-semibold text-[#0B2A4A] bg-white border border-slate-200 rounded px-2 py-1 flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1 min-w-0">
+                <CheckCircle2 size={11} className="text-emerald-600 shrink-0" />
+                <span className="truncate">{validationNote}</span>
+              </div>
+              {reachableNextCount > 0 && onHighlightReachable && (
+                <button
+                  onClick={onHighlightReachable}
+                  className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-300 text-emerald-900 font-semibold shrink-0 hover:bg-emerald-100"
+                >
+                  Next ({reachableNextCount})
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {steps.map((s, idx) => {
         const isActive = activeStepIdx === idx;
+        const hasLowConfidence = s.parts.some(
+          (p) => (p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6) || p.collision_free === false
+        );
         return (
           <div
             key={`${s.step_number}-${idx}`}
             onClick={() => onSelectStep(idx)}
-            onDragOver={(e) => e.preventDefault()}
+            onDragOver={(e) => {
+              if (!s.locked) e.preventDefault();
+            }}
             onDrop={(e) => {
               e.preventDefault();
+              if (s.locked) return;
               const raw = e.dataTransfer.getData('application/json');
               if (!raw) return;
               const { fromIdx, unitId } = JSON.parse(raw);
-              if (fromIdx !== idx) onMovePart(fromIdx, unitId, idx);
+              if (fromIdx !== idx && !steps[fromIdx]?.locked) onMovePart(fromIdx, unitId, idx);
             }}
             className={`p-2 rounded-lg border cursor-pointer transition-all ${
               isActive
                 ? 'border-[#3F7CCB] bg-blue-50/70 shadow-sm'
+                : s.locked
+                ? 'border-violet-300 bg-violet-50/40 hover:border-violet-400'
+                : hasLowConfidence
+                ? 'border-amber-300 bg-amber-50/40 hover:border-amber-400'
                 : 'border-slate-200 bg-white hover:border-slate-300'
             }`}
           >
             <div className="flex items-center justify-between gap-1">
-              <span className="text-xs font-bold text-[#0B2A4A] truncate">{s.title}</span>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${isActive ? 'bg-[#3F7CCB] text-white' : 'bg-slate-100 text-[#0B2A4A]'}`}>
+                  S{s.step_number}
+                </span>
+                <span className="text-xs font-semibold text-[#0B2A4A] truncate">{s.title.replace(/^Step\s+\d+\s*[-:]\s*/i, '')}</span>
+                <span className="text-[10px] text-slate-400 shrink-0">({s.parts.length})</span>
+                {hasLowConfidence && (
+                  <span title="Contains low-confidence role or clearance interlock warning" className="inline-flex shrink-0">
+                    <AlertTriangle size={12} className="text-amber-600" />
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                {onToggleLock && (
+                  <button
+                    onClick={() => onToggleLock(idx)}
+                    aria-label={s.locked ? `Unlock step ${s.step_number}` : `Lock step ${s.step_number}`}
+                    className={`p-0.5 rounded ${s.locked ? 'text-violet-800 hover:bg-violet-100' : 'text-slate-500 hover:bg-slate-200'}`}
+                    title={s.locked ? 'Unlock step' : 'Lock step against Auto-Record'}
+                  >
+                    {s.locked ? <Lock size={12} /> : <Unlock size={12} />}
+                  </button>
+                )}
                 <button
                   onClick={() => onReorderStep(idx, -1)}
-                  disabled={idx === 0}
-                  className="p-0.5 rounded hover:bg-slate-200 disabled:opacity-30"
+                  disabled={idx === 0 || s.locked || !!steps[idx - 1]?.locked}
+                  className="p-0.5 rounded hover:bg-slate-200 disabled:opacity-30 disabled:cursor-not-allowed"
                   title="Move step up"
                 >
                   <ArrowUp size={12} />
                 </button>
                 <button
                   onClick={() => onReorderStep(idx, 1)}
-                  disabled={idx === steps.length - 1}
-                  className="p-0.5 rounded hover:bg-slate-200 disabled:opacity-30"
+                  disabled={idx === steps.length - 1 || s.locked || !!steps[idx + 1]?.locked}
+                  className="p-0.5 rounded hover:bg-slate-200 disabled:opacity-30 disabled:cursor-not-allowed"
                   title="Move step down"
                 >
                   <ArrowDown size={12} />
@@ -72,7 +195,8 @@ export const StepListEditor: React.FC<{
                 {s.parts.length >= 2 && (
                   <button
                     onClick={() => onSplitStep(idx)}
-                    className="p-0.5 rounded hover:bg-slate-200 text-slate-600"
+                    disabled={s.locked}
+                    className="p-0.5 rounded hover:bg-slate-200 text-slate-600 disabled:opacity-30 disabled:cursor-not-allowed"
                     title="Split step"
                   >
                     <Scissors size={12} />
@@ -81,7 +205,8 @@ export const StepListEditor: React.FC<{
                 {idx < steps.length - 1 && (
                   <button
                     onClick={() => onMergeNext(idx)}
-                    className="p-0.5 rounded hover:bg-slate-200 text-slate-600"
+                    disabled={s.locked || !!steps[idx + 1]?.locked}
+                    className="p-0.5 rounded hover:bg-slate-200 text-slate-600 disabled:opacity-30 disabled:cursor-not-allowed"
                     title="Merge with next step"
                   >
                     <Merge size={12} />
@@ -91,10 +216,17 @@ export const StepListEditor: React.FC<{
             </div>
 
             <div className="flex flex-wrap gap-1 mt-1.5">
-              {s.parts.map((p) => (
+              {(isActive ? s.parts : s.parts.slice(0, 3)).map((p) => (
                 <span
                   key={p.unit_id}
                   draggable
+                  onMouseEnter={() => onHoverPart?.(p.leaf_ids[0] ?? null)}
+                  onMouseLeave={() => onHoverPart?.(null)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectStep(idx);
+                    onSelectPart?.(p.leaf_ids[0] ?? null);
+                  }}
                   onDragStart={(e) => {
                     e.stopPropagation();
                     e.dataTransfer.setData(
@@ -102,12 +234,21 @@ export const StepListEditor: React.FC<{
                       JSON.stringify({ fromIdx: idx, unitId: p.unit_id })
                     );
                   }}
-                  className="px-1.5 py-0.5 rounded bg-[#FBF3D5] border border-[#0B2A4A]/40 text-[10px] font-semibold text-[#0B2A4A] cursor-grab active:cursor-grabbing"
-                  title="Drag to another step"
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold cursor-grab active:cursor-grabbing ${
+                    p.collision_free === false
+                      ? 'bg-amber-100 border-amber-500 text-amber-900'
+                      : 'bg-[#FBF3D5] border-[#0B2A4A]/30 text-[#0B2A4A] hover:border-[#3F7CCB]'
+                  }`}
+                  title={p.role ? `${p.role}${p.confidence ? ` (${Math.round(p.confidence * 100)}%)` : ''} — click to locate in 3D` : 'Drag to another step or click to locate in 3D'}
                 >
                   {p.part_no}
                 </span>
               ))}
+              {!isActive && s.parts.length > 3 && (
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-semibold">
+                  +{s.parts.length - 3} more
+                </span>
+              )}
             </div>
           </div>
         );
@@ -118,66 +259,414 @@ export const StepListEditor: React.FC<{
 
 export const ActiveStepInspector: React.FC<{
   step: AssemblyStep;
+  modelDiagMm: number;
+  units: UnitChoice;
+  defaultPartByUnitId?: Map<string, StepPart>;
+  selectedGizmoUnitId?: string | null;
+  gizmoCollisionFree?: boolean | null;
+  gizmoBlockingParts?: string[];
+  onSelectGizmoUnit?: (unitId: string | null) => void;
+  onCaptureCamera?: () => StepCamera | null;
   onUpdateStep: (updated: AssemblyStep) => void;
-}> = ({ step, onUpdateStep }) => {
-  const updatePart = (unitId: string, patch: Partial<StepPart>) => {
+}> = ({
+  step,
+  modelDiagMm,
+  units,
+  defaultPartByUnitId,
+  selectedGizmoUnitId,
+  gizmoCollisionFree = null,
+  gizmoBlockingParts = [],
+  onSelectGizmoUnit,
+  onCaptureCamera,
+  onUpdateStep,
+}) => {
+  const [showShopMeta, setShowShopMeta] = useState(
+    Boolean(
+      (step.tools_required && step.tools_required.length > 0) ||
+        step.torque_spec ||
+        step.safety_warning ||
+        step.estimated_minutes
+    )
+  );
+  const [minimized, setMinimized] = useState(false);
+  const [expandedPartId, setExpandedPartId] = useState<string | null>(step.parts[0]?.unit_id ?? null);
+  const [selectedPartIds, setSelectedPartIds] = useState<Set<string>>(new Set());
+  const [bulkDistance, setBulkDistance] = useState<number | null>(null);
+
+  useEffect(() => {
+    setExpandedPartId(step.parts[0]?.unit_id ?? null);
+    setSelectedPartIds(new Set());
+    setBulkDistance(null);
+  }, [step.step_number]);
+
+  const updatePart = (unitId: string, patch: Partial<StepPart>, overrideFlag = true) => {
     onUpdateStep({
       ...step,
-      parts: step.parts.map((p) => (p.unit_id === unitId ? { ...p, ...patch } : p)),
+      source: 'manual',
+      parts: step.parts.map((p) =>
+        p.unit_id === unitId ? { ...p, ...patch, explode_override: overrideFlag, collision_checked: false } : p
+      ),
+    });
+  };
+
+  const maxDist = Math.max(400, Math.round(modelDiagMm * 1.2));
+  const stepDist = Math.max(5, Math.round(maxDist / 60));
+  const selectedParts = step.parts.filter((part) => selectedPartIds.has(part.unit_id));
+
+  const updateSelectedParts = (
+    getPatch: (part: StepPart) => Partial<StepPart>,
+    includeIdentical = false
+  ) => {
+    if (selectedParts.length === 0) return;
+    const selectedByPartNo = new Map<string, StepPart>();
+    for (const part of selectedParts) {
+      if (!selectedByPartNo.has(part.part_no)) selectedByPartNo.set(part.part_no, part);
+    }
+    onUpdateStep({
+      ...step,
+      source: 'manual',
+      parts: step.parts.map((part) => {
+        const source = selectedPartIds.has(part.unit_id)
+          ? part
+          : includeIdentical
+          ? selectedByPartNo.get(part.part_no)
+          : undefined;
+        return source
+          ? { ...part, ...getPatch(source), explode_override: true, collision_checked: false }
+          : part;
+      }),
     });
   };
 
   return (
-    <div className="absolute top-3 left-3 bg-white/95 border border-[#0B2A4A] rounded-lg p-3 shadow-md text-xs w-80 max-h-[72vh] overflow-auto">
-      <div className="font-bold text-[10px] uppercase text-slate-500 mb-1">Edit Step {step.step_number}</div>
-      <input
-        type="text"
-        value={step.title}
-        onChange={(e) => onUpdateStep({ ...step, title: e.target.value })}
-        aria-label="Step title"
-        className="w-full px-2 py-1 text-xs font-bold text-[#0B2A4A] border border-slate-300 rounded mb-1.5 focus:outline-none focus:border-[#3F7CCB]"
-      />
-      <textarea
-        rows={2}
-        value={step.notes}
-        onChange={(e) => onUpdateStep({ ...step, notes: e.target.value })}
-        aria-label="Step notes"
-        className="w-full px-2 py-1 text-[11px] text-slate-700 border border-slate-300 rounded mb-2 focus:outline-none focus:border-[#3F7CCB]"
-      />
+    <div className="absolute top-3 left-3 bg-white/95 backdrop-blur border border-slate-200 rounded-xl p-2.5 shadow-lg text-xs w-72 max-h-[68vh] overflow-auto">
+      <div className="flex items-center justify-between mb-1.5 gap-1">
+        <button
+          onClick={() => setMinimized((m) => !m)}
+          className="flex items-center gap-1 font-bold text-[11px] text-[#0B2A4A] hover:text-[#3F7CCB]"
+        >
+          {minimized ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+          Step {step.step_number} Inspector
+        </button>
+        <div className="flex items-center gap-1">
+          {onCaptureCamera && (
+            <button
+              onClick={() => {
+                if (step.camera) {
+                  onUpdateStep({ ...step, camera: null });
+                } else {
+                  const cam = onCaptureCamera();
+                  if (cam) onUpdateStep({ ...step, camera: cam });
+                }
+              }}
+              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold flex items-center gap-0.5 border ${
+                step.camera
+                  ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+              }`}
+              title={step.camera ? 'Clear saved custom sheet camera' : 'Save current 3D view as sheet camera'}
+            >
+              <Camera size={10} />
+              {step.camera ? 'Cam ✓' : 'Cam'}
+            </button>
+          )}
+          {step.source && (
+            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-100 text-slate-600 uppercase">
+              {step.source}
+            </span>
+          )}
+        </div>
+      </div>
 
-      <div className="font-bold text-[10px] uppercase text-slate-500 mb-1">
-        Install Direction &amp; Offset ({step.parts.length} parts)
-      </div>
-      <div className="space-y-1.5">
-        {step.parts.map((p) => (
-          <div key={p.unit_id} className="p-1.5 rounded bg-slate-50 border border-slate-200">
-            <div className="flex items-center justify-between mb-1">
-              <span className="font-semibold text-[#0B2A4A]">{p.part_no}</span>
-              <span className="text-[10px] text-slate-500">{Math.round(p.explode_dist)} mm</span>
-            </div>
-            <div className="flex items-center gap-1 flex-wrap">
-              {AXES.map((ax) => (
-                <button
-                  key={ax.label}
-                  onClick={() => updatePart(p.unit_id, { remove_dir: ax.vec })}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-white border border-slate-300 hover:bg-[#3F7CCB] hover:text-white"
-                >
-                  {ax.label}
-                </button>
-              ))}
-              <input
-                type="range"
-                min={50}
-                max={1200}
-                step={25}
-                value={p.explode_dist}
-                onChange={(e) => updatePart(p.unit_id, { explode_dist: parseFloat(e.target.value) })}
-                className="flex-1 min-w-[60px] accent-[#E4572E]"
-              />
-            </div>
+      {!minimized && (
+        <>
+          <input
+            type="text"
+            value={step.title}
+            onChange={(e) => onUpdateStep({ ...step, source: 'manual', title: e.target.value })}
+            aria-label="Step title"
+            className="w-full px-2 py-1 text-xs font-bold text-[#0B2A4A] border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB]"
+          />
+          <textarea
+            rows={2}
+            value={step.notes}
+            onChange={(e) => onUpdateStep({ ...step, source: 'manual', notes: e.target.value })}
+            aria-label="Step notes"
+            className="w-full px-2 py-1 text-[11px] text-slate-700 border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB]"
+          />
+
+          {/* Shop-Floor SOP Metadata (D1) */}
+          <div className="mb-2 border border-slate-200 rounded-md bg-slate-50/70 px-2 py-1">
+            <button
+              onClick={() => setShowShopMeta((v) => !v)}
+              className="w-full flex items-center justify-between text-[10px] font-semibold text-[#0B2A4A]"
+            >
+              <span className="flex items-center gap-1">
+                <Wrench size={10} />
+                SOP Details (Tools / Torque / Safety)
+              </span>
+              <span>{showShopMeta ? 'Hide' : 'Edit'}</span>
+            </button>
+            {showShopMeta && (
+              <div className="mt-1.5 space-y-1 text-[10px]">
+                <input
+                  type="text"
+                  placeholder="Tools (comma-separated, e.g. 10mm socket, Hex 4)"
+                  value={(step.tools_required ?? []).join(', ')}
+                  onChange={(e) =>
+                    onUpdateStep({
+                      ...step,
+                      source: 'manual',
+                      tools_required: e.target.value
+                        .split(',')
+                        .map((t) => t.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  className="w-full px-1.5 py-0.5 border border-slate-300 rounded bg-white"
+                />
+                <div className="grid grid-cols-2 gap-1">
+                  <input
+                    type="text"
+                    placeholder="Torque (e.g. 12 Nm)"
+                    value={step.torque_spec ?? ''}
+                    onChange={(e) => onUpdateStep({ ...step, source: 'manual', torque_spec: e.target.value || null })}
+                    className="px-1.5 py-0.5 border border-slate-300 rounded bg-white"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    placeholder="Est. mins"
+                    value={step.estimated_minutes ?? ''}
+                    onChange={(e) => {
+                      const n = parseInt(e.target.value, 10);
+                      onUpdateStep({ ...step, source: 'manual', estimated_minutes: Number.isNaN(n) ? null : Math.max(1, n) });
+                    }}
+                    className="px-1.5 py-0.5 border border-slate-300 rounded bg-white"
+                  />
+                </div>
+                <input
+                  type="text"
+                  placeholder="Safety warning (optional)"
+                  value={step.safety_warning ?? ''}
+                  onChange={(e) => onUpdateStep({ ...step, source: 'manual', safety_warning: e.target.value || null })}
+                  className="w-full px-1.5 py-0.5 border border-red-200 rounded bg-white"
+                />
+              </div>
+            )}
           </div>
-        ))}
-      </div>
+
+          <div className="font-bold text-[10px] uppercase text-slate-500 mb-1">
+            Parts &amp; Explode Vectors ({step.parts.length})
+          </div>
+          {selectedParts.length > 0 && (
+            <div className="mb-1.5 p-1.5 rounded border border-blue-200 bg-blue-50/70 space-y-1">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10px] font-semibold text-[#0B2A4A]">
+                  Bulk edit ({selectedParts.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPartIds(new Set())}
+                  className="text-[9px] text-slate-600 underline"
+                >
+                  Clear
+                </button>
+              </div>
+              <div className="flex items-center gap-1 flex-wrap">
+                {AXES.map((axis) => (
+                  <button
+                    key={`bulk-${axis.label}`}
+                    type="button"
+                    onClick={() => updateSelectedParts(() => ({ remove_dir: axis.vec }))}
+                    className="px-1.5 py-0.5 rounded text-[9px] font-semibold border bg-white border-slate-300 hover:bg-[#3F7CCB] hover:text-white"
+                  >
+                    {axis.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSelectedParts((part) => ({
+                      remove_dir: [-part.remove_dir[0], -part.remove_dir[1], -part.remove_dir[2]],
+                    }))
+                  }
+                  className="px-1.5 py-0.5 rounded text-[9px] font-semibold border bg-white border-slate-300 hover:bg-slate-100"
+                  title="Reverse the removal direction for selected parts"
+                >
+                  Flip
+                </button>
+              </div>
+              <label className="flex items-center gap-1.5 text-[9px] text-slate-700">
+                <span>Distance</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={maxDist}
+                  step={stepDist}
+                  value={Math.min(maxDist, bulkDistance ?? selectedParts[0]?.explode_dist ?? 0)}
+                  onChange={(e) => setBulkDistance(parseFloat(e.target.value))}
+                  className="flex-1 accent-[#E4572E]"
+                />
+                <span>{formatDim(Math.min(maxDist, bulkDistance ?? selectedParts[0]?.explode_dist ?? 0), units)}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSelectedParts(() => ({
+                      explode_dist: Math.min(maxDist, bulkDistance ?? selectedParts[0]?.explode_dist ?? 0),
+                    }))
+                  }
+                  className="px-1.5 py-0.5 rounded text-[9px] font-semibold border bg-white border-slate-300 hover:bg-slate-100"
+                >
+                  Apply
+                </button>
+              </label>
+              <button
+                type="button"
+                onClick={() => updateSelectedParts((part) => ({
+                  remove_dir: part.remove_dir,
+                  explode_dist: part.explode_dist,
+                }), true)}
+                className="w-full px-1.5 py-0.5 rounded text-[9px] font-semibold border border-blue-200 bg-white hover:bg-blue-100 text-[#0B2A4A]"
+                title="Copy each selected part's direction and distance to matching part numbers in this step"
+              >
+                Apply to identical parts in this step
+              </button>
+            </div>
+          )}
+          <div className="space-y-1">
+            {step.parts.map((p) => {
+              const isExpanded = expandedPartId === p.unit_id;
+              const isGizmoActive = selectedGizmoUnitId === p.unit_id;
+              const activeAxisLabel =
+                AXES.find((ax) => p.remove_dir[0] * ax.vec[0] + p.remove_dir[1] * ax.vec[1] + p.remove_dir[2] * ax.vec[2] > 0.99)
+                  ?.label ?? 'Custom';
+              return (
+                <div
+                  key={p.unit_id}
+                  className={`rounded-md border transition-colors ${
+                    isGizmoActive ? 'bg-blue-50 border-[#3F7CCB]' : 'bg-slate-50/70 border-slate-200'
+                  }`}
+                >
+                  <button
+                    onClick={() => setExpandedPartId(isExpanded ? null : p.unit_id)}
+                    className="w-full px-2 py-1 flex items-center justify-between gap-1 text-left"
+                  >
+                    <div className="flex items-center gap-1 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={selectedPartIds.has(p.unit_id)}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setSelectedPartIds((current) => {
+                            const next = new Set(current);
+                            if (checked) next.add(p.unit_id);
+                            else next.delete(p.unit_id);
+                            return next;
+                          });
+                          setBulkDistance(null);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        aria-label={`Select ${p.part_no} for bulk edit`}
+                        className="shrink-0"
+                      />
+                      <span className="font-semibold text-[#0B2A4A] truncate">{p.part_no}</span>
+                      {p.collision_free === false && (
+                        <AlertTriangle size={11} className="text-amber-600 shrink-0" />
+                      )}
+                    </div>
+                    <span className="text-[10px] text-slate-500 shrink-0">
+                      {activeAxisLabel} • {formatDim(p.explode_dist, units)}
+                    </span>
+                  </button>
+                  {isExpanded && (
+                    <div className="px-2 pb-1.5 pt-0.5 space-y-1 border-t border-slate-200/70">
+                      <div className="flex items-center justify-between gap-1">
+                        {p.role && (
+                          <span className="px-1 py-0.2 rounded text-[9px] font-semibold bg-slate-200 text-slate-700">
+                            {p.role}
+                          </span>
+                        )}
+                        {onSelectGizmoUnit && (
+                          <button
+                            onClick={() => onSelectGizmoUnit(isGizmoActive ? null : p.unit_id)}
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${
+                              isGizmoActive
+                                ? 'bg-[#E4572E] text-white border-[#E4572E]'
+                                : 'bg-white border-slate-300 text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            {isGizmoActive ? '3D Gizmo On' : 'Drag 3D Arrow'}
+                          </button>
+                        )}
+                      </div>
+                      {isGizmoActive && gizmoCollisionFree !== null && (
+                        <div
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${
+                            gizmoCollisionFree
+                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                              : 'bg-red-50 border-red-300 text-red-800'
+                          }`}
+                        >
+                          {gizmoCollisionFree
+                            ? 'Live clearance: Clear'
+                            : `Blocked by: ${gizmoBlockingParts.join(', ') || 'obstacle'}`}
+                        </div>
+                      )}
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {AXES.map((ax) => {
+                          const dot =
+                            p.remove_dir[0] * ax.vec[0] +
+                            p.remove_dir[1] * ax.vec[1] +
+                            p.remove_dir[2] * ax.vec[2];
+                          const isActiveAxis = dot > 0.99;
+                          return (
+                            <button
+                              key={ax.label}
+                              onClick={() => updatePart(p.unit_id, { remove_dir: ax.vec })}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                isActiveAxis
+                                  ? 'bg-[#3F7CCB] text-white border-[#3F7CCB]'
+                                  : 'bg-white border-slate-300 hover:bg-[#3F7CCB] hover:text-white'
+                              }`}
+                            >
+                              {ax.label}
+                            </button>
+                          );
+                        })}
+                        <input
+                          type="range"
+                          min={0}
+                          max={maxDist}
+                          step={stepDist}
+                          value={Math.min(maxDist, p.explode_dist)}
+                          onChange={(e) => updatePart(p.unit_id, { explode_dist: parseFloat(e.target.value) })}
+                          className="flex-1 min-w-[60px] accent-[#E4572E]"
+                        />
+                        {p.explode_override && defaultPartByUnitId?.get(p.unit_id) && (
+                          <button
+                            onClick={() => {
+                              const def = defaultPartByUnitId.get(p.unit_id)!;
+                              updatePart(
+                                p.unit_id,
+                                { remove_dir: def.remove_dir, explode_dist: def.explode_dist },
+                                false
+                              );
+                            }}
+                            className="px-1 py-0.5 rounded text-[9px] font-semibold bg-slate-200 hover:bg-slate-300 text-slate-700"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
     </div>
   );
 };

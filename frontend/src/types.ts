@@ -1,3 +1,6 @@
+export type UnitChoice = 'mm' | 'inch' | 'm';
+export type UpAxisChoice = '+Y' | '+Z' | '-Y' | '-Z';
+
 export interface BoundingBox {
   min: [number, number, number];
   max: [number, number, number];
@@ -54,6 +57,7 @@ export interface SubassemblyPart {
 }
 
 export interface SubassemblySpec {
+  subassembly_id?: string;
   part_no: string;
   step_name: string;
   qty_per_top_level: number;
@@ -81,7 +85,31 @@ export interface StepPart {
   collision_checked: boolean;
   collision_free: boolean;
   suggested?: boolean;
+  role?: string | null;
+  confidence?: number | null;
+  explode_override?: boolean;
 }
+
+export interface StepCamera {
+  position: [number, number, number];
+  target: [number, number, number];
+  zoom?: number;
+}
+
+export interface PartMeta {
+  material?: string | null;
+  finish?: string | null;
+  vendor?: string | null;
+  make_or_buy?: '' | 'make' | 'buy';
+}
+
+export interface CustomSubassemblyGroup {
+  group_id: string;
+  title: string;
+  leaf_ids: string[];
+}
+
+export type ExportLanguage = 'en' | 'de' | 'fr' | 'es' | 'ta' | 'ja';
 
 export interface AssemblyStep {
   step_number: number;
@@ -89,6 +117,13 @@ export interface AssemblyStep {
   notes: string;
   bom: BomLine[];
   parts: StepPart[];
+  source?: 'auto' | 'manual';
+  locked?: boolean;
+  tools_required?: string[];
+  torque_spec?: string | null;
+  safety_warning?: string | null;
+  estimated_minutes?: number | null;
+  camera?: StepCamera | null;
 }
 
 export interface RecordedSequence {
@@ -104,21 +139,47 @@ export interface SequenceMatchReport {
   new_parts: string[];
 }
 
+export interface SequenceConstraint {
+  kind: 'before' | 'group' | 'last';
+  a_part_or_unit?: string | null;
+  b_part_or_unit?: string | null;
+  unit_or_part_nos?: string[];
+}
+
 export interface ProjectSettings {
   tolerance_mm: number;
   max_parts_per_step: number;
-  units: string;
+  units: UnitChoice;
+  up_axis: UpAxisChoice;
+  up_axis_suggested?: UpAxisChoice | null;
   page_size: 'A3' | 'A4';
   lock_camera: boolean;
   assembly_name_override?: string | null;
   company_name?: string | null;
+  doc_number?: string | null;
+  revision?: string | null;
+  logo_data_uri?: string | null;
+  monochrome_print?: boolean;
+  export_language?: ExportLanguage;
+  include_subassemblies: boolean;
+  included_subassembly_ids?: string[] | null;
+  suppressed_leaf_ids?: string[];
+  ignored_qa_keys?: string[];
+  part_metadata?: Record<string, PartMeta>;
+  subassembly_cameras?: Record<string, StepCamera>;
+  custom_subassembly_groups?: CustomSubassemblyGroup[];
+  flattened_subassembly_ids?: string[];
+  group_identical_fasteners?: boolean;
+  sequence_constraints?: SequenceConstraint[];
 }
 
 export interface ImportResult {
+  parser_version?: number;
   file_hash: string;
   filename: string;
   assembly_name: string;
-  units: string;
+  raw_assembly_name?: string | null;
+  units: UnitChoice;
   total_instances: number;
   unique_parts: number;
   subassembly_count: number;
@@ -137,9 +198,67 @@ export interface ImportResult {
 
 export interface JobStatus {
   job_id: string;
-  status: 'queued' | 'parsing' | 'tessellating' | 'checking' | 'done' | 'error';
+  status: 'queued' | 'parsing' | 'tessellating' | 'checking' | 'done' | 'error' | 'cancelled';
   progress: number;
   stage: string;
   error?: string | null;
+  output_path?: string | null;
   result?: ImportResult | null;
+}
+
+export interface HealthInfo {
+  status: string;
+  default_output_dir?: string;
+  capabilities?: {
+    pdf_2d: boolean;
+    pdf_3d: boolean;
+    xlsx: boolean;
+    chromium: boolean;
+    decimation: boolean;
+  };
+  missing_deps?: string[];
+  remediation_hints?: string[];
+}
+
+export interface ProjectSummary {
+  file_hash: string;
+  filename: string;
+  assembly_name: string;
+  total_instances: number;
+  unique_parts: number;
+  subassembly_count: number;
+  step_count: number;
+  recorded_step_count: number;
+  has_saved_project: boolean;
+  has_draft: boolean;
+  updated_at: string;
+  thumb_url?: string | null;
+}
+
+export interface ProjectDraft {
+  draft_schema_version: number;
+  file_hash: string;
+  saved_at: string;
+  base_project_updated_at?: string | null;
+  sequence_source: 'automatic' | 'recorded';
+  steps: AssemblyStep[];
+  recorded_steps: AssemblyStep[];
+  settings: ProjectSettings;
+  undo_stack: Array<Record<string, unknown>>;
+  redo_stack: Array<Record<string, unknown>>;
+}
+
+export interface ExportReadinessReport {
+  sequence_source: 'automatic' | 'recorded';
+  active_leaf_count: number;
+  sequenced_leaf_count: number;
+  suppressed_leaf_count: number;
+  unsequenced_leaf_ids: string[];
+  unsequenced_part_nos: string[];
+  collision_warning_steps: Array<{ step_number: number; title: string; parts: string[] }>;
+  unchecked_steps: Array<{ step_number: number; title: string; parts: string[] }>;
+  blank_title_steps: Array<{ step_number: number; title: string }>;
+  blockers?: string[];
+  can_export?: boolean;
+  ready: boolean;
 }

@@ -1,16 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, ThreeEvent, useThree } from '@react-three/fiber';
-import { Html, Line, OrbitControls } from '@react-three/drei';
+import { GizmoHelper, GizmoViewcube, Html, Line, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { AssemblyNode, AssemblyStep, SubassemblySpec } from '../types';
+import type { AssemblyNode, AssemblyStep, StepCamera, SubassemblySpec } from '../types';
 
 const COLOR_OVERVIEW = '#8FA9D0';
 const COLOR_BASE = '#8FA9D0';
 const COLOR_NEW = '#3F7CCB';
 const COLOR_PREV = '#B9BCC1';
 const COLOR_HOVER = '#E4572E';
+const COLOR_LOCATE = '#F59E0B';
 const COLOR_ARROW = '#E4572E';
 const COLOR_EDGE = '#0B2A4A';
 const COLOR_GHOST = '#94A3B8';
@@ -19,6 +20,7 @@ export interface RecordViewState {
   enabled: boolean;
   sequencedLeafIds: Set<string>;
   justAddedLeafIds: Set<string>;
+  highlightedLeafIds: Set<string>;
   hiddenLeafIds: Set<string>;
   isolatedLeafIds: Set<string> | null;
   showGhosts: boolean;
@@ -105,16 +107,20 @@ function PartMesh({
   isHovered,
   isSelected,
   hideEdges,
+  clipPlane,
   onHover,
   onSelect,
+  onContextMenu,
 }: {
   item: InstanceRenderItem;
   asset: MeshAsset;
   isHovered: boolean;
   isSelected: boolean;
   hideEdges?: boolean;
+  clipPlane?: THREE.Plane | null;
   onHover: (id: string | null) => void;
   onSelect: (id: string | null) => void;
+  onContextMenu?: (id: string, clientX: number, clientY: number) => void;
 }) {
   const { pos, quat, scale } = useMemo(() => {
     const p = new THREE.Vector3();
@@ -147,6 +153,11 @@ function PartMesh({
           e.stopPropagation();
           onSelect(item.node.id);
         }}
+        onContextMenu={(e: ThreeEvent<MouseEvent>) => {
+          e.stopPropagation();
+          e.nativeEvent.preventDefault();
+          onContextMenu?.(item.node.id, e.nativeEvent.clientX, e.nativeEvent.clientY);
+        }}
       >
         <meshStandardMaterial
           color={fillColor}
@@ -155,6 +166,8 @@ function PartMesh({
           transparent={transparent}
           opacity={item.opacity}
           depthWrite={!transparent}
+          side={clipPlane ? THREE.DoubleSide : THREE.FrontSide}
+          clippingPlanes={clipPlane ? [clipPlane] : []}
           polygonOffset
           polygonOffsetFactor={1}
           polygonOffsetUnits={1}
@@ -173,24 +186,173 @@ function PartMesh({
   );
 }
 
-function AutoFitCamera({
-  bounds,
-  resetSignal,
+function ExplodeGizmoHandle({
+  center,
+  removeDir,
+  explodeDist,
+  collisionFree,
+  headSize,
+  onDragStateChange,
+  onChange,
+  onCommit,
 }: {
-  bounds: THREE.Box3 | null;
-  resetSignal: number;
+  center: [number, number, number];
+  removeDir: [number, number, number];
+  explodeDist: number;
+  collisionFree: boolean | null;
+  headSize: number;
+  onDragStateChange: (dragging: boolean) => void;
+  onChange: (dir: [number, number, number], dist: number) => void;
+  onCommit: (dir: [number, number, number], dist: number) => void;
 }) {
-  const { camera, size } = useThree();
-  const controlsRef = useRef<any>(null);
+  const { camera, gl } = useThree();
+  const draggingRef = useRef(false);
+  const latestRef = useRef<{ dir: [number, number, number]; dist: number }>({ dir: removeDir, dist: explodeDist });
+
+  const cVec = useMemo(() => new THREE.Vector3(...center), [center]);
+  const dVec = useMemo(() => {
+    const v = new THREE.Vector3(...removeDir);
+    return v.lengthSq() > 1e-6 ? v.normalize() : new THREE.Vector3(0, 1, 0);
+  }, [removeDir]);
+  const handlePos = useMemo(() => cVec.clone().addScaledVector(dVec, explodeDist), [cVec, dVec, explodeDist]);
 
   useEffect(() => {
+    latestRef.current = { dir: removeDir, dist: explodeDist };
+  }, [removeDir, explodeDist]);
+
+  useEffect(() => {
+    const dom = gl.domElement;
+    const raycaster = new THREE.Raycaster();
+    const plane = new THREE.Plane();
+    const hitPt = new THREE.Vector3();
+
+    const computeVec = (clientX: number, clientY: number): { dir: [number, number, number]; dist: number } | null => {
+      const rect = dom.getBoundingClientRect();
+      const ndc = new THREE.Vector2(
+        ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+        -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+      );
+      raycaster.setFromCamera(ndc, camera);
+      const camDir = new THREE.Vector3();
+      camera.getWorldDirection(camDir);
+      plane.setFromNormalAndCoplanarPoint(camDir, cVec);
+      if (!raycaster.ray.intersectPlane(plane, hitPt)) return null;
+      const delta = hitPt.clone().sub(cVec);
+      const dist = Math.max(10, Math.round(delta.length()));
+      if (delta.lengthSq() < 1e-4) return null;
+      delta.normalize();
+      // Soft-snap within ~8 deg of cardinal axes for crisp engineering directions
+      const cardinals = [
+        new THREE.Vector3(1, 0, 0),
+        new THREE.Vector3(-1, 0, 0),
+        new THREE.Vector3(0, 1, 0),
+        new THREE.Vector3(0, -1, 0),
+        new THREE.Vector3(0, 0, 1),
+        new THREE.Vector3(0, 0, -1),
+      ];
+      for (const ax of cardinals) {
+        if (delta.dot(ax) > 0.99) {
+          delta.copy(ax);
+          break;
+        }
+      }
+      return {
+        dir: [
+          Math.round(delta.x * 1000) / 1000,
+          Math.round(delta.y * 1000) / 1000,
+          Math.round(delta.z * 1000) / 1000,
+        ],
+        dist,
+      };
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (!draggingRef.current) return;
+      const res = computeVec(e.clientX, e.clientY);
+      if (res) {
+        latestRef.current = res;
+        onChange(res.dir, res.dist);
+      }
+    };
+    const onUp = () => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
+      onDragStateChange(false);
+      onCommit(latestRef.current.dir, latestRef.current.dist);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [camera, gl, cVec, onChange, onCommit, onDragStateChange]);
+
+  const col = collisionFree === true ? '#16A34A' : collisionFree === false ? '#DC2626' : '#E4572E';
+  return (
+    <group>
+      <Line points={[center, [handlePos.x, handlePos.y, handlePos.z]]} color={col} lineWidth={3} />
+      <mesh
+        position={handlePos}
+        onPointerDown={(e: ThreeEvent<PointerEvent>) => {
+          e.stopPropagation();
+          draggingRef.current = true;
+          onDragStateChange(true);
+        }}
+      >
+        <sphereGeometry args={[Math.max(14, headSize * 0.6), 16, 16]} />
+        <meshBasicMaterial color={col} />
+      </mesh>
+    </group>
+  );
+}
+
+
+function AutoFitCamera({
+  bounds,
+  fitKey,
+  autoFrame,
+  resetSignal,
+  focusBounds,
+  focusSignal,
+  controlsEnabled,
+  onRegisterGl,
+}: {
+  bounds: THREE.Box3 | null;
+  fitKey: string;
+  autoFrame: boolean;
+  resetSignal: number;
+  focusBounds: THREE.Box3 | null;
+  focusSignal: number;
+  controlsEnabled: boolean;
+  onRegisterGl: (gl: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, target?: THREE.Vector3) => void;
+}) {
+  const { camera, size, gl, scene } = useThree();
+  const controlsRef = useRef<any>(null);
+  const lastFitRef = useRef<string>('');
+  const lastFocusRef = useRef<number>(0);
+  const halfHRef = useRef<number>(400);
+
+  useEffect(() => {
+    onRegisterGl(gl, scene, camera, controlsRef.current?.target);
+  }, [gl, scene, camera, onRegisterGl]);
+
+  // Fit camera when model/subassembly/reset changes
+  useEffect(() => {
     if (!bounds || bounds.isEmpty()) return;
+    const triggerKey = `${fitKey}:${resetSignal}`;
+    const shouldFit = autoFrame || lastFitRef.current !== triggerKey;
+    if (!shouldFit) return;
+    lastFitRef.current = triggerKey;
+
     const center = new THREE.Vector3();
     const boxSize = new THREE.Vector3();
     bounds.getCenter(center);
     bounds.getSize(boxSize);
     const maxDim = Math.max(boxSize.x, boxSize.y, boxSize.z, 100);
     const dist = maxDim * 2.2;
+    const halfH = maxDim * 0.85;
+    halfHRef.current = halfH;
 
     camera.position.set(center.x - dist * 0.65, center.y + dist * 0.45, center.z + dist * 0.72);
     camera.up.set(0, 1, 0);
@@ -198,7 +360,6 @@ function AutoFitCamera({
 
     if (camera instanceof THREE.OrthographicCamera) {
       const aspect = size.width / Math.max(1, size.height);
-      const halfH = maxDim * 0.85;
       camera.top = halfH;
       camera.bottom = -halfH;
       camera.left = -halfH * aspect;
@@ -212,9 +373,61 @@ function AutoFitCamera({
       controlsRef.current.target.copy(center);
       controlsRef.current.update();
     }
-  }, [bounds, resetSignal, camera, size.width, size.height]);
+  }, [bounds, fitKey, autoFrame, resetSignal, camera, size.width, size.height]);
 
-  return <OrbitControls ref={controlsRef} makeDefault enableDamping dampingFactor={0.08} />;
+  // Fit camera cleanly onto selected part / subset while preserving current view angle
+  useEffect(() => {
+    if (focusSignal === 0 || focusSignal === lastFocusRef.current) return;
+    lastFocusRef.current = focusSignal;
+    const targetBox = focusBounds && !focusBounds.isEmpty() ? focusBounds : bounds;
+    if (!targetBox || targetBox.isEmpty()) return;
+
+    const center = new THREE.Vector3();
+    const boxSize = new THREE.Vector3();
+    targetBox.getCenter(center);
+    targetBox.getSize(boxSize);
+    const maxDim = Math.max(boxSize.x, boxSize.y, boxSize.z, 40);
+    const dist = maxDim * 2.4;
+    const halfH = maxDim * 0.95;
+    halfHRef.current = halfH;
+
+    const oldTarget = controlsRef.current ? controlsRef.current.target.clone() : new THREE.Vector3();
+    const viewDir = camera.position.clone().sub(oldTarget);
+    if (viewDir.lengthSq() < 1e-4) viewDir.set(-0.65, 0.45, 0.72);
+    viewDir.normalize();
+
+    camera.position.copy(center).addScaledVector(viewDir, dist);
+    camera.lookAt(center);
+    if (camera instanceof THREE.OrthographicCamera) {
+      const aspect = size.width / Math.max(1, size.height);
+      camera.top = halfH;
+      camera.bottom = -halfH;
+      camera.left = -halfH * aspect;
+      camera.right = halfH * aspect;
+      camera.zoom = 1;
+      camera.near = -Math.max(dist * 6, 2000);
+      camera.far = Math.max(dist * 10, 4000);
+      camera.updateProjectionMatrix();
+    }
+    if (controlsRef.current) {
+      controlsRef.current.target.copy(center);
+      controlsRef.current.update();
+    }
+  }, [focusSignal, focusBounds, bounds, camera, size.width, size.height]);
+
+  // Preserve zoom & camera angle while keeping orthographic aspect undistorted on viewport resize
+  useEffect(() => {
+    if (!(camera instanceof THREE.OrthographicCamera)) return;
+    const aspect = size.width / Math.max(1, size.height);
+    const halfH = halfHRef.current;
+    camera.top = halfH;
+    camera.bottom = -halfH;
+    camera.left = -halfH * aspect;
+    camera.right = halfH * aspect;
+    camera.updateProjectionMatrix();
+  }, [camera, size.width, size.height]);
+
+  return <OrbitControls ref={controlsRef} makeDefault enabled={controlsEnabled} enableDamping dampingFactor={0.08} />;
 }
 
 function BoxSelectHelper({
@@ -266,6 +479,8 @@ function BoxSelectHelper({
 }
 
 export const CadViewer: React.FC<{
+  fileHash: string;
+  upAxis?: string;
   tree: AssemblyNode;
   glbFiles: Record<string, string>;
   activeSubassembly: SubassemblySpec | null;
@@ -275,11 +490,37 @@ export const CadViewer: React.FC<{
   explodeFactor: number;
   hoveredId: string | null;
   selectedId: string | null;
+  hiddenLeafIds?: Set<string>;
+  isolatedLeafIds?: Set<string> | null;
+  suppressedLeafIds?: Set<string>;
+  reachableLeafIds?: Set<string>;
+  fitSelectedSeq?: number;
+  gizmoSpec?: {
+    unitId: string;
+    center: [number, number, number];
+    removeDir: [number, number, number];
+    explodeDist: number;
+    collisionFree: boolean | null;
+    blockingPartNos?: string[];
+  } | null;
+  onGizmoChange?: (unitId: string, dir: [number, number, number], dist: number) => void;
+  onGizmoCommit?: (unitId: string, dir: [number, number, number], dist: number) => void;
+  onFitSelected?: () => void;
+  onHideLeaf?: (id: string) => void;
+  onIsolateLeaf?: (id: string) => void;
+  onShowAllLeaves?: () => void;
+  onLocateInTree?: (id: string) => void;
+  onShowHelp?: () => void;
+  onMeshesSettled?: (fileHash: string) => void;
   onHover: (id: string | null) => void;
   onSelect: (id: string | null) => void;
   recordState?: RecordViewState;
   playbackState?: BuildPlaybackState;
+  onCaptureReady?: (captureFn: (() => string | null) | null) => void;
+  onCaptureCameraReady?: (camFn: (() => StepCamera | null) | null) => void;
 }> = ({
+  fileHash,
+  upAxis,
   tree,
   glbFiles,
   activeSubassembly,
@@ -289,20 +530,98 @@ export const CadViewer: React.FC<{
   explodeFactor,
   hoveredId,
   selectedId,
+  hiddenLeafIds,
+  isolatedLeafIds,
+  suppressedLeafIds,
+  reachableLeafIds,
+  fitSelectedSeq = 0,
+  gizmoSpec,
+  onGizmoChange,
+  onGizmoCommit,
+  onFitSelected,
+  onHideLeaf,
+  onIsolateLeaf,
+  onShowAllLeaves,
+  onLocateInTree,
+  onShowHelp,
+  onMeshesSettled,
   onHover,
   onSelect,
   recordState,
   playbackState,
+  onCaptureReady,
+  onCaptureCameraReady,
 }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
   const [assets, setAssets] = useState<Map<string, MeshAsset>>(new Map());
+  const assetsRef = useRef<Map<string, MeshAsset>>(new Map());
+  const [settledCount, setSettledCount] = useState(0);
   const [resetSignal, setResetSignal] = useState(0);
+  const [internalFocusSeq, setInternalFocusSeq] = useState(0);
+  const [shiftHeld, setShiftHeld] = useState(false);
+  const [draggingGizmo, setDraggingGizmo] = useState(false);
+  const [showSectionUI, setShowSectionUI] = useState(false);
+  const [sectionAxis, setSectionAxis] = useState<'off' | 'x' | 'y' | 'z'>('off');
+  const [sectionFrac, setSectionFrac] = useState(0.5);
+  const [sectionFlip, setSectionFlip] = useState(false);
   const [boxRect, setBoxRect] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ leafId: string; x: number; y: number } | null>(null);
+  const glStateRef = useRef<{ gl: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.Camera; target?: THREE.Vector3 } | null>(null);
+  const settledNotifiedHashRef = useRef<string>('');
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      setShiftHeld(e.shiftKey);
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    const onPointerUp = () => setBoxRect(null);
+    const onWinClick = () => setContextMenu(null);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('keyup', onKey);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('click', onWinClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKey);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('click', onWinClick);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!onCaptureReady) return;
+    onCaptureReady(() => {
+      const st = glStateRef.current;
+      if (!st) return null;
+      st.gl.render(st.scene, st.camera);
+      return st.gl.domElement.toDataURL('image/png');
+    });
+    return () => onCaptureReady(null);
+  }, [onCaptureReady]);
+
+  useEffect(() => {
+    if (!onCaptureCameraReady) return;
+    onCaptureCameraReady(() => {
+      const st = glStateRef.current;
+      if (!st) return null;
+      const p = st.camera.position;
+      const t = st.target ?? new THREE.Vector3();
+      const z = st.camera instanceof THREE.OrthographicCamera ? st.camera.zoom : 1.0;
+      return {
+        position: [Math.round(p.x * 100) / 100, Math.round(p.y * 100) / 100, Math.round(p.z * 100) / 100],
+        target: [Math.round(t.x * 100) / 100, Math.round(t.y * 100) / 100, Math.round(t.z * 100) / 100],
+        zoom: z,
+      };
+    });
+    return () => onCaptureCameraReady(null);
+  }, [onCaptureCameraReady]);
 
   useEffect(() => {
     let cancelled = false;
     const loader = new GLTFLoader();
     const entries = Object.entries(glbFiles);
     const loaded = new Map<string, MeshAsset>();
+    setSettledCount(0);
 
     Promise.all(
       entries.map(
@@ -327,21 +646,47 @@ export const CadViewer: React.FC<{
                     loaded.set(meshId, { geometry: merged, edges });
                   }
                 }
+                if (!cancelled) setSettledCount((c) => c + 1);
                 resolve();
               },
               undefined,
-              () => resolve()
+              () => {
+                if (!cancelled) setSettledCount((c) => c + 1);
+                resolve();
+              }
             );
           })
       )
     ).then(() => {
-      if (!cancelled) setAssets(loaded);
+      if (cancelled) {
+        loaded.forEach((a) => {
+          a.geometry.dispose();
+          a.edges.dispose();
+        });
+        return;
+      }
+      assetsRef.current.forEach((a) => {
+        a.geometry.dispose();
+        a.edges.dispose();
+      });
+      assetsRef.current = loaded;
+      setAssets(loaded);
     });
 
     return () => {
       cancelled = true;
     };
   }, [glbFiles]);
+
+  useEffect(() => {
+    return () => {
+      assetsRef.current.forEach((a) => {
+        a.geometry.dispose();
+        a.edges.dispose();
+      });
+      assetsRef.current = new Map();
+    };
+  }, []);
 
   const { items, arrows, activeLabels } = useMemo(() => {
     const allLeaves = collectLeaves(tree);
@@ -383,7 +728,7 @@ export const CadViewer: React.FC<{
           if (isMoving) {
             const c = new THREE.Vector3(...sp.center);
             const curPos = c.clone().add(offset);
-            if (playbackState.showArrows && offsetScale > 0.04) {
+            if (playbackState.showArrows && offsetScale > 0.04 && sp.explode_dist > 10) {
               const d = new THREE.Vector3(...sp.remove_dir).normalize().negate();
               arrowList.push({
                 id: sp.unit_id,
@@ -423,7 +768,7 @@ export const CadViewer: React.FC<{
             if (isMoving) {
               const c = new THREE.Vector3(...sp.center);
               const curPos = c.clone().add(offset);
-              if (playbackState.showArrows && offsetScale > 0.04) {
+              if (playbackState.showArrows && offsetScale > 0.04 && sp.explode_dist > 10) {
                 const d = new THREE.Vector3(...sp.remove_dir).normalize().negate();
                 arrowList.push({
                   id: sp.unit_id,
@@ -449,13 +794,24 @@ export const CadViewer: React.FC<{
         if (recordState.hiddenLeafIds.has(node.id)) continue;
         if (recordState.isolatedLeafIds && !recordState.isolatedLeafIds.has(node.id)) continue;
 
+        const isLocate = recordState.highlightedLeafIds.has(node.id);
         const isJust = recordState.justAddedLeafIds.has(node.id);
         const isSeq = recordState.sequencedLeafIds.has(node.id);
-        if (!isJust && !isSeq && !recordState.showGhosts) continue;
+        const isReachable = !!reachableLeafIds?.has(node.id) && !isSeq;
+        if (!isLocate && !isJust && !isSeq && !isReachable && !recordState.showGhosts) continue;
 
         const m = new THREE.Matrix4().fromArray(node.transform).transpose();
-        const color = isJust ? COLOR_NEW : isSeq ? COLOR_PREV : COLOR_GHOST;
-        const opacity = isJust || isSeq ? (recordState.xrayMode && !isJust ? 0.45 : 1.0) : recordState.xrayMode ? 0.22 : 0.14;
+        const color = isLocate ? COLOR_LOCATE : isJust ? COLOR_NEW : isSeq ? COLOR_PREV : isReachable ? '#10B981' : COLOR_GHOST;
+        const opacity =
+          isLocate || isJust || isSeq
+            ? recordState.xrayMode && !isJust && !isLocate
+              ? 0.45
+              : 1.0
+            : isReachable
+            ? 0.42
+            : recordState.xrayMode
+            ? 0.22
+            : 0.14;
         outItems.push({ node, matrix: m, color, opacity });
       }
       return { items: outItems, arrows: arrowList, activeLabels: labelList };
@@ -485,7 +841,7 @@ export const CadViewer: React.FC<{
         for (const lid of sp.leaf_ids) {
           newLeafToPart.set(lid, sp);
         }
-        if (explodeFactor > 0.05) {
+        if (explodeFactor > 0.05 && sp.explode_dist > 10) {
           const c = new THREE.Vector3(...sp.center);
           const d = new THREE.Vector3(...sp.remove_dir).normalize();
           const start = c.clone().addScaledVector(d, sp.explode_dist * explodeFactor);
@@ -504,7 +860,7 @@ export const CadViewer: React.FC<{
         const sp = newLeafToPart.get(node.id);
         if (sp) {
           const m = new THREE.Matrix4().fromArray(node.transform).transpose();
-          if (explodeFactor > 0) {
+          if (explodeFactor > 0 && sp.explode_dist > 0) {
             const offset = new THREE.Vector3(...sp.remove_dir)
               .normalize()
               .multiplyScalar(sp.explode_dist * explodeFactor);
@@ -528,46 +884,123 @@ export const CadViewer: React.FC<{
       items: allLeaves.map((node) => ({
         node,
         matrix: new THREE.Matrix4().fromArray(node.transform).transpose(),
-        color: COLOR_OVERVIEW,
+        color: reachableLeafIds?.has(node.id) ? '#10B981' : COLOR_OVERVIEW,
         opacity: 1.0,
       })),
       arrows: arrowList,
       activeLabels: labelList,
     };
-  }, [tree, activeSubassembly, activeStep, previousLeafIds, prevMode, explodeFactor, recordState, playbackState]);
+  }, [tree, activeSubassembly, activeStep, previousLeafIds, prevMode, explodeFactor, recordState, playbackState, reachableLeafIds]);
 
-  const bounds = useMemo(() => {
+  const effectiveHidden = recordState?.enabled ? recordState.hiddenLeafIds : hiddenLeafIds;
+  const effectiveIsolated = recordState?.enabled ? recordState.isolatedLeafIds : isolatedLeafIds;
+
+  const visibleItems = useMemo(() => {
+    if (!effectiveHidden?.size && !effectiveIsolated && !suppressedLeafIds?.size) return items;
+    return items.filter((it) => {
+      if (suppressedLeafIds?.has(it.node.id)) return false;
+      if (effectiveHidden?.has(it.node.id)) return false;
+      if (effectiveIsolated && !effectiveIsolated.has(it.node.id)) return false;
+      return true;
+    });
+  }, [items, effectiveHidden, effectiveIsolated, suppressedLeafIds]);
+
+  const focusTargetBounds = useMemo(() => {
+    const idsToFrame = new Set<string>();
+    if (selectedId) idsToFrame.add(selectedId);
+    if (recordState?.enabled) {
+      recordState.highlightedLeafIds.forEach((lid) => idsToFrame.add(lid));
+    }
+    if (idsToFrame.size === 0) return null;
     const box = new THREE.Box3();
-    // In playback without autoFrame, keep full model bounds so camera stays steady from empty scene
-    const sourceLeaves =
-      playbackState?.enabled && !playbackState.autoFrame ? collectLeaves(tree) : items.map((i) => i.node);
-    for (const node of sourceLeaves) {
+    for (const it of visibleItems) {
+      if (idsToFrame.has(it.node.id) && it.node.bbox) {
+        box.expandByPoint(new THREE.Vector3(...it.node.bbox.min));
+        box.expandByPoint(new THREE.Vector3(...it.node.bbox.max));
+      }
+    }
+    return box.isEmpty() ? null : box;
+  }, [selectedId, recordState?.enabled, recordState?.highlightedLeafIds, visibleItems]);
+
+  const modelBounds = useMemo(() => {
+    const box = new THREE.Box3();
+    for (const node of collectLeaves(tree)) {
       if (node.bbox) {
         box.expandByPoint(new THREE.Vector3(...node.bbox.min));
         box.expandByPoint(new THREE.Vector3(...node.bbox.max));
+      }
+    }
+    return box.isEmpty() ? null : box;
+  }, [tree]);
+
+  const clipPlane = useMemo(() => {
+    if (sectionAxis === 'off' || !modelBounds) return null;
+    const idx = sectionAxis === 'x' ? 0 : sectionAxis === 'y' ? 1 : 2;
+    const minV = modelBounds.min.getComponent(idx);
+    const maxV = modelBounds.max.getComponent(idx);
+    const cutVal = minV + (maxV - minV) * sectionFrac;
+    const n = new THREE.Vector3(
+      sectionAxis === 'x' ? 1 : 0,
+      sectionAxis === 'y' ? 1 : 0,
+      sectionAxis === 'z' ? 1 : 0
+    );
+    if (sectionFlip) n.negate();
+    const pt = new THREE.Vector3();
+    pt.setComponent(idx, cutVal);
+    return new THREE.Plane().setFromNormalAndCoplanarPoint(n, pt);
+  }, [sectionAxis, sectionFrac, sectionFlip, modelBounds]);
+
+  const activeBounds = useMemo(() => {
+    if (!(playbackState?.enabled && playbackState.autoFrame) && !activeSubassembly) {
+      return modelBounds;
+    }
+    const box = new THREE.Box3();
+    for (const i of items) {
+      if (i.node.bbox) {
+        box.expandByPoint(new THREE.Vector3(...i.node.bbox.min));
+        box.expandByPoint(new THREE.Vector3(...i.node.bbox.max));
       }
     }
     for (const a of arrows) {
       box.expandByPoint(new THREE.Vector3(...a.start));
       box.expandByPoint(new THREE.Vector3(...a.end));
     }
-    return box.isEmpty() ? null : box;
-  }, [items, arrows, tree, playbackState?.enabled, playbackState?.autoFrame]);
+    return box.isEmpty() ? modelBounds : box;
+  }, [modelBounds, items, arrows, playbackState?.enabled, playbackState?.autoFrame, activeSubassembly]);
 
   const arrowHeadSize = useMemo(() => {
-    if (!bounds) return 24;
+    if (!activeBounds) return 24;
     const s = new THREE.Vector3();
-    bounds.getSize(s);
+    activeBounds.getSize(s);
     return Math.max(18, Math.min(60, s.length() * 0.018));
-  }, [bounds]);
+  }, [activeBounds]);
 
   const hoveredNode = useMemo(
-    () => items.find((i) => i.node.id === hoveredId)?.node ?? null,
-    [items, hoveredId]
+    () => visibleItems.find((i) => i.node.id === hoveredId)?.node ?? null,
+    [visibleItems, hoveredId]
   );
+
+  const contextNode = useMemo(
+    () => (contextMenu ? visibleItems.find((i) => i.node.id === contextMenu.leafId)?.node ?? null : null),
+    [visibleItems, contextMenu]
+  );
+
+  const totalMeshes = Object.keys(glbFiles).length;
+  const fitKey = `${fileHash}:${upAxis ?? '+Y'}:${activeSubassembly?.part_no ?? ''}`;
+
+  useEffect(() => {
+    if (totalMeshes > 0 && settledCount >= totalMeshes && settledNotifiedHashRef.current !== fileHash) {
+      settledNotifiedHashRef.current = fileHash;
+      const timer = setTimeout(() => {
+        onMeshesSettled?.(fileHash);
+      }, 350);
+      return () => clearTimeout(timer);
+    }
+  }, [fileHash, totalMeshes, settledCount, onMeshesSettled]);
 
   return (
     <div
+      ref={containerRef}
       className="relative w-full h-full bg-white select-none"
       onPointerDown={(e) => {
         if (recordState?.enabled && e.shiftKey) {
@@ -590,21 +1023,41 @@ export const CadViewer: React.FC<{
       <Canvas
         orthographic
         dpr={[1, 2]}
-        gl={{ antialias: true, preserveDrawingBuffer: true }}
+        gl={{ antialias: true, preserveDrawingBuffer: true, localClippingEnabled: true }}
         onPointerMissed={() => onSelect(null)}
       >
-        <color attach="background" args={['#ffffff']} />
+        <color attach="background" args={['#F4F7FB']} />
         <ambientLight intensity={0.72} />
         <directionalLight position={[1200, 1800, 1500]} intensity={0.85} />
         <directionalLight position={[-1200, -800, -1000]} intensity={0.35} />
         <directionalLight position={[0, -1200, 1000]} intensity={0.25} />
 
-        <AutoFitCamera bounds={bounds} resetSignal={resetSignal} />
+        <AutoFitCamera
+          bounds={activeBounds}
+          fitKey={fitKey}
+          autoFrame={!!(playbackState?.enabled && playbackState.autoFrame)}
+          resetSignal={resetSignal}
+          focusBounds={focusTargetBounds}
+          focusSignal={fitSelectedSeq + internalFocusSeq}
+          controlsEnabled={!boxRect && !draggingGizmo && !(recordState?.enabled && shiftHeld)}
+          onRegisterGl={(gl, scene, camera, target) => {
+            glStateRef.current = { gl, scene, camera, target };
+          }}
+        />
+        <GizmoHelper alignment="bottom-right" margin={[62, 62]}>
+          <GizmoViewcube
+            color="#e2e8f0"
+            strokeColor="#334155"
+            textColor="#0B2A4A"
+            hoverColor="#3F7CCB"
+            opacity={0.96}
+          />
+        </GizmoHelper>
         {recordState?.enabled && (
-          <BoxSelectHelper items={items} boxRect={boxRect} onComplete={recordState.onBoxSelectLeafIds} />
+          <BoxSelectHelper items={visibleItems} boxRect={boxRect} onComplete={recordState.onBoxSelectLeafIds} />
         )}
 
-        {items.map((item) => {
+        {visibleItems.map((item) => {
           const asset = item.node.mesh_id ? assets.get(item.node.mesh_id) : undefined;
           if (!asset) return null;
           return (
@@ -615,13 +1068,23 @@ export const CadViewer: React.FC<{
               isHovered={hoveredId === item.node.id}
               isSelected={selectedId === item.node.id}
               hideEdges={!!(playbackState?.enabled && playbackState.isPlaying && item.color === COLOR_PREV)}
+              clipPlane={clipPlane}
               onHover={onHover}
               onSelect={(id) => {
+                setContextMenu(null);
                 if (recordState?.enabled && id && !boxRect) {
                   recordState.onRecordClick(id);
                 } else {
                   onSelect(id);
                 }
+              }}
+              onContextMenu={(id, clientX, clientY) => {
+                onSelect(id);
+                const rect = containerRef.current?.getBoundingClientRect();
+                if (!rect) return;
+                const x = Math.min(Math.max(8, clientX - rect.left), Math.max(8, rect.width - 190));
+                const y = Math.min(Math.max(8, clientY - rect.top), Math.max(8, rect.height - 210));
+                setContextMenu({ leafId: id, x, y });
               }}
             />
           );
@@ -630,6 +1093,19 @@ export const CadViewer: React.FC<{
         {arrows.map((a) => (
           <ExplodeArrow key={a.id} arrow={a} headSize={arrowHeadSize} />
         ))}
+
+        {gizmoSpec && onGizmoChange && onGizmoCommit && (
+          <ExplodeGizmoHandle
+            center={gizmoSpec.center}
+            removeDir={gizmoSpec.removeDir}
+            explodeDist={gizmoSpec.explodeDist}
+            collisionFree={gizmoSpec.collisionFree}
+            headSize={arrowHeadSize}
+            onDragStateChange={setDraggingGizmo}
+            onChange={(dir, dist) => onGizmoChange(gizmoSpec.unitId, dir, dist)}
+            onCommit={(dir, dist) => onGizmoCommit(gizmoSpec.unitId, dir, dist)}
+          />
+        )}
 
         {activeLabels.map((lbl) => (
           <Html key={lbl.id} position={lbl.pos} center style={{ pointerEvents: 'none' }}>
@@ -652,14 +1128,204 @@ export const CadViewer: React.FC<{
         />
       )}
 
-      <div className="absolute top-3 right-3 flex items-center gap-2">
+      <div className="absolute top-3 right-3 flex items-center bg-white/95 backdrop-blur border border-slate-200 rounded-lg shadow-sm overflow-hidden divide-x divide-slate-200">
+        <button
+          onClick={() => setShowSectionUI((v) => !v)}
+          className={`px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            sectionAxis !== 'off'
+              ? 'bg-[#0B2A4A] text-white'
+              : 'hover:bg-slate-100 text-[#0B2A4A]'
+          }`}
+          title="3D Section Cut Plane (C4)"
+        >
+          Section{sectionAxis !== 'off' ? `: ${sectionAxis.toUpperCase()}` : ''}
+        </button>
+        <button
+          onClick={() => {
+            if (onFitSelected) onFitSelected();
+            else setInternalFocusSeq((s) => s + 1);
+          }}
+          disabled={!selectedId && !(recordState?.enabled && recordState.highlightedLeafIds.size > 0)}
+          className="px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-100 text-[#0B2A4A] disabled:opacity-40"
+          title="Fit camera to selected part (F)"
+        >
+          Fit Selected
+        </button>
         <button
           onClick={() => setResetSignal((s) => s + 1)}
-          className="px-2.5 py-1 text-xs font-semibold bg-white/95 border border-slate-300 rounded shadow-sm hover:bg-slate-100 text-[#0B2A4A]"
+          className="px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-100 text-[#0B2A4A]"
+          title="Reset isometric view"
         >
           Reset Iso View
         </button>
+        {onShowHelp && (
+          <button
+            onClick={onShowHelp}
+            className="px-2.5 py-1.5 text-xs font-bold hover:bg-slate-100 text-[#0B2A4A]"
+            title="Keyboard shortcuts (?)"
+          >
+            ?
+          </button>
+        )}
       </div>
+
+      {showSectionUI && (
+        <div className="absolute top-11 right-3 z-30 bg-white/95 border border-slate-300 rounded-lg shadow-md p-2.5 text-xs w-56 space-y-2">
+          <div className="font-bold text-[#0B2A4A] flex items-center justify-between">
+            <span>Section Cut Plane</span>
+            <button onClick={() => setShowSectionUI(false)} className="text-slate-400 hover:text-slate-700">
+              ×
+            </button>
+          </div>
+          <div className="grid grid-cols-4 gap-1">
+            {(['off', 'x', 'y', 'z'] as const).map((ax) => (
+              <button
+                key={ax}
+                onClick={() => setSectionAxis(ax)}
+                className={`py-1 rounded border font-semibold uppercase ${
+                  sectionAxis === ax ? 'bg-[#3F7CCB] text-white border-[#3F7CCB]' : 'bg-white border-slate-300'
+                }`}
+              >
+                {ax}
+              </button>
+            ))}
+          </div>
+          {sectionAxis !== 'off' && (
+            <div className="space-y-1.5">
+              <input
+                type="range"
+                min={0.02}
+                max={0.98}
+                step={0.02}
+                value={sectionFrac}
+                onChange={(e) => setSectionFrac(parseFloat(e.target.value))}
+                className="w-full accent-[#E4572E]"
+              />
+              <button
+                onClick={() => setSectionFlip((f) => !f)}
+                className="w-full py-1 rounded border border-slate-300 hover:bg-slate-100 font-semibold"
+              >
+                Flip Cut Side
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!recordState?.enabled && ((hiddenLeafIds?.size ?? 0) > 0 || isolatedLeafIds) && (
+        <div className="absolute top-3 left-3 flex items-center gap-2 px-2.5 py-1 rounded bg-[#0B2A4A]/90 text-white text-xs shadow">
+          <span>
+            {isolatedLeafIds ? `Isolated (${isolatedLeafIds.size})` : `${hiddenLeafIds?.size} hidden`}
+          </span>
+          {onShowAllLeaves && (
+            <button
+              onClick={onShowAllLeaves}
+              className="px-1.5 py-0.5 rounded bg-white text-[#0B2A4A] font-semibold hover:bg-slate-100 text-[11px]"
+            >
+              Show All (U)
+            </button>
+          )}
+        </div>
+      )}
+
+      {contextMenu && contextNode && (
+        <div
+          className="absolute z-40 w-44 rounded-lg border border-slate-200 bg-white shadow-lg py-1 text-xs text-slate-800"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="px-2.5 py-1 font-bold text-[#0B2A4A] border-b border-slate-100 truncate">
+            {contextNode.part_no || contextNode.step_name}
+          </div>
+          <button
+            onClick={() => {
+              if (onFitSelected) onFitSelected();
+              else setInternalFocusSeq((s) => s + 1);
+              setContextMenu(null);
+            }}
+            className="w-full px-2.5 py-1.5 text-left hover:bg-slate-100 flex items-center justify-between"
+          >
+            <span>Fit Selected</span>
+            <span className="text-[10px] text-slate-400">F</span>
+          </button>
+          {onLocateInTree && (
+            <button
+              onClick={() => {
+                onLocateInTree(contextNode.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-slate-100"
+            >
+              Locate in Tree
+            </button>
+          )}
+          {recordState?.enabled && (
+            <button
+              onClick={() => {
+                recordState.onRecordClick(contextNode.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-blue-50 text-[#0B2A4A] font-semibold"
+            >
+              Add to Active Step
+            </button>
+          )}
+          {onHideLeaf && (
+            <button
+              onClick={() => {
+                onHideLeaf(contextNode.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-slate-100 flex items-center justify-between"
+            >
+              <span>Hide Part</span>
+              <span className="text-[10px] text-slate-400">H</span>
+            </button>
+          )}
+          {onIsolateLeaf && (
+            <button
+              onClick={() => {
+                onIsolateLeaf(contextNode.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-slate-100 flex items-center justify-between"
+            >
+              <span>Isolate Part</span>
+              <span className="text-[10px] text-slate-400">I</span>
+            </button>
+          )}
+          {((effectiveHidden?.size ?? 0) > 0 || effectiveIsolated) && onShowAllLeaves && (
+            <button
+              onClick={() => {
+                onShowAllLeaves();
+                setContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-slate-100 border-t border-slate-100 flex items-center justify-between"
+            >
+              <span>Show All Parts</span>
+              <span className="text-[10px] text-slate-400">U</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {gizmoSpec && gizmoSpec.collisionFree !== null && (
+        <div
+          className={`absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full border shadow-sm text-xs font-semibold ${
+            gizmoSpec.collisionFree
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+              : 'bg-red-50 border-red-300 text-red-900'
+          }`}
+        >
+          {gizmoSpec.collisionFree
+            ? '3D Path Check: Clear path'
+            : `3D Path Blocked${
+                gizmoSpec.blockingPartNos && gizmoSpec.blockingPartNos.length > 0
+                  ? `: hits ${gizmoSpec.blockingPartNos.join(', ')}`
+                  : ''
+              }`}
+        </div>
+      )}
 
       {hoveredNode && (
         <div className="absolute bottom-3 left-3 px-3 py-1.5 bg-[#FBF3D5] border border-[#0B2A4A] rounded shadow-sm text-xs text-[#0B2A4A]">
@@ -668,9 +1334,9 @@ export const CadViewer: React.FC<{
         </div>
       )}
 
-      {assets.size < Object.keys(glbFiles).length && (
+      {settledCount < totalMeshes && (
         <div className="absolute top-3 left-3 px-2.5 py-1 bg-slate-900/80 text-white text-xs rounded">
-          Loading meshes {assets.size}/{Object.keys(glbFiles).length}...
+          Loading meshes {settledCount}/{totalMeshes}...
         </div>
       )}
     </div>

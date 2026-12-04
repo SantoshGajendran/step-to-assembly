@@ -20,39 +20,40 @@ QUALITY_CONFIG = {
 }
 
 
-def decimate_mesh(mesh: trimesh.Trimesh, quality: QualityTier) -> trimesh.Trimesh:
-    """Fast deterministic vertex-clustering decimation when triangle count exceeds tier limit."""
-    cfg = QUALITY_CONFIG[quality]
-    max_tris = cfg["max_tris_per_part"]
+def decimate_mesh_to(mesh: trimesh.Trimesh, max_tris: int, max_reduction: float = 0.97) -> trimesh.Trimesh:
+    """Thin-wall-guarded quadric mesh decimation to `max_tris` via fast-simplification."""
     if max_tris <= 0 or len(mesh.faces) <= max_tris:
         return mesh
 
-    # Grid-based vertex clustering (open-source, zero extra deps)
-    bmin, bmax = mesh.bounds
-    diag = float(np.linalg.norm(bmax - bmin))
-    if diag <= 1e-6:
+    orig_bounds = mesh.bounds
+    orig_spans = np.maximum(0.0, orig_bounds[1] - orig_bounds[0])
+    orig_min_thickness = float(np.min(orig_spans))
+
+    try:
+        import fast_simplification
+
+        target_reduction = max(0.05, min(max_reduction, 1.0 - (max_tris / float(len(mesh.faces)))))
+        verts_in = np.asarray(mesh.vertices, dtype=np.float32)
+        faces_in = np.asarray(mesh.faces, dtype=np.int32)
+        new_verts, new_faces = fast_simplification.simplify(
+            verts_in, faces_in, target_reduction=target_reduction
+        )
+        if len(new_faces) < 4:
+            return mesh
+        out = trimesh.Trimesh(vertices=new_verts, faces=new_faces, process=False)
+        new_spans = np.maximum(0.0, out.bounds[1] - out.bounds[0])
+        new_min_thickness = float(np.min(new_spans))
+        if orig_min_thickness > 1e-3 and new_min_thickness < 0.65 * orig_min_thickness:
+            # Guard against thin-walled sheet metal collapsing
+            return mesh
+        return out
+    except Exception:
         return mesh
 
-    step = max(1e-3, diag * cfg["voxel_ratio"])
-    verts = mesh.vertices
-    quant = np.floor((verts - bmin) / step).astype(np.int64)
-    _, inv, counts = np.unique(quant, axis=0, return_inverse=True, return_counts=True)
-    new_verts = np.zeros((len(counts), 3), dtype=np.float64)
-    np.add.at(new_verts, inv, verts)
-    new_verts /= counts[:, None]
 
-    new_faces = inv[mesh.faces]
-    # Remove degenerate triangles (two or more identical vertex indices)
-    valid = (
-        (new_faces[:, 0] != new_faces[:, 1])
-        & (new_faces[:, 1] != new_faces[:, 2])
-        & (new_faces[:, 0] != new_faces[:, 2])
-    )
-    new_faces = new_faces[valid]
-    if len(new_faces) < 4:
-        return mesh
-    out = trimesh.Trimesh(vertices=new_verts, faces=new_faces, process=False)
-    return out
+def decimate_mesh(mesh: trimesh.Trimesh, quality: QualityTier) -> trimesh.Trimesh:
+    """Thin-wall-guarded quadric mesh decimation for U3D quality tiers."""
+    return decimate_mesh_to(mesh, QUALITY_CONFIG[quality]["max_tris_per_part"])
 
 
 def estimate_3d_pdf_metrics(

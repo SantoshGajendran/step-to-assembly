@@ -82,8 +82,9 @@ export const BuildPlaybackBar: React.FC<{
           </button>
           <button
             onClick={onPrevPart}
-            className="p-1 rounded border border-slate-200 hover:bg-slate-100 text-[#0B2A4A]"
-            title="Previous part"
+            disabled={mode === 'step'}
+            className="p-1 rounded border border-slate-200 hover:bg-slate-100 text-[#0B2A4A] disabled:opacity-35"
+            title={mode === 'step' ? 'Part stepping disabled in Step-by-step mode' : 'Previous part'}
           >
             <ChevronLeft size={14} />
           </button>
@@ -96,8 +97,9 @@ export const BuildPlaybackBar: React.FC<{
           </button>
           <button
             onClick={onNextPart}
-            className="p-1 rounded border border-slate-200 hover:bg-slate-100 text-[#0B2A4A]"
-            title="Next part"
+            disabled={mode === 'step'}
+            className="p-1 rounded border border-slate-200 hover:bg-slate-100 text-[#0B2A4A] disabled:opacity-35"
+            title={mode === 'step' ? 'Part stepping disabled in Step-by-step mode' : 'Next part'}
           >
             <ChevronRight size={14} />
           </button>

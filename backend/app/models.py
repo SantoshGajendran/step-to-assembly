@@ -1,9 +1,68 @@
-"""Pydantic schemas for STEP assembly import, BOM, and model checks."""
+"""Pydantic schemas for STEP assembly import, BOM, v2 project persistence, and model checks."""
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import threading
+import time
+import uuid
 from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_WRITE_LOCKS_GUARD = threading.Lock()
+_WRITE_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _path_write_lock(path: Path) -> threading.Lock:
+    rp = path.resolve()
+    with _WRITE_LOCKS_GUARD:
+        lk = _WRITE_LOCKS.get(rp)
+        if lk is None:
+            lk = threading.Lock()
+            _WRITE_LOCKS[rp] = lk
+        return lk
+
+
+def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """Write text atomically via per-path lock, same-dir temp file, and os.replace with Windows retry."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _path_write_lock(path):
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(content, encoding=encoding)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+
+UnitChoice = Literal["mm", "inch", "m"]
+UpAxisChoice = Literal["+Y", "+Z", "-Y", "-Z"]
+
+UNIT_DISPLAY_SCALE: dict[str, float] = {
+    "mm": 1.0,
+    "inch": 1.0 / 25.4,
+    "m": 0.001,
+}
+
+
+def normalize_units(raw: object) -> UnitChoice:
+    """Migrate legacy free-text unit labels to canonical mm / inch / m."""
+    if not isinstance(raw, str):
+        return "mm"
+    s = raw.strip().lower()
+    if s in {"inch", "inches", "in", '"'}:
+        return "inch"
+    if s in {"m", "meter", "meters", "metre", "metres"}:
+        return "m"
+    return "mm"
 
 
 class BoundingBox(BaseModel):
@@ -62,6 +121,7 @@ class SubassemblyPart(BaseModel):
 
 
 class SubassemblySpec(BaseModel):
+    subassembly_id: str = ""
     part_no: str
     step_name: str
     qty_per_top_level: int
@@ -89,6 +149,28 @@ class StepPart(BaseModel):
     collision_checked: bool = True
     collision_free: bool = True
     suggested: bool = False
+    role: Optional[str] = None
+    confidence: Optional[float] = None
+    explode_override: bool = False
+
+
+class StepCamera(BaseModel):
+    position: list[float]
+    target: list[float]
+    zoom: float = 1.0
+
+
+class PartMeta(BaseModel):
+    material: Optional[str] = None
+    finish: Optional[str] = None
+    vendor: Optional[str] = None
+    make_or_buy: Literal["", "make", "buy"] = ""
+
+
+class CustomSubassemblyGroup(BaseModel):
+    group_id: str
+    title: str
+    leaf_ids: list[str] = Field(default_factory=list)
 
 
 class AssemblyStep(BaseModel):
@@ -97,6 +179,13 @@ class AssemblyStep(BaseModel):
     notes: str
     bom: list[BomLine]
     parts: list[StepPart]
+    source: Literal["auto", "manual"] = "manual"
+    locked: bool = False
+    tools_required: list[str] = Field(default_factory=list)
+    torque_spec: Optional[str] = None
+    safety_warning: Optional[str] = None
+    estimated_minutes: Optional[int] = None
+    camera: Optional[StepCamera] = None
 
 
 class RecordedSequence(BaseModel):
@@ -112,29 +201,121 @@ class SequenceMatchReport(BaseModel):
     new_parts: list[str] = Field(default_factory=list)
 
 
+class SequenceConstraint(BaseModel):
+    kind: Literal["before", "group", "last"]
+    a_part_or_unit: Optional[str] = None
+    b_part_or_unit: Optional[str] = None
+    unit_or_part_nos: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_rule(self):
+        if self.kind == "before":
+            if not self.a_part_or_unit or not self.b_part_or_unit:
+                raise ValueError("'before' constraints require both part or unit references.")
+            if self.a_part_or_unit.strip() == self.b_part_or_unit.strip():
+                raise ValueError("'before' constraint references must be different.")
+        else:
+            references = {value.strip() for value in self.unit_or_part_nos if value.strip()}
+            minimum = 2 if self.kind == "group" else 1
+            if len(references) < minimum:
+                raise ValueError(f"'{self.kind}' constraint requires at least {minimum} reference(s).")
+        return self
+
+
 class ProjectSettings(BaseModel):
     tolerance_mm: float = 2.0
+    min_parts_per_step: int = 3
     max_parts_per_step: int = 8
-    units: str = "mm"
+    units: UnitChoice = "mm"
+    up_axis: UpAxisChoice = "+Y"
+    up_axis_suggested: Optional[UpAxisChoice] = None
     page_size: Literal["A3", "A4"] = "A3"
     lock_camera: bool = False
     assembly_name_override: Optional[str] = None
     company_name: Optional[str] = None
+    doc_number: Optional[str] = None
+    revision: Optional[str] = None
+    logo_data_uri: Optional[str] = None
+    monochrome_print: bool = False
+    export_language: Literal["en", "de", "fr", "es", "ta", "ja"] = "en"
+    include_subassemblies: bool = True
+    included_subassembly_ids: Optional[list[str]] = None
+    suppressed_leaf_ids: list[str] = Field(default_factory=list)
+    ignored_qa_keys: list[str] = Field(default_factory=list)
+    part_metadata: dict[str, PartMeta] = Field(default_factory=dict)
+    subassembly_cameras: dict[str, StepCamera] = Field(default_factory=dict)
+    custom_subassembly_groups: list[CustomSubassemblyGroup] = Field(default_factory=list)
+    flattened_subassembly_ids: list[str] = Field(default_factory=list)
+    group_identical_fasteners: bool = False
+    sequence_constraints: list[SequenceConstraint] = Field(default_factory=list)
+
+    @field_validator("units", mode="before")
+    @classmethod
+    def _coerce_units(cls, v):
+        return normalize_units(v)
 
 
 class ProjectFile(BaseModel):
+    schema_version: int = 1
     file_hash: str
     filename: str
     steps: list[AssemblyStep]
     recorded_sequence: Optional[RecordedSequence] = None
     settings: ProjectSettings = Field(default_factory=ProjectSettings)
+    up_axis_at_save: Optional[UpAxisChoice] = None
+    updated_at: Optional[str] = None
 
 
-class ImportResult(BaseModel):
+class ProjectDraft(BaseModel):
+    draft_schema_version: int = 1
+    file_hash: str
+    saved_at: str
+    base_project_updated_at: Optional[str] = None
+    sequence_source: Literal["automatic", "recorded"] = "automatic"
+    steps: list[AssemblyStep] = Field(default_factory=list)
+    recorded_steps: list[AssemblyStep] = Field(default_factory=list)
+    settings: ProjectSettings = Field(default_factory=ProjectSettings)
+    undo_stack: list[dict] = Field(default_factory=list)
+    redo_stack: list[dict] = Field(default_factory=list)
+
+
+class ProjectSummary(BaseModel):
     file_hash: str
     filename: str
     assembly_name: str
-    units: str = "mm"
+    total_instances: int
+    unique_parts: int
+    subassembly_count: int
+    step_count: int
+    recorded_step_count: int = 0
+    has_saved_project: bool = False
+    has_draft: bool = False
+    updated_at: str
+    thumb_url: Optional[str] = None
+
+
+class ExportReadinessReport(BaseModel):
+    sequence_source: Literal["automatic", "recorded"]
+    active_leaf_count: int
+    sequenced_leaf_count: int
+    suppressed_leaf_count: int = 0
+    unsequenced_leaf_ids: list[str] = Field(default_factory=list)
+    unsequenced_part_nos: list[str] = Field(default_factory=list)
+    collision_warning_steps: list[dict] = Field(default_factory=list)
+    unchecked_steps: list[dict] = Field(default_factory=list)
+    blank_title_steps: list[dict] = Field(default_factory=list)
+    blockers: list[str] = Field(default_factory=list)
+    can_export: bool = True
+    ready: bool = True
+
+
+class ImportResult(BaseModel):
+    parser_version: int = 1
+    file_hash: str
+    filename: str
+    assembly_name: str
+    raw_assembly_name: Optional[str] = None
+    units: UnitChoice = "mm"
     total_instances: int
     unique_parts: int
     subassembly_count: int
@@ -153,8 +334,25 @@ class ImportResult(BaseModel):
 
 class JobStatus(BaseModel):
     job_id: str
-    status: Literal["queued", "parsing", "tessellating", "checking", "done", "error"]
+    status: Literal["queued", "parsing", "tessellating", "checking", "done", "error", "cancelled"]
     progress: float = 0.0  # 0..100
     stage: str = ""
     error: Optional[str] = None
+    output_path: Optional[str] = None
     result: Optional[ImportResult] = None
+
+
+class WorkerParseOutput(BaseModel):
+    """Serializable JSON IPC contract produced by `app.parse_worker` inside an isolated staging directory."""
+
+    file_hash: str
+    filename: str
+    assembly_name: str
+    total_instances: int
+    unique_parts: int
+    tree: AssemblyNode
+    top_level_bom: list[BomLine]
+    flat_bom: list[BomLine]
+    checks: ModelChecks
+    glb_files: dict[str, str]
+    single_part_subassemblies: list[str] = Field(default_factory=list)

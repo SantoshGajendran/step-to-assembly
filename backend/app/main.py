@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import base64
+from datetime import datetime, timezone
+import hashlib
+import io
 import json
+import os
+import queue
+import re
 import shutil
+import subprocess
+import sys
+import threading
+import time
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,47 +27,86 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .browser_utils import get_runtime_capabilities
 from .model_checks import run_model_checks
 from .models import (
     AssemblyNode,
     AssemblyStep,
     BomLine,
+    CustomSubassemblyGroup,
+    ExportReadinessReport,
     ImportResult,
     JobStatus,
+    ProjectDraft,
     ProjectFile,
     ProjectSettings,
+    ProjectSummary,
     RecordedSequence,
     SequenceMatchReport,
     StepPart,
     SubassemblySpec,
+    WorkerParseOutput,
+    atomic_write_text,
 )
 from .pdf_exporter import (
+    _collect_leaves,
+    _resolve_steps_for_export,
     export_bom_csv_bytes,
     export_bom_xlsx_bytes,
     export_interactive_html,
     export_pdf_and_pngs,
+    parse_page_range,
+    plan_sheets,
+    summarize_sheet_plan,
 )
 from .pdf3d_exporter import export_3d_pdf
 from .u3d_writer import QualityTier, estimate_3d_pdf_metrics
-from .sequence_engine import generate_assembly_sequence
+from .sequence_engine import (
+    SEQUENCER_VERSION,
+    check_single_part_path,
+    generate_assembly_sequence,
+    generate_auto_recorded_sequence,
+    validate_manual_sequence,
+)
+import numpy as np
+
+from .project_migration import (
+    CURRENT_PROJECT_SCHEMA_VERSION,
+    apply_up_axis_to_result,
+    match_recorded_sequence,
+    migrate_project_file,
+    recompute_step_boms,
+    rotate_cameras_dict,
+    rotate_steps_by_matrix,
+    rotation_matrix_for_up_axis,
+    suggest_up_axis,
+)
 from .step_parser import (
+    PARSER_VERSION,
     assign_instance_paths,
     build_flat_bom,
     build_top_level_bom,
     compute_file_hash,
     parse_step_file,
 )
-from .subassemblies import detect_subassemblies
+from .subassemblies import (
+    apply_custom_subassembly_overrides,
+    detect_subassemblies,
+    find_repeated_hardware_clusters,
+)
 from .tessellator import export_prototypes_to_glb
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
-CACHE_DIR = ROOT_DIR / "cache"
-SAMPLES_DIR = ROOT_DIR / "samples"
-OUTPUT_DIR = ROOT_DIR / "output"
+CACHE_DIR = Path(os.environ.get("STEP_CACHE_DIR", str(ROOT_DIR / "cache")))
+SAMPLES_DIR = Path(os.environ.get("STEP_SAMPLES_DIR", str(ROOT_DIR / "samples")))
+DEFAULT_SAMPLES_DIR = (ROOT_DIR / "samples").resolve()
+ISOLATE_PROJECTS = os.environ.get("STEP_ISOLATE_PROJECTS") == "1"
+OUTPUT_DIR = Path(os.environ.get("STEP_OUTPUT_DIR", str(ROOT_DIR / "output")))
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 SHEET_RENDERER_DIR = ROOT_DIR / "sheet-renderer"
-THREE_DIR = ROOT_DIR / "frontend" / "node_modules" / "three"
+THREE_DIR = (ROOT_DIR / "three") if (ROOT_DIR / "three").exists() else (ROOT_DIR / "frontend" / "node_modules" / "three")
+_approved_export_roots: set[Path] = {OUTPUT_DIR.resolve(), CACHE_DIR.resolve()}
 
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -69,9 +120,82 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_executor = ThreadPoolExecutor(max_workers=2)
+_executor = ThreadPoolExecutor(max_workers=4)
+_jobs_lock = threading.Lock()
 _jobs: dict[str, JobStatus] = {}
+_job_timestamps: dict[str, float] = {}
 _cancelled_jobs: set[str] = set()
+_auto_record_meta: dict[str, dict] = {}
+_hash_locks_guard = threading.Lock()
+_hash_locks: dict[str, threading.RLock] = {}
+
+
+def _get_hash_lock(file_hash: str) -> threading.RLock:
+    with _hash_locks_guard:
+        lk = _hash_locks.get(file_hash)
+        if lk is None:
+            lk = threading.RLock()
+            _hash_locks[file_hash] = lk
+        return lk
+
+
+def _prune_old_jobs_locked(now: float) -> None:
+    terminal = {"done", "error", "cancelled"}
+    expired = [
+        jid
+        for jid, j in _jobs.items()
+        if j.status in terminal and (now - _job_timestamps.get(jid, now)) > 3600.0
+    ]
+    for jid in expired:
+        _jobs.pop(jid, None)
+        _job_timestamps.pop(jid, None)
+        _auto_record_meta.pop(jid, None)
+        _cancelled_jobs.discard(jid)
+
+
+def _register_job(job: JobStatus) -> JobStatus:
+    now = time.monotonic()
+    with _jobs_lock:
+        _prune_old_jobs_locked(now)
+        _jobs[job.job_id] = job
+        _job_timestamps[job.job_id] = now
+        return job.model_copy(deep=True)
+
+
+def _update_job(job_id: str, **updates) -> None:
+    now = time.monotonic()
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is None:
+            return
+        for k, v in updates.items():
+            setattr(job, k, v)
+        _job_timestamps[job_id] = now
+
+
+def _is_job_cancelled(job_id: str) -> bool:
+    with _jobs_lock:
+        return job_id in _cancelled_jobs
+
+
+def _discard_cancelled(job_id: str) -> None:
+    with _jobs_lock:
+        _cancelled_jobs.discard(job_id)
+
+MAX_UPLOAD_BYTES = int(os.environ.get("STEP_MAX_UPLOAD_MB", "250")) * 1024 * 1024
+_HASH_RE = re.compile(r"^[a-f0-9]{16}$")
+
+
+def _validate_file_hash(file_hash: str) -> str:
+    if not _HASH_RE.match(file_hash):
+        raise HTTPException(status_code=400, detail="Invalid file_hash format.")
+    return file_hash
+
+
+def _sanitize_upload_filename(raw_name: str) -> str:
+    name = Path(raw_name or "assembly.step").name
+    cleaned = re.sub(r"[^\w.\- ()]", "_", name).strip()
+    return cleaned or "assembly.step"
 
 
 def _collect_leaf_ids(node: AssemblyNode) -> list[str]:
@@ -83,245 +207,413 @@ def _collect_leaf_ids(node: AssemblyNode) -> list[str]:
     return out
 
 
-def match_recorded_sequence(
-    tree: AssemblyNode,
-    rec: RecordedSequence,
-) -> tuple[RecordedSequence, SequenceMatchReport]:
-    """Match a saved RecordedSequence against a (re-)imported STEP tree by (part_no, instance_path)."""
-    units_by_key: dict[tuple[str, str], AssemblyNode] = {}
-    units_by_path: dict[str, AssemblyNode] = {}
-    for u in tree.children:
-        units_by_key[(u.part_no, u.instance_path)] = u
-        if u.instance_path:
-            units_by_path[u.instance_path] = u
-
-    matched_paths: set[str] = set()
-    missing_parts: list[str] = []
-    matched_count = 0
-    new_steps: list[AssemblyStep] = []
-
-    for s in rec.steps:
-        kept_parts: list[StepPart] = []
-        for p in s.parts:
-            node = units_by_key.get((p.part_no, p.instance_path)) or units_by_path.get(p.instance_path)
-            if node is None:
-                missing_parts.append(f"{p.part_no} ({p.instance_path or p.unit_id})")
-                continue
-            matched_paths.add(node.instance_path)
-            matched_count += 1
-            kept_parts.append(
-                p.model_copy(
-                    update={
-                        "unit_id": node.id,
-                        "leaf_ids": _collect_leaf_ids(node),
-                        "instance_path": node.instance_path,
-                    }
-                )
-            )
-        if kept_parts:
-            new_steps.append(s.model_copy(update={"parts": kept_parts}))
-
-    new_parts = [
-        f"{u.part_no} ({u.instance_path})"
-        for u in tree.children
-        if u.instance_path not in matched_paths
-    ]
-    base_uid = rec.base_unit_id
-    if rec.base_instance_path and rec.base_instance_path in units_by_path:
-        base_uid = units_by_path[rec.base_instance_path].id
-
-    matched_rec = RecordedSequence(
-        steps=_recompute_step_boms(new_steps),
-        base_unit_id=base_uid,
-        base_instance_path=rec.base_instance_path,
-        updated_at=rec.updated_at,
-    )
-    report = SequenceMatchReport(
-        matched_count=matched_count,
-        missing_parts=missing_parts,
-        new_parts=new_parts,
-    )
-    return matched_rec, report
-
-
 def _project_json_path(step_path: Path, file_hash: str) -> Path:
-    """Store <step>.project.json next to the STEP file (or in cache if uploaded)."""
-    if step_path.parent.exists() and step_path.parent != (CACHE_DIR / "uploads"):
+    """Store <step>.project.json next to the STEP file (or in cache if uploaded/isolated)."""
+    uploads_root = (CACHE_DIR / "uploads").resolve()
+    try:
+        resolved = step_path.resolve()
+        is_upload = resolved.is_relative_to(uploads_root)
+        is_protected_sample = ISOLATE_PROJECTS and resolved.is_relative_to(DEFAULT_SAMPLES_DIR)
+    except Exception:
+        is_upload = False
+        is_protected_sample = False
+    if step_path.parent.exists() and not is_upload and not is_protected_sample:
         return step_path.with_suffix(".project.json")
     return CACHE_DIR / file_hash / "project.json"
 
 
-def _recompute_step_boms(steps: list[AssemblyStep]) -> list[AssemblyStep]:
-    out: list[AssemblyStep] = []
-    for idx, s in enumerate(steps, start=1):
-        bom_counts: dict[tuple[str, str], dict] = {}
-        for p in s.parts:
-            key = (p.part_no, p.step_name)
-            if key not in bom_counts:
-                bom_counts[key] = {
-                    "part_no": p.part_no,
-                    "qty": 0,
-                    "step_name": p.step_name,
-                    "node_type": "subassembly" if p.node_type == "subassembly" else "part",
-                    "volume_mm3": 0.0,
-                }
-            bom_counts[key]["qty"] += 1
-        out.append(
-            AssemblyStep(
-                step_number=idx,
-                title=s.title,
-                notes=s.notes,
-                bom=[BomLine(**v) for v in bom_counts.values()],
-                parts=s.parts,
-            )
+def _hydrate_project_result(raw_result: ImportResult, proj_path: Path) -> ImportResult:
+    """Apply saved ProjectFile (if present) and load-time up-axis rotation without mutating raw cache."""
+    out = raw_result.model_copy(update={"project_file_path": str(proj_path)})
+    if not out.raw_assembly_name:
+        out.raw_assembly_name = out.assembly_name
+    if out.settings.up_axis_suggested is None:
+        out.settings = out.settings.model_copy(update={"up_axis_suggested": suggest_up_axis(out.tree)})
+
+    if proj_path.exists():
+        pf = ProjectFile.model_validate_json(proj_path.read_text(encoding="utf-8"))
+        # Preserve raw suggestion unless explicitly set
+        settings = pf.settings.model_copy(
+            update={"up_axis_suggested": pf.settings.up_axis_suggested or out.settings.up_axis_suggested}
         )
-    return out
+        hydrated = apply_up_axis_to_result(out, settings.up_axis)
+        migrated_pf, match_report = migrate_project_file(pf, hydrated.tree)
+        hydrated.settings = settings
+        hydrated.units = settings.units
+        hydrated.assembly_name = settings.assembly_name_override or out.raw_assembly_name or out.assembly_name
+        if migrated_pf.steps:
+            hydrated.steps = migrated_pf.steps
+        hydrated.recorded_sequence = migrated_pf.recorded_sequence
+        hydrated.sequence_match_report = match_report
+        return hydrated
+
+    hydrated = apply_up_axis_to_result(out, out.settings.up_axis)
+    hydrated.recorded_sequence = None
+    hydrated.sequence_match_report = None
+    return hydrated
 
 
-def process_step_sync(step_path: Path, progress_cb=None) -> ImportResult:
-    """Run full M1-M3 pipeline synchronously and apply any <step>.project.json edits."""
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.5)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.5)
+        except Exception:
+            pass
+
+
+def _run_parse_subprocess(
+    step_path: Path,
+    file_hash: str,
+    stage_root: Path,
+    progress_cb=None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> WorkerParseOutput:
+    """Execute STEP parse + GLB tessellation inside an isolated killable child process."""
+    backend_dir = Path(__file__).resolve().parents[1]
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            "-m",
+            "app.parse_worker",
+            "--step-path",
+            str(step_path),
+            "--stage-root",
+            str(stage_root),
+            "--file-hash",
+            file_hash,
+        ],
+        cwd=str(backend_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    out_q: queue.Queue[Optional[str]] = queue.Queue()
+    stderr_lines: list[str] = []
+
+    def _read_stdout():
+        assert proc.stdout is not None
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                out_q.put(line)
+        finally:
+            out_q.put(None)
+
+    def _read_stderr():
+        assert proc.stderr is not None
+        for line in iter(proc.stderr.readline, ""):
+            if line:
+                stderr_lines.append(line.rstrip())
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    summary_file: Optional[Path] = None
+    worker_err: Optional[str] = None
+    eof = False
+
+    while not eof:
+        if cancel_check and cancel_check():
+            _terminate_proc(proc)
+            t_out.join(timeout=0.5)
+            raise RuntimeError("STEP import cancelled by user.")
+        try:
+            line = out_q.get(timeout=0.15)
+        except queue.Empty:
+            if proc.poll() is not None:
+                # Drain remaining queued lines briefly
+                t_out.join(timeout=0.5)
+                while not out_q.empty():
+                    item = out_q.get_nowait()
+                    if item is None:
+                        eof = True
+                        break
+                    try:
+                        ev = json.loads(item)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") == "progress" and progress_cb:
+                        progress_cb(float(ev["pct"]), str(ev["stage"]))
+                    elif ev.get("type") == "done":
+                        summary_file = Path(ev["summary_file"])
+                    elif ev.get("type") == "error":
+                        worker_err = str(ev.get("error") or "Worker error")
+                break
+            continue
+
+        if line is None:
+            eof = True
+            break
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        ev_type = ev.get("type")
+        if ev_type == "progress" and progress_cb:
+            progress_cb(float(ev["pct"]), str(ev["stage"]))
+        elif ev_type == "done":
+            summary_file = Path(ev["summary_file"])
+        elif ev_type == "error":
+            worker_err = str(ev.get("error") or "Worker parse error")
+
+    if cancel_check and cancel_check():
+        _terminate_proc(proc)
+        raise RuntimeError("STEP import cancelled by user.")
+
+    rc = proc.wait()
+    t_err.join(timeout=0.5)
+    if worker_err:
+        raise RuntimeError(worker_err)
+    if rc != 0 or summary_file is None or not summary_file.exists():
+        tail = " | ".join(stderr_lines[-5:]) if stderr_lines else f"exit code {rc}"
+        raise RuntimeError(f"STEP parse worker failed: {tail}")
+
+    return WorkerParseOutput.model_validate_json(summary_file.read_text(encoding="utf-8"))
+
+
+def _promote_staged_dir(staged_dir: Path, target_dir: Path, backup_dir: Path) -> None:
+    """Atomically promote a staged artifact directory (`meshes/`) into `CACHE_DIR/<file_hash>/`."""
+    if not staged_dir.exists():
+        return
+
+    def _replace_with_retry(src: Path, dst: Path) -> None:
+        for attempt in range(5):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+
+    if target_dir.exists():
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        _replace_with_retry(target_dir, backup_dir)
+    try:
+        _replace_with_retry(staged_dir, target_dir)
+    except Exception:
+        if backup_dir.exists() and not target_dir.exists():
+            _replace_with_retry(backup_dir, target_dir)
+        raise
+
+
+def process_step_sync(
+    step_path: Path,
+    progress_cb=None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> ImportResult:
+    """Run full pipeline synchronously (with per-hash lock & atomic writes) and hydrate .project.json edits."""
+    if cancel_check and cancel_check():
+        raise RuntimeError("STEP import cancelled by user.")
     file_hash = compute_file_hash(step_path)
     proj_path = _project_json_path(step_path, file_hash)
     result_cache = CACHE_DIR / file_hash / "import_result.json"
-    if result_cache.exists():
-        if progress_cb:
-            progress_cb(100.0, "Loaded from cache")
-        cached = ImportResult.model_validate_json(result_cache.read_text(encoding="utf-8"))
-        updated = False
-        if not cached.subassemblies and cached.subassembly_count > 0:
-            cached.subassemblies = [
-                SubassemblySpec(**s) for s in detect_subassemblies(cached.tree)
-            ]
-            updated = True
-        if not cached.steps and cached.tree.children:
-            cached.steps = [
-                AssemblyStep(**s)
-                for s in generate_assembly_sequence(
-                    cached.tree, CACHE_DIR, cached.file_hash, cached.glb_files
+    with _get_hash_lock(file_hash):
+        if result_cache.exists():
+            cached = ImportResult.model_validate_json(result_cache.read_text(encoding="utf-8"))
+            meshes_ok = all(
+                (CACHE_DIR / file_hash / "meshes" / f"{mid}.glb").exists() for mid in cached.glb_files
+            )
+            if cached.parser_version == PARSER_VERSION and meshes_ok:
+                if progress_cb:
+                    progress_cb(100.0, "Loaded from cache")
+                updated = False
+                if not cached.raw_assembly_name:
+                    cached.raw_assembly_name = cached.assembly_name
+                    updated = True
+                if cached.settings.up_axis_suggested is None:
+                    cached.settings.up_axis_suggested = suggest_up_axis(cached.tree)
+                    updated = True
+                if not cached.subassemblies and cached.subassembly_count > 0:
+                    cached.subassemblies = [
+                        SubassemblySpec(**s) for s in detect_subassemblies(cached.tree)
+                    ]
+                    updated = True
+                seq_ver_file = CACHE_DIR / file_hash / "sequencer_version.txt"
+                seq_stale = (
+                    not seq_ver_file.exists()
+                    or seq_ver_file.read_text(encoding="utf-8").strip() != str(SEQUENCER_VERSION)
                 )
-            ]
-            updated = True
-        if not cached.tree.instance_path:
-            assign_instance_paths(cached.tree)
-            path_by_id = {u.id: u.instance_path for u in cached.tree.children}
-            for st in cached.steps:
-                for sp in st.parts:
-                    if not sp.instance_path and sp.unit_id in path_by_id:
-                        sp.instance_path = path_by_id[sp.unit_id]
-            updated = True
-        if proj_path.exists():
-            pf = ProjectFile.model_validate_json(proj_path.read_text(encoding="utf-8"))
-            cached.steps = _recompute_step_boms(pf.steps)
-            cached.settings = pf.settings
-            cached.project_file_path = str(proj_path)
-            if pf.recorded_sequence is not None:
-                matched_rec, match_report = match_recorded_sequence(cached.tree, pf.recorded_sequence)
-                cached.recorded_sequence = matched_rec
-                cached.sequence_match_report = match_report
-            updated = True
-        elif cached.project_file_path != str(proj_path) or cached.recorded_sequence is not None:
-            cached.project_file_path = str(proj_path)
-            cached.recorded_sequence = None
-            cached.sequence_match_report = None
-            updated = True
-        if updated:
-            result_cache.write_text(cached.model_dump_json(indent=2), encoding="utf-8")
-        return cached
+                if (not cached.steps or seq_stale) and cached.tree.children:
+                    cached.steps = [
+                        AssemblyStep(**s)
+                        for s in generate_assembly_sequence(
+                            cached.tree,
+                            CACHE_DIR,
+                            cached.file_hash,
+                            cached.glb_files,
+                            settings=cached.settings,
+                            up_axis="+Y",
+                            cancel_check=cancel_check,
+                        )
+                    ]
+                    atomic_write_text(seq_ver_file, str(SEQUENCER_VERSION))
+                    updated = True
+                if not cached.tree.instance_path:
+                    assign_instance_paths(cached.tree)
+                    path_by_id = {u.id: u.instance_path for u in cached.tree.children}
+                    for st in cached.steps:
+                        for sp in st.parts:
+                            if not sp.instance_path and sp.unit_id in path_by_id:
+                                sp.instance_path = path_by_id[sp.unit_id]
+                    updated = True
+                if updated:
+                    atomic_write_text(result_cache, cached.model_dump_json(indent=2))
+                return _hydrate_project_result(cached, proj_path)
 
-    parsed = parse_step_file(step_path, progress_cb=progress_cb)
-    glb_files = export_prototypes_to_glb(
-        parsed.prototypes, CACHE_DIR, parsed.file_hash, progress_cb=progress_cb
-    )
-
-    if progress_cb:
-        progress_cb(90.0, "Running model checks & building BOM")
-    checks = run_model_checks(parsed)
-    top_bom = build_top_level_bom(parsed.tree)
-    flat_bom = build_flat_bom(parsed.leaf_instances)
-
-    sub_count = sum(
-        1 for c in parsed.tree.children if c.node_type == "subassembly" and len(c.children) >= 2
-    )
-    # Count unique multi-part subassemblies
-    seen_subs = {
-        c.part_no or c.step_name
-        for c in parsed.tree.children
-        if c.node_type == "subassembly" and len(c.children) >= 2
-    }
-
-    subassemblies = [SubassemblySpec(**s) for s in detect_subassemblies(parsed.tree)]
-    steps = [
-        AssemblyStep(**s)
-        for s in generate_assembly_sequence(
-            parsed.tree, CACHE_DIR, parsed.file_hash, glb_files
+    stage_root = CACHE_DIR / f".staging_{file_hash}_{uuid.uuid4().hex[:8]}"
+    try:
+        worker_out = _run_parse_subprocess(
+            step_path,
+            file_hash,
+            stage_root,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
         )
-    ]
 
-    result = ImportResult(
-        file_hash=parsed.file_hash,
-        filename=parsed.filename,
-        assembly_name=parsed.assembly_name,
-        units="mm",
-        total_instances=len(parsed.leaf_instances),
-        unique_parts=len(parsed.prototypes),
-        subassembly_count=len(subassemblies),
-        tree=parsed.tree,
-        top_level_bom=top_bom,
-        flat_bom=flat_bom,
-        subassemblies=subassemblies,
-        steps=steps,
-        project_file_path=str(proj_path),
-        checks=checks,
-        glb_files=glb_files,
-    )
-    if proj_path.exists():
-        pf = ProjectFile.model_validate_json(proj_path.read_text(encoding="utf-8"))
-        result.steps = _recompute_step_boms(pf.steps)
-        result.settings = pf.settings
-    result_cache.parent.mkdir(parents=True, exist_ok=True)
-    result_cache.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-    if progress_cb:
-        progress_cb(100.0, "Done")
-    return result
+        if cancel_check and cancel_check():
+            raise RuntimeError("STEP import cancelled by user.")
+
+        suggested_up = suggest_up_axis(worker_out.tree)
+        default_settings = ProjectSettings(up_axis="+Y", up_axis_suggested=suggested_up)
+        subassemblies = [SubassemblySpec(**s) for s in detect_subassemblies(worker_out.tree)]
+        steps = [
+            AssemblyStep(**s)
+            for s in generate_assembly_sequence(
+                worker_out.tree,
+                stage_root,
+                worker_out.file_hash,
+                worker_out.glb_files,
+                settings=default_settings,
+                up_axis="+Y",
+                cancel_check=cancel_check,
+            )
+        ]
+
+        if cancel_check and cancel_check():
+            raise RuntimeError("STEP import cancelled by user.")
+
+        raw_result = ImportResult(
+            parser_version=PARSER_VERSION,
+            file_hash=worker_out.file_hash,
+            filename=worker_out.filename,
+            assembly_name=worker_out.assembly_name,
+            raw_assembly_name=worker_out.assembly_name,
+            units="mm",
+            total_instances=worker_out.total_instances,
+            unique_parts=worker_out.unique_parts,
+            subassembly_count=len(subassemblies),
+            tree=worker_out.tree,
+            top_level_bom=worker_out.top_level_bom,
+            flat_bom=worker_out.flat_bom,
+            subassemblies=subassemblies,
+            steps=steps,
+            settings=default_settings,
+            project_file_path=str(proj_path),
+            checks=worker_out.checks,
+            glb_files=worker_out.glb_files,
+        )
+        with _get_hash_lock(file_hash):
+            target_hash_dir = CACHE_DIR / file_hash
+            target_hash_dir.mkdir(parents=True, exist_ok=True)
+            _promote_staged_dir(
+                stage_root / file_hash / "meshes",
+                target_hash_dir / "meshes",
+                stage_root / "_old_meshes",
+            )
+            staged_cg = stage_root / file_hash / "contact_graph.json"
+            if staged_cg.exists():
+                atomic_write_text(target_hash_dir / "contact_graph.json", staged_cg.read_text(encoding="utf-8"))
+            atomic_write_text(result_cache, raw_result.model_dump_json(indent=2))
+            atomic_write_text(target_hash_dir / "sequencer_version.txt", str(SEQUENCER_VERSION))
+        if progress_cb:
+            progress_cb(100.0, "Done")
+        return _hydrate_project_result(raw_result, proj_path)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def _run_job(job_id: str, step_path: Path) -> None:
     def update(pct: float, stage: str) -> None:
-        job = _jobs[job_id]
-        job.progress = round(pct, 1)
-        job.stage = stage
-        if pct < 40:
-            job.status = "parsing"
-        elif pct < 90:
-            job.status = "tessellating"
-        else:
-            job.status = "checking"
+        st = "parsing" if pct < 40 else "tessellating" if pct < 90 else "checking"
+        _update_job(job_id, progress=round(pct, 1), stage=stage, status=st)
 
     try:
-        result = process_step_sync(step_path, progress_cb=update)
-        _jobs[job_id].status = "done"
-        _jobs[job_id].progress = 100.0
-        _jobs[job_id].stage = "Complete"
-        _jobs[job_id].result = result
+        result = process_step_sync(
+            step_path,
+            progress_cb=update,
+            cancel_check=lambda: _is_job_cancelled(job_id),
+        )
+        _update_job(job_id, status="done", progress=100.0, stage="Complete", result=result)
     except Exception as exc:
-        _jobs[job_id].status = "error"
-        _jobs[job_id].error = str(exc)
-        _jobs[job_id].stage = "Failed"
+        is_cancel = _is_job_cancelled(job_id)
+        _update_job(
+            job_id,
+            status="cancelled" if is_cancel else "error",
+            error=str(exc),
+            stage="Cancelled" if is_cancel else "Failed",
+        )
+    finally:
+        _discard_cancelled(job_id)
 
 
 @app.post("/api/upload", response_model=JobStatus)
 async def upload_step(file: UploadFile = File(...)):
-    ext = Path(file.filename or "").suffix.lower()
+    safe_name = _sanitize_upload_filename(file.filename or "")
+    ext = Path(safe_name).suffix.lower()
     if ext not in {".step", ".stp"}:
         raise HTTPException(status_code=400, detail="Only .step or .stp files are supported.")
-    dest = CACHE_DIR / "uploads" / Path(file.filename).name
-    with dest.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
+
+    tmp_path = CACHE_DIR / "uploads" / f".tmp_{uuid.uuid4().hex}{ext}"
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    try:
+        with tmp_path.open("wb") as out:
+            while chunk := file.file.read(1024 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"STEP file exceeds max upload limit ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).",
+                    )
+                hasher.update(chunk)
+                out.write(chunk)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    file_hash = hasher.hexdigest()[:16]
+    dest_dir = CACHE_DIR / "uploads" / file_hash
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / safe_name
+    with _get_hash_lock(file_hash):
+        if dest.exists() and dest.stat().st_size == total_bytes:
+            tmp_path.unlink(missing_ok=True)
+        else:
+            try:
+                tmp_path.replace(dest)
+            except PermissionError:
+                if dest.exists():
+                    tmp_path.unlink(missing_ok=True)
+                else:
+                    raise
 
     job_id = str(uuid.uuid4())[:8]
-    _jobs[job_id] = JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued")
+    snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued"))
     _executor.submit(_run_job, job_id, dest)
-    return _jobs[job_id]
+    return snap
 
 
 @app.post("/api/import-sample", response_model=JobStatus)
@@ -330,86 +622,781 @@ async def import_sample(filename: str = "MD3400-1-V2.STEP"):
     if not sample_path.exists():
         raise HTTPException(status_code=404, detail=f"Sample not found: {filename}")
     job_id = str(uuid.uuid4())[:8]
-    _jobs[job_id] = JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued")
+    snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued"))
     _executor.submit(_run_job, job_id, sample_path)
-    return _jobs[job_id]
+    return snap
 
 
 @app.get("/api/jobs/{job_id}", response_model=JobStatus)
 async def get_job(job_id: str):
-    if job_id not in _jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return _jobs[job_id]
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job.model_copy(deep=True)
+
+
+@app.get("/api/cache/{file_hash}/thumb.png")
+async def get_thumb(file_hash: str):
+    _validate_file_hash(file_hash)
+    path = CACHE_DIR / file_hash / "thumb.png"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+    return FileResponse(path, media_type="image/png")
+
+
+class ThumbPayload(BaseModel):
+    data_url: str
+
+
+@app.get("/api/projects", response_model=list[ProjectSummary])
+def list_recent_projects():
+    """List valid cached projects cleanly for the Recent Projects dashboard."""
+    summaries: list[ProjectSummary] = []
+    if not CACHE_DIR.exists():
+        return summaries
+    for entry in CACHE_DIR.iterdir():
+        if not entry.is_dir() or not _HASH_RE.match(entry.name):
+            continue
+        imp_file = entry / "import_result.json"
+        if not imp_file.exists():
+            continue
+        try:
+            raw = ImportResult.model_validate_json(imp_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        proj_path = Path(raw.project_file_path) if raw.project_file_path else (entry / "project.json")
+        has_saved = proj_path.exists()
+        rec_count = 0
+        step_count = len(raw.steps)
+        assembly_name = raw.assembly_name
+        latest_mtime = imp_file.stat().st_mtime
+        if has_saved:
+            try:
+                latest_mtime = max(latest_mtime, proj_path.stat().st_mtime)
+                saved_obj = json.loads(proj_path.read_text(encoding="utf-8"))
+                if saved_obj.get("steps"):
+                    step_count = len(saved_obj["steps"])
+                if saved_obj.get("recorded_sequence") and saved_obj["recorded_sequence"].get("steps"):
+                    rec_count = len(saved_obj["recorded_sequence"]["steps"])
+                s_ov = (saved_obj.get("settings") or {}).get("assembly_name_override")
+                if s_ov:
+                    assembly_name = s_ov
+            except Exception:
+                pass
+        draft_file = entry / "project.draft.json"
+        has_draft = draft_file.exists()
+        if has_draft:
+            try:
+                latest_mtime = max(latest_mtime, draft_file.stat().st_mtime)
+            except Exception:
+                pass
+        thumb_path = entry / "thumb.png"
+        updated_iso = datetime.fromtimestamp(latest_mtime, tz=timezone.utc).isoformat()
+        summaries.append(
+            ProjectSummary(
+                file_hash=entry.name,
+                filename=raw.filename,
+                assembly_name=assembly_name,
+                total_instances=raw.total_instances,
+                unique_parts=raw.unique_parts,
+                subassembly_count=raw.subassembly_count,
+                step_count=step_count,
+                recorded_step_count=rec_count,
+                has_saved_project=has_saved,
+                has_draft=has_draft,
+                updated_at=updated_iso,
+                thumb_url=f"/api/cache/{entry.name}/thumb.png?v={int(thumb_path.stat().st_mtime)}" if thumb_path.exists() else None,
+            )
+        )
+    summaries.sort(key=lambda s: s.updated_at, reverse=True)
+    return summaries
+
+
+@app.post("/api/projects/{file_hash}/open", response_model=ImportResult)
+def open_recent_project(file_hash: str):
+    return _load_cached_result(file_hash)
+
+
+@app.post("/api/projects/{file_hash}/thumb")
+def save_project_thumb(file_hash: str, payload: ThumbPayload):
+    _validate_file_hash(file_hash)
+    prefix = "data:image/png;base64,"
+    if not payload.data_url.startswith(prefix):
+        raise HTTPException(status_code=400, detail="Only base64 PNG thumbnails are supported.")
+    b64 = payload.data_url[len(prefix):]
+    if len(b64) > 700_000:
+        raise HTTPException(status_code=413, detail="Thumbnail exceeds 512 KB limit.")
+    try:
+        raw_bytes = base64.b64decode(b64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 thumbnail payload.")
+    if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise HTTPException(status_code=400, detail="Invalid PNG signature.")
+    target_dir = CACHE_DIR / file_hash
+    if not target_dir.exists():
+        raise HTTPException(status_code=404, detail="Cached project not found")
+    with _get_hash_lock(file_hash):
+        thumb_path = target_dir / "thumb.png"
+        tmp = target_dir / f".thumb.{uuid.uuid4().hex[:8]}.png"
+        tmp.write_bytes(raw_bytes)
+        os.replace(tmp, thumb_path)
+    return {"saved": True, "thumb_url": f"/api/cache/{file_hash}/thumb.png"}
+
+
+@app.delete("/api/projects/{file_hash}")
+def delete_recent_project(file_hash: str):
+    with _get_hash_lock(_validate_file_hash(file_hash)):
+        cache_dir = CACHE_DIR / file_hash
+        upload_dir = CACHE_DIR / "uploads" / file_hash
+        removed = cache_dir.exists() or upload_dir.exists()
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        if upload_dir.exists():
+            shutil.rmtree(upload_dir, ignore_errors=True)
+        return {"deleted": removed, "file_hash": file_hash}
+
+
+def _rotate_draft_backup(target_dir: Path, remove_active: bool = False) -> None:
+    """Keep 1 rolling backup (project.draft.prev.json) before overwriting or clearing active draft."""
+    draft_path = target_dir / "project.draft.json"
+    backup_path = target_dir / "project.draft.prev.json"
+    if not draft_path.exists():
+        return
+    try:
+        raw_txt = draft_path.read_text(encoding="utf-8")
+        if not backup_path.exists() or backup_path.read_text(encoding="utf-8") != raw_txt:
+            atomic_write_text(backup_path, raw_txt)
+    except Exception:
+        pass
+    if remove_active:
+        draft_path.unlink(missing_ok=True)
+
+
+@app.get("/api/project/{file_hash}/draft")
+def get_project_draft(file_hash: str):
+    _validate_file_hash(file_hash)
+    target_dir = CACHE_DIR / file_hash
+    draft_path = target_dir / "project.draft.json"
+    backup_path = target_dir / "project.draft.prev.json"
+    saved_updated_at: Optional[str] = None
+    try:
+        raw = _load_raw_cached_result(file_hash)
+        proj_path = Path(raw.project_file_path) if raw.project_file_path else (target_dir / "project.json")
+        if proj_path.exists():
+            saved_obj = json.loads(proj_path.read_text(encoding="utf-8"))
+            saved_updated_at = saved_obj.get("updated_at") or datetime.fromtimestamp(
+                proj_path.stat().st_mtime, tz=timezone.utc
+            ).isoformat()
+    except Exception:
+        pass
+    draft: Optional[ProjectDraft] = None
+    if draft_path.exists():
+        try:
+            draft = ProjectDraft.model_validate_json(draft_path.read_text(encoding="utf-8"))
+        except Exception:
+            draft = None
+    backup_draft: Optional[ProjectDraft] = None
+    if backup_path.exists():
+        try:
+            backup_draft = ProjectDraft.model_validate_json(backup_path.read_text(encoding="utf-8"))
+        except Exception:
+            backup_draft = None
+    saved_is_newer = False
+    if draft is not None and saved_updated_at:
+        try:
+            saved_dt = datetime.fromisoformat(saved_updated_at.replace("Z", "+00:00"))
+            draft_dt = datetime.fromisoformat(draft.saved_at.replace("Z", "+00:00"))
+            saved_is_newer = saved_dt > draft_dt
+        except Exception:
+            saved_is_newer = saved_updated_at > draft.saved_at
+    return {
+        "draft": draft.model_dump() if draft else None,
+        "backup_draft": backup_draft.model_dump() if backup_draft else None,
+        "saved_updated_at": saved_updated_at,
+        "saved_is_newer": saved_is_newer,
+    }
+
+
+@app.put("/api/project/{file_hash}/draft")
+def save_project_draft(file_hash: str, payload: ProjectDraft):
+    with _get_hash_lock(_validate_file_hash(file_hash)):
+        target_dir = CACHE_DIR / file_hash
+        if not (target_dir / "import_result.json").exists():
+            raise HTTPException(status_code=404, detail="Cached STEP result not found")
+        _rotate_draft_backup(target_dir, remove_active=False)
+        capped = payload.model_copy(
+            update={
+                "file_hash": file_hash,
+                "saved_at": payload.saved_at or datetime.now(timezone.utc).isoformat(),
+                "undo_stack": payload.undo_stack[-25:],
+                "redo_stack": payload.redo_stack[-25:],
+            }
+        )
+        draft_path = target_dir / "project.draft.json"
+        atomic_write_text(draft_path, capped.model_dump_json())
+        return {"saved": True, "saved_at": capped.saved_at}
+
+
+@app.delete("/api/project/{file_hash}/draft")
+def delete_project_draft(file_hash: str, purge_backups: bool = False):
+    with _get_hash_lock(_validate_file_hash(file_hash)):
+        target_dir = CACHE_DIR / file_hash
+        if purge_backups:
+            (target_dir / "project.draft.json").unlink(missing_ok=True)
+            (target_dir / "project.draft.prev.json").unlink(missing_ok=True)
+        else:
+            _rotate_draft_backup(target_dir, remove_active=True)
+        return {"deleted": True, "purged_backups": purge_backups}
+
+
+class ReadinessRequest(BaseModel):
+    sequence_source: Literal["automatic", "recorded"] = "automatic"
+    steps: Optional[list[AssemblyStep]] = None
+
+
+def _compute_export_readiness(
+    result: ImportResult,
+    sequence_source: Literal["automatic", "recorded"],
+    override_steps: Optional[list[AssemblyStep]] = None,
+) -> ExportReadinessReport:
+    suppressed_set = set(result.settings.suppressed_leaf_ids or [])
+    all_raw_leaves = _collect_leaves(result.tree)
+    all_leaves = [l for l in all_raw_leaves if l.id not in suppressed_set]
+    suppressed_count = len(all_raw_leaves) - len(all_leaves)
+    if override_steps is not None:
+        raw_steps = override_steps
+    elif sequence_source == "recorded" and result.recorded_sequence and result.recorded_sequence.steps:
+        raw_steps = result.recorded_sequence.steps
+    else:
+        raw_steps = result.steps
+
+    sequenced_leaf_ids: set[str] = set()
+    collision_warning_steps: list[dict] = []
+    unchecked_steps: list[dict] = []
+    blank_title_steps: list[dict] = []
+
+    for idx, st in enumerate(raw_steps, start=1):
+        step_no = st.step_number or idx
+        title = (st.title or "").strip()
+        if not title:
+            blank_title_steps.append({"step_number": step_no, "title": f"Step {step_no}"})
+        bad_parts = [sp.part_no for sp in st.parts if not sp.collision_free]
+        if bad_parts:
+            collision_warning_steps.append({"step_number": step_no, "title": title or f"Step {step_no}", "parts": bad_parts})
+        unck_parts = [sp.part_no for sp in st.parts if not sp.collision_checked]
+        if unck_parts:
+            unchecked_steps.append({"step_number": step_no, "title": title or f"Step {step_no}", "parts": unck_parts})
+        for sp in st.parts:
+            for lid in sp.leaf_ids:
+                if lid not in suppressed_set:
+                    sequenced_leaf_ids.add(lid)
+
+    unseq_leaves = [l for l in all_leaves if l.id not in sequenced_leaf_ids]
+    unseq_ids = [l.id for l in unseq_leaves]
+    unseq_pns = sorted({l.part_no or l.step_name for l in unseq_leaves})
+    blockers: list[str] = []
+    if len(raw_steps) == 0:
+        blockers.append("No assembly steps available to export.")
+    elif len(all_leaves) == 0:
+        blockers.append("No active parts remaining after suppression.")
+    can_export = len(blockers) == 0
+    ready = (
+        can_export
+        and len(unseq_ids) == 0
+        and len(collision_warning_steps) == 0
+        and len(unchecked_steps) == 0
+        and len(blank_title_steps) == 0
+    )
+    return ExportReadinessReport(
+        sequence_source=sequence_source,
+        active_leaf_count=len(all_leaves),
+        sequenced_leaf_count=len(all_leaves) - len(unseq_ids),
+        suppressed_leaf_count=suppressed_count,
+        unsequenced_leaf_ids=unseq_ids,
+        unsequenced_part_nos=unseq_pns,
+        collision_warning_steps=collision_warning_steps,
+        unchecked_steps=unchecked_steps,
+        blank_title_steps=blank_title_steps,
+        blockers=blockers,
+        can_export=can_export,
+        ready=ready,
+    )
+
+
+@app.get("/api/export/{file_hash}/readiness", response_model=ExportReadinessReport)
+def get_export_readiness(
+    file_hash: str,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+):
+    result = _load_cached_result(file_hash)
+    return _compute_export_readiness(result, sequence_source)
+
+
+@app.post("/api/export/{file_hash}/readiness", response_model=ExportReadinessReport)
+def post_export_readiness(file_hash: str, req: ReadinessRequest):
+    result = _load_cached_result(file_hash)
+    return _compute_export_readiness(result, req.sequence_source, override_steps=req.steps)
 
 
 @app.get("/api/cache/{file_hash}/meshes/{mesh_file}")
 async def get_mesh(file_hash: str, mesh_file: str):
+    _validate_file_hash(file_hash)
     path = CACHE_DIR / file_hash / "meshes" / Path(mesh_file).name
     if not path.exists():
         raise HTTPException(status_code=404, detail="Mesh not found")
     return FileResponse(path, media_type="model/gltf-binary")
 
 
-def _load_cached_result(file_hash: str) -> ImportResult:
-    p = CACHE_DIR / Path(file_hash).name / "import_result.json"
+def _load_raw_cached_result(file_hash: str) -> ImportResult:
+    _validate_file_hash(file_hash)
+    p = CACHE_DIR / file_hash / "import_result.json"
     if not p.exists():
         raise HTTPException(status_code=404, detail="Cached STEP result not found")
     return ImportResult.model_validate_json(p.read_text(encoding="utf-8"))
 
 
+def _load_cached_result(file_hash: str) -> ImportResult:
+    raw = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw.project_file_path) if raw.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    return _hydrate_project_result(raw, proj_path)
+
+
 @app.put("/api/project/{file_hash}", response_model=ImportResult)
 def save_project(file_hash: str, payload: ProjectFile):
-    result = _load_cached_result(file_hash)
-    result.steps = _recompute_step_boms(payload.steps)
-    result.settings = payload.settings
-    if payload.recorded_sequence is not None:
-        result.recorded_sequence = RecordedSequence(
-            steps=_recompute_step_boms(payload.recorded_sequence.steps),
-            base_unit_id=payload.recorded_sequence.base_unit_id,
-            base_instance_path=payload.recorded_sequence.base_instance_path,
-            updated_at=payload.recorded_sequence.updated_at,
+    with _get_hash_lock(_validate_file_hash(file_hash)):
+        raw_result = _load_raw_cached_result(file_hash)
+        proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+        current = _hydrate_project_result(raw_result, proj_path)
+
+        old_up = payload.up_axis_at_save or current.settings.up_axis
+        new_up = payload.settings.up_axis
+        r_delta = rotation_matrix_for_up_axis(new_up) @ rotation_matrix_for_up_axis(old_up).T
+
+        hydrated_for_new = apply_up_axis_to_result(raw_result, new_up)
+        steps_in = rotate_steps_by_matrix(payload.steps, r_delta) if new_up != old_up else payload.steps
+        saved_steps = recompute_step_boms(steps_in, hydrated_for_new.tree)
+
+        saved_rec = None
+        if payload.recorded_sequence is not None:
+            rec_steps = (
+                rotate_steps_by_matrix(payload.recorded_sequence.steps, r_delta)
+                if new_up != old_up
+                else payload.recorded_sequence.steps
+            )
+            saved_rec = RecordedSequence(
+                steps=recompute_step_boms(rec_steps, hydrated_for_new.tree),
+                base_unit_id=payload.recorded_sequence.base_unit_id,
+                base_instance_path=payload.recorded_sequence.base_instance_path,
+                updated_at=payload.recorded_sequence.updated_at,
+            )
+
+        saved_settings = payload.settings
+        if new_up != old_up and payload.settings.subassembly_cameras:
+            saved_settings = payload.settings.model_copy(
+                update={"subassembly_cameras": rotate_cameras_dict(payload.settings.subassembly_cameras, r_delta)}
+            )
+
+        pf = ProjectFile(
+            schema_version=CURRENT_PROJECT_SCHEMA_VERSION,
+            file_hash=file_hash,
+            filename=raw_result.filename,
+            steps=saved_steps,
+            recorded_sequence=saved_rec,
+            settings=saved_settings,
+            up_axis_at_save=new_up,
+            updated_at=datetime.now(timezone.utc).isoformat(),
         )
-    if payload.settings.assembly_name_override:
-        result.assembly_name = payload.settings.assembly_name_override
-    result.units = payload.settings.units
+        atomic_write_text(proj_path, pf.model_dump_json(indent=2))
+        _rotate_draft_backup(CACHE_DIR / file_hash, remove_active=True)
+        return _hydrate_project_result(raw_result, proj_path)
 
-    proj_path = Path(result.project_file_path) if result.project_file_path else (CACHE_DIR / file_hash / "project.json")
-    proj_path.parent.mkdir(parents=True, exist_ok=True)
-    pf = ProjectFile(
-        file_hash=file_hash,
-        filename=result.filename,
-        steps=result.steps,
-        recorded_sequence=result.recorded_sequence,
+
+class ValidateSequenceRequest(BaseModel):
+    steps: list[AssemblyStep]
+
+
+class CheckPathRequest(BaseModel):
+    unit_id: str
+    remove_dir: list[float]
+    obstacle_unit_ids: list[str] = []
+
+
+class LogoPayload(BaseModel):
+    data_url: str
+
+
+class RevisionCarryoverRequest(BaseModel):
+    source_hash: str
+
+
+class SubassemblyStructureRequest(BaseModel):
+    custom_groups: list[CustomSubassemblyGroup] = []
+    flattened_subassembly_ids: list[str] = []
+
+
+@app.post("/api/project/{file_hash}/validate-sequence")
+def api_validate_sequence(file_hash: str, req: ValidateSequenceRequest):
+    """Validate manual steps against support DAG & cached BVH without reordering steps (C1)."""
+    result = _load_cached_result(file_hash)
+    out = validate_manual_sequence(
+        result.tree,
+        CACHE_DIR,
+        result.file_hash,
+        result.glb_files,
+        req.steps,
         settings=result.settings,
+        up_axis="+Y",
     )
-    proj_path.write_text(pf.model_dump_json(indent=2), encoding="utf-8")
+    out["steps"] = [s.model_dump() for s in recompute_step_boms([AssemblyStep(**st) for st in out["steps"]], result.tree)]
+    return out
 
-    cache_file = CACHE_DIR / Path(file_hash).name / "import_result.json"
-    cache_file.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-    return result
+
+@app.post("/api/project/{file_hash}/check-path")
+def api_check_single_path(file_hash: str, req: CheckPathRequest):
+    """Real-time clearance check for a single unit vector used by the 3D Explode Arrow Gizmo (C2)."""
+    result = _load_cached_result(file_hash)
+    return check_single_part_path(
+        result.tree,
+        CACHE_DIR,
+        result.file_hash,
+        result.glb_files,
+        req.unit_id,
+        req.remove_dir,
+        req.obstacle_unit_ids,
+        settings=result.settings,
+        up_axis="+Y",
+    )
+
+
+@app.post("/api/project/{file_hash}/logo")
+def sanitize_and_validate_logo(file_hash: str, payload: LogoPayload):
+    """Validate/sanitize uploaded company logo data URI (PNG/JPEG <= 256 KB; SVGs raster/script stripped) (D3)."""
+    _validate_file_hash(file_hash)
+    du = payload.data_url or ""
+    if du == "":
+        return {"logo_data_uri": None}
+    if len(du) > 350_000:
+        raise HTTPException(status_code=413, detail="Logo exceeds 256 KB limit.")
+    if du.startswith("data:image/png;base64,") or du.startswith("data:image/jpeg;base64,"):
+        b64 = du.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(b64, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid base64 image payload.")
+        if len(raw_bytes) > 256 * 1024:
+            raise HTTPException(status_code=413, detail="Logo exceeds 256 KB limit.")
+        if du.startswith("data:image/png;base64,") and not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise HTTPException(status_code=400, detail="Invalid PNG signature.")
+        if du.startswith("data:image/jpeg;base64,") and not raw_bytes.startswith(b"\xff\xd8"):
+            raise HTTPException(status_code=400, detail="Invalid JPEG signature.")
+        return {"logo_data_uri": du}
+    raise HTTPException(status_code=400, detail="Only PNG or JPEG logos (max 256 KB) are supported.")
+
+
+@app.get("/api/project/{file_hash}/hardware-clusters")
+def get_hardware_clusters(file_hash: str):
+    result = _load_cached_result(file_hash)
+    return {"clusters": find_repeated_hardware_clusters(result.tree)}
+
+
+@app.post("/api/project/{file_hash}/subassembly-structure", response_model=ImportResult)
+def update_subassembly_structure(file_hash: str, req: SubassemblyStructureRequest):
+    """Apply custom/flattened sub-assembly grouping overrides while preserving strict 1:1 leaf ownership (E3)."""
+    with _get_hash_lock(_validate_file_hash(file_hash)):
+        raw_result = _load_raw_cached_result(file_hash)
+        proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+        current = _hydrate_project_result(raw_result, proj_path)
+        new_tree = apply_custom_subassembly_overrides(
+            raw_result.tree,
+            req.custom_groups,
+            req.flattened_subassembly_ids,
+        )
+        new_subs = [SubassemblySpec(**s) for s in detect_subassemblies(new_tree)]
+        new_top_bom = build_top_level_bom(new_tree)
+        new_settings = current.settings.model_copy(
+            update={
+                "custom_subassembly_groups": req.custom_groups,
+                "flattened_subassembly_ids": req.flattened_subassembly_ids,
+            }
+        )
+        new_auto = [
+            AssemblyStep(**s)
+            for s in generate_assembly_sequence(
+                new_tree,
+                CACHE_DIR,
+                file_hash,
+                raw_result.glb_files,
+                settings=new_settings,
+                up_axis="+Y",
+            )
+        ]
+        updated_raw = raw_result.model_copy(
+            update={
+                "tree": new_tree,
+                "subassemblies": new_subs,
+                "subassembly_count": len(new_subs),
+                "top_level_bom": new_top_bom,
+                "steps": new_auto,
+                "settings": new_settings,
+            }
+        )
+        atomic_write_text(CACHE_DIR / file_hash / "import_result.json", updated_raw.model_dump_json(indent=2))
+        return _hydrate_project_result(updated_raw, proj_path)
+
+
+@app.post("/api/project/{file_hash}/revision-carryover")
+def carryover_from_revision(file_hash: str, req: RevisionCarryoverRequest):
+    """Carry over sequence, notes, cameras & metadata from another cached Rev A project onto Rev B (`file_hash`) (E2)."""
+    target_raw = _load_raw_cached_result(file_hash)
+    source = _load_cached_result(req.source_hash)
+    src_rec = source.recorded_sequence or RecordedSequence(steps=source.steps)
+    target_for_src_axis = apply_up_axis_to_result(target_raw, source.settings.up_axis)
+    matched_rec, report = match_recorded_sequence(target_for_src_axis.tree, src_rec)
+    proj_path = Path(target_raw.project_file_path) if target_raw.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    carried_settings = source.settings.model_copy(
+        update={
+            "up_axis": source.settings.up_axis,
+            "up_axis_suggested": target_raw.settings.up_axis_suggested,
+        }
+    )
+    pf = ProjectFile(
+        schema_version=CURRENT_PROJECT_SCHEMA_VERSION,
+        file_hash=file_hash,
+        filename=target_raw.filename,
+        steps=target_raw.steps,
+        recorded_sequence=matched_rec,
+        settings=carried_settings,
+        up_axis_at_save=carried_settings.up_axis,
+        updated_at=datetime.now(timezone.utc).isoformat(),
+    )
+    with _get_hash_lock(file_hash):
+        atomic_write_text(proj_path, pf.model_dump_json(indent=2))
+        hydrated = _hydrate_project_result(target_raw, proj_path)
+    return {
+        "result": hydrated.model_dump(),
+        "report": report.model_dump(),
+    }
+
+
+@app.get("/api/export/{file_hash}/bundle")
+def export_stepasm_bundle(file_hash: str, warnings_acknowledged: bool = False):
+    """Export portable `.stepasm` (.zip) package containing manifest, STEP file, project.json, and thumbnail (E2)."""
+    result = _load_cached_result(file_hash)
+    hash_dir = CACHE_DIR / file_hash
+    upload_dir = CACHE_DIR / "uploads" / file_hash
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(
+                {
+                    "bundle_version": 1,
+                    "file_hash": result.file_hash,
+                    "filename": result.filename,
+                    "assembly_name": result.assembly_name,
+                    "warnings_acknowledged": warnings_acknowledged,
+                },
+                indent=2,
+            ),
+        )
+        proj_path = Path(result.project_file_path) if result.project_file_path else (hash_dir / "project.json")
+        if proj_path.exists():
+            zf.write(proj_path, arcname="project.json")
+        thumb_path = hash_dir / "thumb.png"
+        if thumb_path.exists():
+            zf.write(thumb_path, arcname="thumb.png")
+        step_candidates = [
+            upload_dir / Path(result.filename).name,
+            SAMPLES_DIR / Path(result.filename).name,
+            proj_path.parent / Path(result.filename).name,
+        ]
+        step_src = next((p for p in step_candidates if p.exists() and p.is_file()), None)
+        if step_src is not None:
+            zf.write(step_src, arcname=f"model/{Path(result.filename).name}")
+
+    safe_base = _sanitize_export_filename(f"{result.assembly_name}.stepasm") or f"{file_hash}.stepasm"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{safe_base}"'},
+    )
+
+
+_MAX_BUNDLE_UPLOAD_BYTES = 350 * 1024 * 1024
+_MAX_BUNDLE_ENTRIES = 50
+_ALLOWED_BUNDLE_EXTS = {".step", ".stp", ".json", ".png"}
+
+
+@app.post("/api/project/import-bundle", response_model=JobStatus)
+async def import_stepasm_bundle(file: UploadFile = File(...)):
+    """Import `.stepasm` bundle with strict zip-slip, zip-bomb & extension validation before extracting (E2)."""
+    raw_bytes = file.file.read(_MAX_BUNDLE_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > _MAX_BUNDLE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Bundle exceeds max size limit (350 MB).")
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid .stepasm archive format.")
+
+    step_entry: Optional[zipfile.ZipInfo] = None
+    proj_bytes: Optional[bytes] = None
+    thumb_bytes: Optional[bytes] = None
+    total_uncompressed = 0
+
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > _MAX_BUNDLE_ENTRIES:
+            raise HTTPException(status_code=400, detail="Bundle contains too many entries.")
+        for info in infos:
+            if info.is_dir():
+                continue
+            member_path = Path(info.filename)
+            if member_path.is_absolute() or ".." in member_path.parts or info.filename.startswith(("/", "\\")):
+                raise HTTPException(status_code=400, detail=f"Unsafe path in bundle: {info.filename}")
+            ext = member_path.suffix.lower()
+            if ext not in _ALLOWED_BUNDLE_EXTS:
+                raise HTTPException(status_code=400, detail=f"Disallowed file type in bundle: {ext}")
+            total_uncompressed += info.file_size
+            if total_uncompressed > _MAX_BUNDLE_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Bundle uncompressed size exceeds limit (350 MB).")
+
+            data = zf.read(info.filename)
+            if len(data) > _MAX_BUNDLE_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Bundle entry exceeds size limit.")
+            if ext in {".step", ".stp"}:
+                step_entry = info
+                step_data = data
+            elif member_path.name == "project.json":
+                proj_bytes = data
+            elif member_path.name == "thumb.png" and data.startswith(b"\x89PNG\r\n\x1a\n"):
+                thumb_bytes = data
+
+    if step_entry is None:
+        raise HTTPException(status_code=400, detail="Bundle does not contain a .step / .stp CAD model.")
+
+    safe_step_name = _sanitize_upload_filename(Path(step_entry.filename).name)
+    file_hash = hashlib.sha256(step_data).hexdigest()[:16]
+    dest_dir = CACHE_DIR / "uploads" / file_hash
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_step = dest_dir / safe_step_name
+    with _get_hash_lock(file_hash):
+        if not dest_step.exists():
+            dest_step.write_bytes(step_data)
+        if proj_bytes is not None:
+            proj_target = dest_step.with_suffix(".project.json")
+            try:
+                pf = ProjectFile.model_validate_json(proj_bytes.decode("utf-8"))
+                atomic_write_text(proj_target, pf.model_dump_json(indent=2))
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid project.json inside bundle.")
+        if thumb_bytes is not None:
+            tdir = CACHE_DIR / file_hash
+            tdir.mkdir(parents=True, exist_ok=True)
+            (tdir / "thumb.png").write_bytes(thumb_bytes)
+
+    job_id = str(uuid.uuid4())[:8]
+    snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued bundle import"))
+    _executor.submit(_run_job, job_id, dest_step)
+    return snap
+
+
+@app.post("/api/project/{file_hash}/recompute-directions", response_model=ImportResult)
+def recompute_directions(file_hash: str):
+    """Recompute non-overridden explode vectors on the canonical up-axis-rotated tree."""
+    raw_result = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    current = _hydrate_project_result(raw_result, proj_path)
+
+    fresh_auto = [
+        AssemblyStep(**s)
+        for s in generate_assembly_sequence(
+            current.tree,
+            CACHE_DIR,
+            current.file_hash,
+            current.glb_files,
+            max_parts_per_step=current.settings.max_parts_per_step,
+            contact_tol_mm=current.settings.tolerance_mm,
+            settings=current.settings,
+            up_axis="+Y",
+        )
+    ]
+    fresh_by_unit = {sp.unit_id: sp for st in fresh_auto for sp in st.parts}
+
+    def _refresh_steps(step_list: list[AssemblyStep]) -> list[AssemblyStep]:
+        out: list[AssemblyStep] = []
+        for st in step_list:
+            new_parts = []
+            for sp in st.parts:
+                if sp.explode_override or sp.unit_id not in fresh_by_unit:
+                    new_parts.append(sp)
+                else:
+                    f = fresh_by_unit[sp.unit_id]
+                    new_parts.append(
+                        sp.model_copy(
+                            update={
+                                "center": f.center,
+                                "remove_dir": f.remove_dir,
+                                "explode_dist": f.explode_dist,
+                                "collision_checked": f.collision_checked,
+                                "collision_free": f.collision_free,
+                            }
+                        )
+                    )
+            out.append(st.model_copy(update={"parts": new_parts}))
+        return recompute_step_boms(out, current.tree)
+
+    updated_steps = _refresh_steps(current.steps)
+    updated_rec = None
+    if current.recorded_sequence is not None:
+        updated_rec = current.recorded_sequence.model_copy(
+            update={"steps": _refresh_steps(current.recorded_sequence.steps)}
+        )
+
+    with _get_hash_lock(_validate_file_hash(file_hash)):
+        pf = ProjectFile(
+            schema_version=CURRENT_PROJECT_SCHEMA_VERSION,
+            file_hash=file_hash,
+            filename=raw_result.filename,
+            steps=updated_steps,
+            recorded_sequence=updated_rec,
+            settings=current.settings,
+            up_axis_at_save=current.settings.up_axis,
+        )
+        atomic_write_text(proj_path, pf.model_dump_json(indent=2))
+        return _hydrate_project_result(raw_result, proj_path)
 
 
 @app.post("/api/project/{file_hash}/reset", response_model=ImportResult)
 def reset_project(file_hash: str):
-    result = _load_cached_result(file_hash)
-    if result.project_file_path:
-        pp = Path(result.project_file_path)
-        if pp.exists():
-            pp.unlink()
-    result.settings = ProjectSettings()
-    result.recorded_sequence = None
-    result.sequence_match_report = None
-    result.steps = [
-        AssemblyStep(**s)
-        for s in generate_assembly_sequence(
-            result.tree, CACHE_DIR, result.file_hash, result.glb_files,
-            max_parts_per_step=result.settings.max_parts_per_step,
-            contact_tol_mm=result.settings.tolerance_mm,
-        )
-    ]
-    cache_file = CACHE_DIR / Path(file_hash).name / "import_result.json"
-    cache_file.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-    return result
+    with _get_hash_lock(_validate_file_hash(file_hash)):
+        raw_result = _load_raw_cached_result(file_hash)
+        proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+        if proj_path.exists():
+            proj_path.unlink()
+        _rotate_draft_backup(CACHE_DIR / file_hash, remove_active=True)
+        raw_result.settings = ProjectSettings(up_axis_suggested=suggest_up_axis(raw_result.tree))
+        raw_result.assembly_name = raw_result.raw_assembly_name or raw_result.assembly_name
+        raw_result.units = raw_result.settings.units
+        raw_result.recorded_sequence = None
+        raw_result.sequence_match_report = None
+        raw_result.steps = [
+            AssemblyStep(**s)
+            for s in generate_assembly_sequence(
+                raw_result.tree,
+                CACHE_DIR,
+                raw_result.file_hash,
+                raw_result.glb_files,
+                max_parts_per_step=raw_result.settings.max_parts_per_step,
+                contact_tol_mm=raw_result.settings.tolerance_mm,
+                settings=raw_result.settings,
+                up_axis="+Y",
+            )
+        ]
+        cache_file = CACHE_DIR / file_hash / "import_result.json"
+        atomic_write_text(cache_file, raw_result.model_dump_json(indent=2))
+        return raw_result
 
 
 @app.get("/api/project/{file_hash}/base-suggestion")
@@ -434,6 +1421,91 @@ def get_base_suggestion(file_hash: str):
     }
 
 
+class AutoRecordRequest(BaseModel):
+    mode: Literal["full", "remaining"] = "remaining"
+    granularity: Literal["units", "leaves"] = "units"
+    existing_steps: list[AssemblyStep] = []
+    settings: Optional[ProjectSettings] = None
+
+
+@app.post("/api/project/{file_hash}/auto-record", response_model=JobStatus)
+def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
+    """Run dynamic collision+contact Auto-Recorder as a cancellable background job."""
+    result = _load_cached_result(file_hash)
+    effective_settings = req.settings or result.settings
+    persisted_steps = result.recorded_sequence.steps if result.recorded_sequence else []
+    if req.mode == "full" and any(step.locked for step in [*persisted_steps, *req.existing_steps]):
+        raise HTTPException(
+            status_code=409,
+            detail="Full Auto-Record would overwrite locked steps; unlock them first.",
+        )
+    job_id = f"rec_{str(uuid.uuid4())[:8]}"
+    snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued auto-record"))
+
+    def _run():
+        def cb(pct: float, stage: str):
+            _update_job(
+                job_id,
+                status="checking" if pct < 100 else "done",
+                progress=round(pct, 1),
+                stage=stage,
+            )
+
+        try:
+            out = generate_auto_recorded_sequence(
+                result.tree,
+                CACHE_DIR,
+                result.file_hash,
+                result.glb_files,
+                existing_steps=req.existing_steps,
+                mode=req.mode,
+                granularity=req.granularity,
+                max_parts_per_step=effective_settings.max_parts_per_step,
+                contact_tol_mm=effective_settings.tolerance_mm,
+                settings=effective_settings,
+                up_axis=effective_settings.up_axis,
+                progress_cb=cb,
+                cancel_check=lambda: _is_job_cancelled(job_id),
+            )
+            steps_objs = recompute_step_boms([AssemblyStep(**s) for s in out["steps"]], result.tree)
+            updated_res = result.model_copy(
+                update={
+                    "recorded_sequence": RecordedSequence(steps=steps_objs),
+                }
+            )
+            with _jobs_lock:
+                _auto_record_meta[job_id] = {
+                    "support_warnings": out["support_warnings"],
+                    "interlock_warnings": out["interlock_warnings"],
+                }
+            _update_job(
+                job_id,
+                result=updated_res,
+                status="done",
+                progress=100.0,
+                stage=f"Auto-recorded {len(steps_objs)} steps",
+            )
+        except Exception as exc:
+            is_cancel = _is_job_cancelled(job_id)
+            _update_job(
+                job_id,
+                status="cancelled" if is_cancel else "error",
+                error=str(exc),
+                stage="Cancelled" if is_cancel else "Auto-record failed",
+            )
+        finally:
+            _discard_cancelled(job_id)
+
+    _executor.submit(_run)
+    return snap
+
+
+@app.get("/api/jobs/{job_id}/auto-record-meta")
+def get_auto_record_meta(job_id: str):
+    with _jobs_lock:
+        return dict(_auto_record_meta.get(job_id, {"support_warnings": [], "interlock_warnings": []}))
+
+
 class AutofillRequest(BaseModel):
     sequenced_unit_ids: list[str] = []
 
@@ -451,6 +1523,23 @@ def autofill_remaining_sequence(file_hash: str, req: AutofillRequest):
     return remaining
 
 
+def _sanitize_export_filename(raw_name: Optional[str]) -> Optional[str]:
+    if not raw_name:
+        return None
+    name = Path(raw_name).name
+    cleaned = re.sub(r"[^\w.\- ()]", "_", name).strip()
+    return cleaned or None
+
+
+def _resolve_export_dir(raw_dir: Optional[str]) -> Path:
+    if not raw_dir:
+        return OUTPUT_DIR
+    p = Path(raw_dir).resolve()
+    with _jobs_lock:
+        _approved_export_roots.add(p)
+    return p
+
+
 class PdfExportRequest(BaseModel):
     output_dir: Optional[str] = None
     filename: Optional[str] = None
@@ -458,27 +1547,73 @@ class PdfExportRequest(BaseModel):
     step_number: Optional[int] = None
     lock_camera: Optional[bool] = None
     sequence_source: Literal["automatic", "recorded"] = "automatic"
+    include_subassemblies: Optional[bool] = None
+    included_subassembly_ids: Optional[list[str]] = None
+    warnings_acknowledged: bool = False
 
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "default_output_dir": str(OUTPUT_DIR)}
+    diag = get_runtime_capabilities()
+    return {
+        "status": "ok",
+        "default_output_dir": str(OUTPUT_DIR),
+        **diag,
+    }
+
+
+@app.get("/api/export/{file_hash}/sheet-plan")
+def get_sheet_plan_preview(
+    file_hash: str,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[str] = None,
+):
+    result = _load_cached_result(file_hash)
+    ids_list = (
+        [s for s in included_subassembly_ids.split(",") if s]
+        if included_subassembly_ids is not None
+        else None
+    )
+    return summarize_sheet_plan(
+        result,
+        sequence_source=sequence_source,
+        include_subassemblies=include_subassemblies,
+        included_subassembly_ids=ids_list,
+    )
 
 
 @app.post("/api/export/{file_hash}/pdf-job", response_model=JobStatus)
 def start_pdf_export_job(file_hash: str, req: PdfExportRequest, request: Request):
     result = _load_cached_result(file_hash)
+    if req.page_range:
+        total_planned = len(
+            plan_sheets(
+                result,
+                sequence_source=req.sequence_source,
+                include_subassemblies=req.include_subassemblies,
+                included_subassembly_ids=req.included_subassembly_ids,
+            )
+        )
+        try:
+            parse_page_range(req.page_range, total_planned)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     base_url = str(request.base_url).rstrip("/")
-    out_dir = Path(req.output_dir) if req.output_dir else OUTPUT_DIR
+    out_dir = _resolve_export_dir(req.output_dir)
+    safe_fname = _sanitize_export_filename(req.filename)
     use_lock = result.settings.lock_camera if req.lock_camera is None else req.lock_camera
     job_id = f"pdf_{str(uuid.uuid4())[:8]}"
-    _jobs[job_id] = JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued PDF export")
+    snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued PDF export"))
 
     def _run():
         def cb(pct: float, stage: str):
-            _jobs[job_id].status = "checking" if pct < 100 else "done"
-            _jobs[job_id].progress = round(pct, 1)
-            _jobs[job_id].stage = stage
+            _update_job(
+                job_id,
+                status="checking" if pct < 100 else "done",
+                progress=round(pct, 1),
+                stage=stage,
+            )
 
         try:
             pdf_path, _ = export_pdf_and_pngs(
@@ -488,22 +1623,36 @@ def start_pdf_export_job(file_hash: str, req: PdfExportRequest, request: Request
                 export_pngs=False,
                 lock_camera=use_lock,
                 output_dir=out_dir,
-                filename=req.filename,
+                filename=safe_fname,
                 page_range=req.page_range,
                 step_number=req.step_number,
                 sequence_source=req.sequence_source,
+                include_subassemblies=req.include_subassemblies,
+                included_subassembly_ids=req.included_subassembly_ids,
+                warnings_acknowledged=req.warnings_acknowledged,
                 progress_cb=cb,
+                cancel_check=lambda: _is_job_cancelled(job_id),
             )
-            _jobs[job_id].status = "done"
-            _jobs[job_id].progress = 100.0
-            _jobs[job_id].stage = f"Saved: {pdf_path}"
+            _update_job(
+                job_id,
+                status="done",
+                progress=100.0,
+                output_path=str(pdf_path),
+                stage=f"Saved: {pdf_path}",
+            )
         except Exception as exc:
-            _jobs[job_id].status = "error"
-            _jobs[job_id].error = str(exc)
-            _jobs[job_id].stage = "PDF export failed"
+            is_cancel = _is_job_cancelled(job_id)
+            _update_job(
+                job_id,
+                status="cancelled" if is_cancel else "error",
+                error=str(exc),
+                stage="Cancelled" if is_cancel else "PDF export failed",
+            )
+        finally:
+            _discard_cancelled(job_id)
 
     _executor.submit(_run)
-    return _jobs[job_id]
+    return snap
 
 
 class Pdf3dExportRequest(BaseModel):
@@ -515,6 +1664,9 @@ class Pdf3dExportRequest(BaseModel):
     include_instruction_pages: bool = False
     include_exploded_views: bool = True
     sequence_source: Literal["automatic", "recorded"] = "automatic"
+    include_subassemblies: Optional[bool] = None
+    included_subassembly_ids: Optional[list[str]] = None
+    warnings_acknowledged: bool = False
 
 
 class OpenPathRequest(BaseModel):
@@ -532,15 +1684,19 @@ def get_3d_estimate(file_hash: str, quality: QualityTier = "medium"):
 def start_pdf3d_export_job(file_hash: str, req: Pdf3dExportRequest, request: Request):
     result = _load_cached_result(file_hash)
     base_url = str(request.base_url).rstrip("/")
-    out_dir = Path(req.output_dir) if req.output_dir else OUTPUT_DIR
+    out_dir = _resolve_export_dir(req.output_dir)
+    safe_fname = _sanitize_export_filename(req.filename)
     job_id = f"pdf3d_{str(uuid.uuid4())[:8]}"
-    _jobs[job_id] = JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued 3D PDF export")
+    snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued 3D PDF export"))
 
     def _run():
         def cb(pct: float, stage: str):
-            _jobs[job_id].status = "checking" if pct < 100 else "done"
-            _jobs[job_id].progress = round(pct, 1)
-            _jobs[job_id].stage = stage
+            _update_job(
+                job_id,
+                status="checking" if pct < 100 else "done",
+                progress=round(pct, 1),
+                stage=stage,
+            )
 
         try:
             meta = export_3d_pdf(
@@ -554,38 +1710,54 @@ def start_pdf3d_export_job(file_hash: str, req: Pdf3dExportRequest, request: Req
                 include_instruction_pages=req.include_instruction_pages,
                 include_exploded_views=req.include_exploded_views,
                 sequence_source=req.sequence_source,
-                filename=req.filename,
+                include_subassemblies=req.include_subassemblies,
+                included_subassembly_ids=req.included_subassembly_ids,
+                filename=safe_fname,
+                warnings_acknowledged=req.warnings_acknowledged,
                 progress_cb=cb,
-                cancel_check=lambda: job_id in _cancelled_jobs,
+                cancel_check=lambda: _is_job_cancelled(job_id),
             )
-            _jobs[job_id].status = "done"
-            _jobs[job_id].progress = 100.0
-            _jobs[job_id].stage = (
-                f"Saved: {meta['pdf_path']} ({meta['size_mb']} MB, {meta['views_count']} views, {meta['elapsed_sec']}s)"
+            _update_job(
+                job_id,
+                status="done",
+                progress=100.0,
+                output_path=str(meta["pdf_path"]),
+                stage=f"Saved: {meta['pdf_path']} ({meta['size_mb']} MB, {meta['views_count']} views, {meta['elapsed_sec']}s)",
             )
         except Exception as exc:
-            _jobs[job_id].status = "error"
-            _jobs[job_id].error = str(exc)
-            _jobs[job_id].stage = "Cancelled" if job_id in _cancelled_jobs else "3D PDF export failed"
+            is_cancel = _is_job_cancelled(job_id)
+            _update_job(
+                job_id,
+                status="cancelled" if is_cancel else "error",
+                error=str(exc),
+                stage="Cancelled" if is_cancel else "3D PDF export failed",
+            )
         finally:
-            _cancelled_jobs.discard(job_id)
+            _discard_cancelled(job_id)
 
     _executor.submit(_run)
-    return _jobs[job_id]
+    return snap
 
 
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel_job(job_id: str):
-    _cancelled_jobs.add(job_id)
+    with _jobs_lock:
+        _cancelled_jobs.add(job_id)
     return {"cancelled": True, "job_id": job_id}
 
 
 @app.post("/api/open-path")
 def open_path(req: OpenPathRequest):
-    import os, subprocess, sys
-    target = Path(req.path)
+    import subprocess, sys
+
+    target = Path(req.path).resolve()
     if req.reveal_folder and target.is_file():
         target = target.parent
+    with _jobs_lock:
+        roots_snapshot = list(_approved_export_roots)
+    allowed = any(target == root or target.is_relative_to(root) for root in roots_snapshot)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Access denied: path is outside approved export folders.")
     if not target.exists():
         raise HTTPException(status_code=404, detail="Path not found")
     if sys.platform == "win32":
@@ -598,29 +1770,74 @@ def open_path(req: OpenPathRequest):
 
 
 @app.get("/api/export/{file_hash}/interactive-html")
-def export_interactive_3d(file_hash: str):
+def export_interactive_3d(
+    file_hash: str,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+    output_dir: Optional[str] = None,
+    warnings_acknowledged: bool = False,
+):
     result = _load_cached_result(file_hash)
-    html_path = export_interactive_html(result, CACHE_DIR, OUTPUT_DIR)
+    target_dir = _resolve_export_dir(output_dir)
+    html_path = export_interactive_html(result, CACHE_DIR, target_dir, sequence_source=sequence_source)
     return FileResponse(html_path, media_type="text/html", filename=html_path.name)
 
 
 @app.get("/api/export/{file_hash}/pdf")
-def export_pdf(file_hash: str, request: Request, lock_camera: bool | None = None):
+def export_pdf(
+    file_hash: str,
+    request: Request,
+    lock_camera: bool | None = None,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[str] = None,
+):
     result = _load_cached_result(file_hash)
     base_url = str(request.base_url).rstrip("/")
     use_lock = result.settings.lock_camera if lock_camera is None else lock_camera
+    ids_list = (
+        [s for s in included_subassembly_ids.split(",") if s]
+        if included_subassembly_ids is not None
+        else None
+    )
     pdf_path, _ = export_pdf_and_pngs(
-        result, base_url=base_url, cache_dir=CACHE_DIR, export_pngs=False, lock_camera=use_lock
+        result,
+        base_url=base_url,
+        cache_dir=CACHE_DIR,
+        export_pngs=False,
+        lock_camera=use_lock,
+        sequence_source=sequence_source,
+        include_subassemblies=include_subassemblies,
+        included_subassembly_ids=ids_list,
     )
     return FileResponse(pdf_path, media_type="application/pdf", filename=pdf_path.name)
 
 
 @app.get("/api/export/{file_hash}/pngs")
-def export_pngs(file_hash: str, request: Request, lock_camera: bool = False):
+def export_pngs(
+    file_hash: str,
+    request: Request,
+    lock_camera: Optional[bool] = None,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+    include_subassemblies: Optional[bool] = None,
+    included_subassembly_ids: Optional[str] = None,
+):
     result = _load_cached_result(file_hash)
     base_url = str(request.base_url).rstrip("/")
+    use_lock = result.settings.lock_camera if lock_camera is None else lock_camera
+    ids_list = (
+        [s for s in included_subassembly_ids.split(",") if s]
+        if included_subassembly_ids is not None
+        else None
+    )
     _, zip_path = export_pdf_and_pngs(
-        result, base_url=base_url, cache_dir=CACHE_DIR, export_pngs=True, lock_camera=lock_camera
+        result,
+        base_url=base_url,
+        cache_dir=CACHE_DIR,
+        export_pngs=True,
+        lock_camera=use_lock,
+        sequence_source=sequence_source,
+        include_subassemblies=include_subassemblies,
+        included_subassembly_ids=ids_list,
     )
     assert zip_path is not None
     return FileResponse(zip_path, media_type="application/zip", filename=zip_path.name)
@@ -629,20 +1846,22 @@ def export_pngs(file_hash: str, request: Request, lock_camera: bool = False):
 @app.get("/api/export/{file_hash}/bom.csv")
 def export_bom_csv(file_hash: str):
     result = _load_cached_result(file_hash)
+    fname = _sanitize_export_filename(f"{result.assembly_name}_BOM.csv") or "assembly_BOM.csv"
     return Response(
         content=export_bom_csv_bytes(result),
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{result.assembly_name}_BOM.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
 
 
 @app.get("/api/export/{file_hash}/bom.xlsx")
 def export_bom_xlsx(file_hash: str):
     result = _load_cached_result(file_hash)
+    fname = _sanitize_export_filename(f"{result.assembly_name}_BOM.xlsx") or "assembly_BOM.xlsx"
     return Response(
         content=export_bom_xlsx_bytes(result),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{result.assembly_name}_BOM.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
 
 
