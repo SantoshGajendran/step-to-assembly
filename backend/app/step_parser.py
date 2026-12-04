@@ -347,6 +347,9 @@ def parse_step_file(
     identity = np.eye(4, dtype=np.float64)
     if roots.Length() == 1:
         tree = walk(roots.Value(1), identity, is_root=True)
+        while len(tree.children) == 1 and tree.children[0].children:
+            tree = tree.children[0]
+            tree.node_type = "assembly"
         assembly_name = tree.part_no or tree.step_name or step_path.stem
     else:
         children = [walk(roots.Value(i), identity, is_root=False) for i in range(1, roots.Length() + 1)]

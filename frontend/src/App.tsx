@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Upload,
   Layers,
@@ -18,21 +18,54 @@ import { CadViewer, BuildPlaybackState, RecordViewState } from './components/Cad
 import { AssemblyTree } from './components/AssemblyTree';
 import { SubassemblyPanel } from './components/SubassemblyPanel';
 import { StepTimeline } from './components/StepTimeline';
-import { ActiveStepInspector, StepListEditor } from './components/StepEditorPanel';
+import { StepListEditor, type WhyOrderData } from './components/StepEditorPanel';
+import { StepSettingsPanel } from './components/StepSettingsPanel';
 import { ExportPdfModal } from './components/ExportPdfModal';
+import { HolderGraphPanel, type HolderGraphData } from './components/HolderGraphPanel';
+import {
+  computeModelDiagonal,
+  copyStepConfigFields,
+  ensureStepIds,
+  findStepById,
+  findStepIndexById,
+  updateStepById,
+  type CopyCategory,
+} from './utils/stepStore';
 import { BaseSuggestion, RecordSequencePanel, SelectionLevel } from './components/RecordSequencePanel';
 import { BuildPlaybackBar, PlaybackOverlays } from './components/BuildPlaybackBar';
-import type { AssemblyNode, AssemblyStep, ImportResult, JobStatus, ProjectSettings, StepPart, SubassemblySpec } from './types';
+import { ComponentsFinderPanel } from './components/ComponentsFinderPanel';
+import { PartPreviewPanel } from './components/PartPreviewPanel';
+import { ProjectsDashboard } from './components/ProjectsDashboard';
+import { StepBoardPanel } from './components/StepBoardPanel';
+import type { BoardHistoryEntry } from './utils/stepBoardEngine';
+import {
+  NewFromStepModal,
+  OpenProjectModal,
+  RecentProjectItem,
+  RelinkStepModal,
+  SaveProjectModal,
+  UnsavedPromptModal,
+} from './components/ProjectFileModals';
+import type { ComponentEntry } from './utils/componentIndex';
+import type { AssemblyNode, AssemblyStep, CameraState, ImportResult, JobStatus, ProjectSettings, StepPart, SubassemblySpec } from './types';
 
 export function App() {
   const [job, setJob] = useState<JobStatus | null>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
-  const [tab, setTab] = useState<'steps' | 'subs' | 'tree'>('steps');
+  const [tab, setTab] = useState<'steps' | 'subs' | 'tree' | 'holders'>('steps');
+  const [holderGraph, setHolderGraph] = useState<HolderGraphData | null>(null);
+  const [holderSelectedUnitId, setHolderSelectedUnitId] = useState<string | null>(null);
+  const [holderHighlightIds, setHolderHighlightIds] = useState<string[]>([]);
+  const [whyOrder, setWhyOrder] = useState<WhyOrderData | null>(null);
   const [activeSub, setActiveSub] = useState<SubassemblySpec | null>(null);
-  const [activeStepIdx, setActiveStepIdx] = useState<number | null>(null);
+  const [activeStepId, setActiveStepId] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [prevMode, setPrevMode] = useState<'grey' | 'transparent'>('grey');
+  const [prevMode, setPrevMode] = useState<'grey' | 'transparent' | 'hidden'>('grey');
   const [explodeFactor, setExplodeFactor] = useState(0.85);
+  const cameraBridgeRef = useRef<{ getCamera: () => CameraState | null } | null>(null);
+  const [stepEditUndo, setStepEditUndo] = useState<AssemblyStep[][]>([]);
+  const [stepEditRedo, setStepEditRedo] = useState<AssemblyStep[][]>([]);
+  const [exportInitialStepId, setExportInitialStepId] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -40,9 +73,51 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
 
+  // W1: .asmproj project file state
+  const [asmprojPath, setAsmprojPath] = useState<string | null>(null);
+  const [asmprojId, setAsmprojId] = useState<string | null>(null);
+  const [asmprojName, setAsmprojName] = useState<string>('Untitled');
+  const [asmprojCreatedAt, setAsmprojCreatedAt] = useState<string | null>(null);
+  const [asmprojSaveCount, setAsmprojSaveCount] = useState<number>(0);
+  const [asmprojEmbedStep, setAsmprojEmbedStep] = useState<boolean>(true);
+  const [asmprojReadOnly, setAsmprojReadOnly] = useState<boolean>(false);
+  const [defaultProjectsDir, setDefaultProjectsDir] = useState<string>('projects');
+  const [recentProjects, setRecentProjects] = useState<RecentProjectItem[]>([]);
+  const [recoveryItems, setRecoveryItems] = useState<
+    Array<{ recovery_path: string; project_id: string; name: string; modified_at: string; source_filename: string }>
+  >([]);
+  const [showFileMenu, setShowFileMenu] = useState(false);
+  const [showNewFromStep, setShowNewFromStep] = useState(false);
+  const [showDashboard, setShowDashboard] = useState(false);
+  const [showStepBoard, setShowStepBoard] = useState(false);
+  const [boardHistoryPast, setBoardHistoryPast] = useState<BoardHistoryEntry[]>([]);
+  const [boardHistoryFuture, setBoardHistoryFuture] = useState<BoardHistoryEntry[]>([]);
+  const [saveModalMode, setSaveModalMode] = useState<'save_as' | 'save_copy' | null>(null);
+  const [showOpenModal, setShowOpenModal] = useState(false);
+  const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
+  const [relinkPrompt, setRelinkPrompt] = useState<{
+    filePath: string;
+    expectedFilename: string;
+    hashMismatch?: { expected: string; actual: string; relinkedPath: string; diff: any } | null;
+  } | null>(null);
+  const [projectNotice, setProjectNotice] = useState<string | null>(null);
+
   // C1: Click-to-sequence recording state
   const [recordMode, setRecordMode] = useState(false);
   const [recordedSteps, setRecordedSteps] = useState<AssemblyStep[]>([]);
+  // P1-P3: Component finder selection/hover/preview state
+  const [selectedFinderUnitIds, setSelectedFinderUnitIds] = useState<Set<string>>(new Set());
+  const [hoveredFinderUnitId, setHoveredFinderUnitId] = useState<string | null>(null);
+  const [searchMatchLeafIds, setSearchMatchLeafIds] = useState<Set<string> | null>(null);
+  const [showOnlySearchResults, setShowOnlySearchResults] = useState(false);
+  const [dimNonSelected, setDimNonSelected] = useState(false);
+  const [autoFrameSelected, setAutoFrameSelected] = useState(false);
+  const [focusSignal, setFocusSignal] = useState(0);
+  const [previewState, setPreviewState] = useState<{
+    entry: ComponentEntry;
+    results: ComponentEntry[];
+    pinned: boolean;
+  } | null>(null);
   const [recStepIdx, setRecStepIdx] = useState(0);
   const [undoStack, setUndoStack] = useState<AssemblyStep[][]>([]);
   const [redoStack, setRedoStack] = useState<AssemblyStep[][]>([]);
@@ -76,10 +151,23 @@ export function App() {
       const data: JobStatus = await res.json();
       setJob(data);
       if (data.status === 'done' && data.result) {
-        setResult(data.result);
+        const normalizedSteps = ensureStepIds(data.result.steps, data.result.settings);
+        const normalizedRec = data.result.recorded_sequence
+          ? ensureStepIds(data.result.recorded_sequence.steps, data.result.settings)
+          : [];
+        const normalizedResult: ImportResult = {
+          ...data.result,
+          steps: normalizedSteps,
+          recorded_sequence: data.result.recorded_sequence
+            ? { ...data.result.recorded_sequence, steps: normalizedRec }
+            : null,
+        };
+        setResult(normalizedResult);
         setActiveSub(null);
         setDirty(false);
-        setRecordedSteps(data.result.recorded_sequence?.steps ?? []);
+        setRecordedSteps(normalizedRec);
+        setStepEditUndo([]);
+        setStepEditRedo([]);
         setUndoStack([]);
         setRedoStack([]);
         setJustAddedUnitIds(new Set());
@@ -97,11 +185,12 @@ export function App() {
           setBuildCursor(0);
         }
         const stepParam = params.get('step');
+        const activeSrc = normalizedRec.length > 0 ? normalizedRec : normalizedSteps;
         if (stepParam) {
-          const idx = Math.max(0, Math.min(data.result.steps.length - 1, parseInt(stepParam, 10) - 1));
-          if (!Number.isNaN(idx)) setActiveStepIdx(idx);
+          const idx = Math.max(0, Math.min(activeSrc.length - 1, parseInt(stepParam, 10) - 1));
+          if (!Number.isNaN(idx)) setActiveStepId(activeSrc[idx]?.step_id ?? null);
         } else {
-          setActiveStepIdx(null);
+          setActiveStepId(null);
         }
         break;
       }
@@ -130,7 +219,7 @@ export function App() {
 
   const updateSteps = (nextSteps: AssemblyStep[]) => {
     if (!result) return;
-    const renumbered = nextSteps.map((s, idx) => ({ ...s, step_number: idx + 1 }));
+    const renumbered = ensureStepIds(nextSteps, result.settings);
     setResult({ ...result, steps: renumbered });
     setDirty(true);
     setSaveMsg(null);
@@ -143,18 +232,241 @@ export function App() {
     setSaveMsg(null);
   };
 
+  const buildRecPayload = () => {
+    const baseUnit = recordedSteps[0]?.parts[0];
+    return recordedSteps.length > 0 || result?.recorded_sequence
+      ? {
+          steps: recordedSteps.map((s, i) => ({ ...s, step_number: i + 1 })),
+          base_unit_id: baseUnit?.unit_id ?? null,
+          base_instance_path: baseUnit?.instance_path ?? null,
+          updated_at: new Date().toISOString(),
+        }
+      : null;
+  };
+
+  const refreshRecentAndRecovery = async () => {
+    try {
+      const [r1, r2, r3] = await Promise.all([
+        fetch('/api/asmproj/defaults'),
+        fetch('/api/asmproj/recent'),
+        fetch('/api/asmproj/recovery'),
+      ]);
+      if (r1.ok) {
+        const d = await r1.json();
+        if (d.projects_dir) setDefaultProjectsDir(d.projects_dir);
+      }
+      if (r2.ok) setRecentProjects(await r2.json());
+      if (r3.ok) setRecoveryItems(await r3.json());
+    } catch {
+      // ignore offline startup checks
+    }
+  };
+
+  useEffect(() => {
+    refreshRecentAndRecovery();
+  }, []);
+
+  const saveAsmprojFile = async (opts: {
+    mode: 'save' | 'save_as' | 'save_copy';
+    name?: string;
+    targetPath?: string | null;
+    embedStep?: boolean;
+    description?: string;
+  }) => {
+    if (!result) return;
+    const res = await fetch('/api/asmproj/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        file_hash: result.file_hash,
+        target_path: opts.targetPath ?? asmprojPath,
+        project_id: asmprojId,
+        name: opts.name ?? asmprojName ?? result.assembly_name,
+        description: opts.description ?? '',
+        embed_step: opts.embedStep ?? asmprojEmbedStep,
+        save_mode: opts.mode,
+        steps: result.steps,
+        recorded_sequence: buildRecPayload(),
+        locks: (recordedSteps.length > 0 ? recordedSteps : result.steps)
+          .filter((s) => s.locked)
+          .map((s) => String(s.step_number)),
+        settings: result.settings,
+        user_data: {
+          board_history: boardHistoryPast.slice(-50).map((h) => ({
+            label: h.label,
+            timestamp: h.timestamp,
+          })),
+        },
+        ui_state: {
+          selected_step: activeStepIdx >= 0 ? activeStepIdx : null,
+          selected_step_id: activeStepId,
+          panel_layout: { tab, recordMode, buildPlaybackMode },
+        },
+        created_at: asmprojCreatedAt,
+        save_count: asmprojSaveCount,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      setProjectNotice(err.detail || 'Save failed');
+      return;
+    }
+    const data = await res.json();
+    if (opts.mode !== 'save_copy') {
+      setAsmprojPath(data.file_path);
+      setAsmprojId(data.manifest.project_id);
+      setAsmprojName(data.manifest.name);
+      setAsmprojCreatedAt(data.manifest.created_at);
+      setAsmprojSaveCount(data.manifest.save_count);
+      setAsmprojEmbedStep(data.manifest.source_model.embed_mode === 'embedded');
+      setAsmprojReadOnly(false);
+      setDirty(false);
+    }
+    setSaveMsg(opts.mode === 'save_copy' ? 'Copy saved' : 'Saved');
+    refreshRecentAndRecovery();
+  };
+
+  const openAsmprojPath = async (
+    filePath: string,
+    opts: { readOnly?: boolean; useBackup?: boolean; relinkStepPath?: string; treatAsUpdated?: boolean } = {}
+  ) => {
+    const res = await fetch('/api/asmproj/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        file_path: filePath,
+        read_only: !!opts.readOnly,
+        use_backup: !!opts.useBackup,
+        relink_step_path: opts.relinkStepPath ?? null,
+        treat_as_updated: !!opts.treatAsUpdated,
+      }),
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      setProjectNotice(`Open failed: ${txt}`);
+      return;
+    }
+    const data = await res.json();
+    if (data.lock_conflict) {
+      if (
+        window.confirm(
+          `Project is open in another window (PID ${data.lock_conflict.pid}). Open as Read-Only?`
+        )
+      ) {
+        openAsmprojPath(filePath, { ...opts, readOnly: true });
+      }
+      return;
+    }
+    if (data.relink_required) {
+      setRelinkPrompt({ filePath, expectedFilename: data.expected_filename });
+      return;
+    }
+    if (data.hash_mismatch) {
+      setRelinkPrompt({
+        filePath,
+        expectedFilename: data.manifest?.source_model?.filename ?? '',
+        hashMismatch: {
+          expected: data.expected_sha256,
+          actual: data.actual_sha256,
+          relinkedPath: data.relinked_path,
+          diff: data.model_diff,
+        },
+      });
+      return;
+    }
+
+    const normSteps = ensureStepIds(data.result.steps, data.result.settings);
+    const normRec = data.result.recorded_sequence
+      ? ensureStepIds(data.result.recorded_sequence.steps, data.result.settings)
+      : [];
+    const loadedResult: ImportResult = {
+      ...data.result,
+      steps: normSteps,
+      recorded_sequence: data.result.recorded_sequence
+        ? { ...data.result.recorded_sequence, steps: normRec }
+        : null,
+    };
+    setResult(loadedResult);
+    setRecordedSteps(normRec);
+    setStepEditUndo([]);
+    setStepEditRedo([]);
+    const savedHist = data.payload?.user_data?.board_history;
+    if (Array.isArray(savedHist)) {
+      setBoardHistoryPast(
+        savedHist.map((h: any, i: number) => ({
+          id: `restored_${i}`,
+          label: String(h.label || 'Board edit'),
+          timestamp: String(h.timestamp || data.manifest.modified_at),
+          steps: loadedResult.recorded_sequence?.steps ?? loadedResult.steps,
+        }))
+      );
+    } else {
+      setBoardHistoryPast([]);
+    }
+    setBoardHistoryFuture([]);
+    setAsmprojPath(data.file_path);
+    setAsmprojId(data.manifest.project_id);
+    setAsmprojName(data.manifest.name);
+    setAsmprojCreatedAt(data.manifest.created_at);
+    setAsmprojSaveCount(data.manifest.save_count);
+    setAsmprojEmbedStep(data.manifest.source_model.embed_mode === 'embedded');
+    setAsmprojReadOnly(!!data.read_only);
+    setDirty(false);
+    setShowOpenModal(false);
+    setShowDashboard(false);
+    setRelinkPrompt(null);
+    const activeSrcForOpen = normRec.length > 0 ? normRec : normSteps;
+    if (data.ui_state?.selected_step_id) {
+      setActiveStepId(data.ui_state.selected_step_id);
+    } else if (data.ui_state?.selected_step !== null && data.ui_state?.selected_step !== undefined) {
+      setActiveStepId(activeSrcForOpen[data.ui_state.selected_step]?.step_id ?? null);
+    } else {
+      setActiveStepId(null);
+    }
+    if (data.newer_version_warning) {
+      setProjectNotice('Opened read-only: created by a newer app version.');
+    } else if (data.migrated_from_version) {
+      setProjectNotice(`Migrated from format v${data.migrated_from_version}.`);
+    } else {
+      setProjectNotice(null);
+    }
+    refreshRecentAndRecovery();
+  };
+
+  const guardUnsaved = (action: () => void) => {
+    if (dirty && result && !asmprojReadOnly) {
+      setPendingAction(() => action);
+    } else {
+      action();
+    }
+  };
+
+  const closeActiveProject = async () => {
+    if (asmprojPath) {
+      await fetch('/api/asmproj/close', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_path: asmprojPath }),
+      }).catch(() => {});
+    }
+    setResult(null);
+    setRecordedSteps([]);
+    setAsmprojPath(null);
+    setAsmprojId(null);
+    setAsmprojName('Untitled');
+    setAsmprojReadOnly(false);
+    setDirty(false);
+    setRecordMode(false);
+    setBuildPlaybackMode(false);
+  };
+
   const saveProject = async () => {
     if (!result) return;
-    const baseUnit = recordedSteps[0]?.parts[0];
-    const recPayload =
-      recordedSteps.length > 0 || result.recorded_sequence
-        ? {
-            steps: recordedSteps.map((s, i) => ({ ...s, step_number: i + 1 })),
-            base_unit_id: baseUnit?.unit_id ?? null,
-            base_instance_path: baseUnit?.instance_path ?? null,
-            updated_at: new Date().toISOString(),
-          }
-        : null;
+    if (asmprojReadOnly) {
+      setSaveModalMode('save_as');
+      return;
+    }
+    const recPayload = buildRecPayload();
     const res = await fetch(`/api/project/${result.file_hash}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -169,10 +481,84 @@ export function App() {
     if (res.ok) {
       const updated: ImportResult = await res.json();
       setResult(updated);
-      setDirty(false);
-      setSaveMsg('Saved');
+      if (asmprojPath) {
+        await saveAsmprojFile({ mode: 'save' });
+      } else {
+        setDirty(false);
+        setSaveMsg('Saved');
+      }
     }
   };
+
+  // W1: Keyboard shortcuts (Ctrl+S, Ctrl+Shift+S, Ctrl+O) + beforeunload guard + autosave timer
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!result) return;
+        if (e.shiftKey || !asmprojPath) setSaveModalMode('save_as');
+        else saveProject();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        setShowOpenModal(true);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        if (!result) return;
+        setExportInitialStepId(activeStepId);
+        setShowExportModal(true);
+      } else if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        if (!result) return;
+        const src = recordedSteps.length > 0 ? recordedSteps : result.steps;
+        if (src.length === 0) return;
+        e.preventDefault();
+        const curIdx = findStepIndexById(src, activeStepId);
+        const nextIdx =
+          e.key === 'ArrowRight'
+            ? Math.min(src.length - 1, curIdx + 1)
+            : Math.max(0, curIdx - 1);
+        setActiveStepId(src[nextIdx]?.step_id ?? null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (dirty) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
+
+  useEffect(() => {
+    if (!result || !dirty) return;
+    const intervalMs = Math.max(10, result.settings.autosave_interval_sec ?? 30) * 1000;
+    const t = window.setInterval(() => {
+      fetch('/api/asmproj/autosave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_hash: result.file_hash,
+          project_id: asmprojId,
+          name: asmprojName || result.assembly_name,
+          steps: result.steps,
+          recorded_sequence: buildRecPayload(),
+          settings: result.settings,
+          ui_state: {
+            selected_step: activeStepId
+              ? findStepIndexById(recordedSteps.length > 0 ? recordedSteps : result.steps, activeStepId)
+              : null,
+            selected_step_id: activeStepId,
+          },
+        }),
+      }).catch(() => {});
+    }, intervalMs);
+    return () => clearInterval(t);
+  }, [result, dirty, asmprojId, asmprojName, recordedSteps, activeStepId]);
 
   const resetProject = async () => {
     if (!result) return;
@@ -186,6 +572,19 @@ export function App() {
   };
 
   useEffect(() => {
+    if (!result?.file_hash) {
+      setWhyOrder(null);
+      return;
+    }
+    fetch(`/api/project/${result.file_hash}/why-order`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setWhyOrder(d);
+      })
+      .catch(() => {});
+  }, [result?.file_hash]);
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('autoload') === '1') {
       loadSample();
@@ -193,35 +592,62 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!isPlaying || !result || result.steps.length === 0) return;
+    if (!isPlaying || !result) return;
+    const src = recordedSteps.length > 0 ? recordedSteps : result.steps;
+    if (src.length === 0) return;
     const timer = setInterval(() => {
-      setActiveStepIdx((prev) => {
-        if (prev === null) return 0;
-        if (prev + 1 >= result.steps.length) {
+      setActiveStepId((prevId) => {
+        const curIdx = findStepIndexById(src, prevId);
+        if (curIdx < 0) return src[0]?.step_id ?? null;
+        if (curIdx + 1 >= src.length) {
           setIsPlaying(false);
-          return prev;
+          return prevId;
         }
-        return prev + 1;
+        return src[curIdx + 1]?.step_id ?? prevId;
       });
     }, 1800);
     return () => clearInterval(timer);
-  }, [isPlaying, result]);
+  }, [isPlaying, result, recordedSteps]);
 
-  const activeStep = useMemo(() => {
-    if (!result || activeStepIdx === null) return null;
-    return result.steps[activeStepIdx] ?? null;
-  }, [result, activeStepIdx]);
+  const activeSteps = useMemo(() => {
+    if (!result) return [];
+    return recordedSteps.length > 0 ? recordedSteps : result.steps;
+  }, [result, recordedSteps]);
+
+  const activeStepIdx = useMemo(
+    () => findStepIndexById(activeSteps, activeStepId),
+    [activeSteps, activeStepId]
+  );
+
+  const activeStep = useMemo(
+    () => findStepById(activeSteps, activeStepId),
+    [activeSteps, activeStepId]
+  );
 
   const previousLeafIds = useMemo(() => {
     const ids = new Set<string>();
-    if (!result || activeStepIdx === null) return ids;
-    for (let i = 0; i < activeStepIdx; i++) {
-      for (const sp of result.steps[i].parts) {
+    if (!result || activeStepIdx < 0) return ids;
+    for (let i = 0; i < activeStepIdx && i < activeSteps.length; i++) {
+      for (const sp of activeSteps[i].parts) {
         for (const lid of sp.leaf_ids) ids.add(lid);
       }
     }
     return ids;
-  }, [result, activeStepIdx]);
+  }, [result, activeSteps, activeStepIdx]);
+
+  const baseLeafIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (activeSteps.length === 0) return ids;
+    for (const sp of activeSteps[0].parts) {
+      for (const lid of sp.leaf_ids) ids.add(lid);
+    }
+    return ids;
+  }, [activeSteps]);
+
+  const modelDiagonal = useMemo(
+    () => computeModelDiagonal(result?.tree),
+    [result?.tree]
+  );
 
   // C1: Map leaves -> top-level units & default StepPart metadata
   const { leafToUnit, defaultPartByUnitId } = useMemo(() => {
@@ -313,6 +739,66 @@ export function App() {
     setJustAddedUnitIds(new Set(fresh.map((u) => u.id)));
     setSelectedSeqUnitId(fresh[0].id);
     pushRecordedSteps(next);
+  };
+
+  const handleAddUnitsFromFinder = (
+    unitIds: string[],
+    mode: 'end' | 'insert_after' | 'current_step',
+    allowMove = false
+  ) => {
+    if (!result || unitIds.length === 0) return;
+    const unitMap = new Map(result.tree.children.map((u) => [u.id, u]));
+    const unitsToAdd = unitIds.map((id) => unitMap.get(id)).filter((u): u is AssemblyNode => !!u);
+    if (unitsToAdd.length === 0) return;
+
+    const idSet = new Set(unitsToAdd.map((u) => u.id));
+    let baseSteps = recordedSteps.map((s) => ({ ...s, parts: [...s.parts] }));
+    if (allowMove) {
+      baseSteps = baseSteps
+        .map((s) => ({ ...s, parts: s.parts.filter((p) => !idSet.has(p.unit_id)) }))
+        .filter((s) => s.parts.length > 0);
+    } else {
+      const already = new Set(baseSteps.flatMap((s) => s.parts.map((p) => p.unit_id)));
+      const filtered = unitsToAdd.filter((u) => !already.has(u.id));
+      if (filtered.length === 0) return;
+      unitsToAdd.splice(0, unitsToAdd.length, ...filtered);
+    }
+
+    if (baseSteps.length === 0) {
+      baseSteps.push({
+        step_number: 1,
+        title: 'Step 1 - Base frame',
+        notes: 'Recorded sequence step 1.',
+        bom: [],
+        parts: [],
+      });
+      setRecStepIdx(0);
+    }
+
+    let targetIdx = Math.max(0, Math.min(baseSteps.length - 1, recStepIdx));
+    let insertAt: number | undefined;
+    if (mode === 'end') {
+      targetIdx = baseSteps.length - 1;
+    } else if (mode === 'insert_after' && selectedSeqUnitId) {
+      for (let i = 0; i < baseSteps.length; i++) {
+        const pIdx = baseSteps[i].parts.findIndex((p) => p.unit_id === selectedSeqUnitId);
+        if (pIdx >= 0) {
+          targetIdx = i;
+          insertAt = pIdx + 1;
+          break;
+        }
+      }
+    }
+
+    const newParts = unitsToAdd.map(makeStepPartForUnit);
+    if (insertAt !== undefined) {
+      baseSteps[targetIdx].parts.splice(insertAt, 0, ...newParts);
+    } else {
+      baseSteps[targetIdx].parts.push(...newParts);
+    }
+    setJustAddedUnitIds(new Set(unitsToAdd.map((u) => u.id)));
+    setSelectedSeqUnitId(unitsToAdd[0].id);
+    pushRecordedSteps(baseSteps);
   };
 
   const playbackSteps = useMemo(() => {
@@ -415,18 +901,50 @@ export function App() {
         }
       }
     }
+    const selLeafIds = new Set<string>();
+    if (result && selectedFinderUnitIds.size > 0) {
+      const unitMap = new Map(result.tree.children.map((u) => [u.id, u]));
+      for (const uid of selectedFinderUnitIds) {
+        const u = unitMap.get(uid);
+        if (u) {
+          for (const lid of makeStepPartForUnit(u).leaf_ids) selLeafIds.add(lid);
+        }
+      }
+    }
+    const hovLeafIds = new Set<string>();
+    if (result && hoveredFinderUnitId) {
+      const u = result.tree.children.find((c) => c.id === hoveredFinderUnitId);
+      if (u) {
+        for (const lid of makeStepPartForUnit(u).leaf_ids) hovLeafIds.add(lid);
+      }
+    }
     return {
       enabled: recordMode,
       sequencedLeafIds: seqLeaf,
       justAddedLeafIds: justLeaf,
+      selectedLeafIds: selLeafIds,
+      hoveredLeafIds: hovLeafIds,
+      searchMatchLeafIds,
+      showOnlySearchResults,
+      dimNonSelected,
+      autoFrameSelected,
+      focusSignal,
       hiddenLeafIds,
       isolatedLeafIds,
       showGhosts,
       xrayMode,
+      onToggleShowOnlySearch: () => setShowOnlySearchResults((v) => !v),
+      onToggleDimOthers: () => setDimNonSelected((v) => !v),
+      onToggleAutoFrame: () => setAutoFrameSelected((v) => !v),
+      onIsolateSelected: () => {
+        if (selLeafIds.size > 0) setIsolatedLeafIds(new Set(selLeafIds));
+      },
       onRecordClick: (leafId: string) => {
         if (!result) return;
         const unit = leafToUnit.get(leafId);
         if (!unit) return;
+        setSelectedFinderUnitIds(new Set([unit.id]));
+        setSelectedId(leafId);
         const already = new Set(recordedSteps.flatMap((s) => s.parts.map((p) => p.unit_id)));
         if (already.has(unit.id)) {
           setSelectedSeqUnitId(unit.id);
@@ -466,6 +984,13 @@ export function App() {
     leafToUnit,
     selectionLevel,
     recStepIdx,
+    selectedFinderUnitIds,
+    hoveredFinderUnitId,
+    searchMatchLeafIds,
+    showOnlySearchResults,
+    dimNonSelected,
+    autoFrameSelected,
+    focusSignal,
   ]);
 
   return (
@@ -473,9 +998,152 @@ export function App() {
       <header className="h-12 bg-[#0B2A4A] text-white px-4 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-3">
           <span className="font-bold text-sm tracking-wide">STEP-to-Assembly</span>
+          <button
+            type="button"
+            onClick={() => setShowDashboard((d) => !d)}
+            className={`px-2.5 py-1 rounded text-xs font-semibold cursor-pointer ${
+              !result || showDashboard
+                ? 'bg-[#3F7CCB] text-white'
+                : 'bg-white/15 hover:bg-white/25 text-white'
+            }`}
+          >
+            Projects
+          </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowFileMenu((v) => !v)}
+              className="px-2.5 py-1 rounded bg-white/15 hover:bg-white/25 text-xs font-semibold cursor-pointer"
+            >
+              File ▾
+            </button>
+            {showFileMenu && (
+              <div
+                onMouseLeave={() => setShowFileMenu(false)}
+                className="absolute left-0 top-8 z-50 w-56 bg-white text-slate-800 rounded-lg shadow-xl border border-slate-200 py-1 text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFileMenu(false);
+                    guardUnsaved(() => setShowNewFromStep(true));
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-slate-100 font-semibold text-[#0B2A4A]"
+                >
+                  New Project from STEP...
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFileMenu(false);
+                    guardUnsaved(() => setShowOpenModal(true));
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-slate-100 flex justify-between"
+                >
+                  <span>Open Project...</span>
+                  <span className="text-slate-400">Ctrl+O</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFileMenu(false);
+                    refreshRecentAndRecovery();
+                    guardUnsaved(() => setShowOpenModal(true));
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-slate-100"
+                >
+                  Open Recent ({recentProjects.length})
+                </button>
+                {result && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFileMenu(false);
+                        if (asmprojPath && !asmprojReadOnly) saveProject();
+                        else setSaveModalMode('save_as');
+                      }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-slate-100 flex justify-between"
+                    >
+                      <span>Save</span>
+                      <span className="text-slate-400">Ctrl+S</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFileMenu(false);
+                        setSaveModalMode('save_as');
+                      }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-slate-100 flex justify-between"
+                    >
+                      <span>Save As...</span>
+                      <span className="text-slate-400">Ctrl+Shift+S</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFileMenu(false);
+                        setSaveModalMode('save_copy');
+                      }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-slate-100"
+                    >
+                      Save a Copy...
+                    </button>
+                    {asmprojPath && (
+                      <a
+                        href={`/api/asmproj/export-bundle?file_path=${encodeURIComponent(asmprojPath)}`}
+                        onClick={() => setShowFileMenu(false)}
+                        className="block px-3 py-1.5 hover:bg-slate-100"
+                      >
+                        Export Project Bundle
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!activeStepId}
+                      onClick={() => {
+                        setShowFileMenu(false);
+                        setExportInitialStepId(activeStepId);
+                        setShowExportModal(true);
+                      }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-slate-100 disabled:opacity-40"
+                    >
+                      Export This Step to PDF...
+                    </button>
+                    <hr className="my-1 border-slate-200" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFileMenu(false);
+                        guardUnsaved(closeActiveProject);
+                      }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-red-50 text-red-700"
+                    >
+                      Close Project
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
           {result && (
-            <span className="text-xs px-2 py-0.5 rounded bg-white/15 text-slate-100">
-              {result.assembly_name} • {result.total_instances} parts • {result.steps.length} steps
+            <span className="text-xs px-2 py-0.5 rounded bg-white/15 text-slate-100 flex items-center gap-1.5">
+              {asmprojPath ? asmprojName : result.assembly_name}
+              {dirty && (
+                <span
+                  title="Unsaved changes"
+                  data-testid="dirty-dot"
+                  className="inline-block w-2 h-2 rounded-full bg-orange-400"
+                />
+              )}
+              {asmprojReadOnly && (
+                <span className="px-1 rounded bg-amber-500 text-white text-[10px] font-bold">
+                  READ-ONLY
+                </span>
+              )}
+              <span className="text-white/70">
+                • {result.total_instances} parts • {playbackSteps.length} steps
+              </span>
             </span>
           )}
           {saveMsg && (
@@ -488,8 +1156,34 @@ export function App() {
           {result && (
             <>
               <button
+                type="button"
                 onClick={() => {
-                  setRecordMode((r) => !r);
+                  setShowDashboard(false);
+                  setShowStepBoard((b) => !b);
+                }}
+                className={`px-2.5 py-1.5 rounded text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                  showStepBoard
+                    ? 'bg-[#3F7CCB] text-white ring-2 ring-white/60'
+                    : 'bg-white/15 hover:bg-white/25 text-white'
+                }`}
+              >
+                <Layers size={13} />
+                Step Board
+              </button>
+              <button
+                onClick={() => {
+                  setRecordMode((r) => {
+                    const next = !r;
+                    if (next) {
+                      setActiveStepId(null);
+                      setActiveSub(null);
+                      setSelectedFinderUnitIds(new Set());
+                      setSelectedSeqUnitId(null);
+                      setSelectedId(null);
+                      setPreviewState(null);
+                    }
+                    return next;
+                  });
                   setBuildPlaybackMode(false);
                   setBuildPlaying(false);
                 }}
@@ -594,6 +1288,26 @@ export function App() {
         </div>
       )}
 
+      {(!result || showDashboard) ? (
+        <ProjectsDashboard
+          onOpenProject={(fp, ro) => openAsmprojPath(fp, { readOnly: ro })}
+          onNewFromStep={() => setShowNewFromStep(true)}
+          onUploadStep={async (file) => {
+            setShowDashboard(false);
+            const fd = new FormData();
+            fd.append('file', file);
+            const res = await fetch('/api/upload', { method: 'POST', body: fd });
+            const data: JobStatus = await res.json();
+            setJob(data);
+            pollJob(data.job_id);
+          }}
+          onOpenModal={() => setShowOpenModal(true)}
+          onLoadSample={() => {
+            setShowDashboard(false);
+            loadSample();
+          }}
+        />
+      ) : (
       <div className="flex-1 flex min-h-0">
         <aside className="w-80 bg-white border-r border-slate-200 flex flex-col shrink-0">
           <div className="flex border-b border-slate-200 text-xs font-semibold">
@@ -606,7 +1320,7 @@ export function App() {
               }`}
             >
               <ListOrdered size={13} />
-              Steps ({result?.steps.length ?? 0})
+              Steps ({playbackSteps.length})
             </button>
             <button
               onClick={() => setTab('subs')}
@@ -629,6 +1343,26 @@ export function App() {
             >
               <FolderTree size={13} />
               Tree
+            </button>
+            <button
+              onClick={() => {
+                setTab('holders');
+                setActiveStepId(null);
+                setActiveSub(null);
+                if (result) {
+                  fetch(`/api/project/${result.file_hash}/holder-graph`)
+                    .then((r) => r.json())
+                    .then((d: HolderGraphData) => setHolderGraph(d))
+                    .catch(() => {});
+                }
+              }}
+              className={`flex-1 py-2 flex items-center justify-center gap-1 border-b-2 ${
+                tab === 'holders'
+                  ? 'border-[#0B2A4A] text-[#0B2A4A] bg-slate-50'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              Holders
             </button>
           </div>
 
@@ -786,51 +1520,131 @@ export function App() {
             ) : tab === 'steps' ? (
               <StepListEditor
                 steps={playbackSteps}
-                activeStepIdx={buildPlaybackMode ? (playbackCounterInfo?.stepIdx ?? 0) : activeStepIdx}
-                onSelectStep={(idx) => {
+                activeStepId={
+                  buildPlaybackMode
+                    ? (playbackSteps[playbackCounterInfo?.stepIdx ?? 0]?.step_id ?? null)
+                    : activeStepId
+                }
+                hasManualOrLocked={
+                  recordedSteps.length > 0 || playbackSteps.some((s) => s.locked)
+                }
+                whyOrder={whyOrder}
+                onRegenerateSequence={async (mode) => {
+                  if (!result) return;
+                  const res = await fetch(
+                    `/api/project/${result.file_hash}/regenerate-sequence`,
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        mode,
+                        current_steps: playbackSteps,
+                      }),
+                    }
+                  );
+                  if (!res.ok) return;
+                  const updated: ImportResult = await res.json();
+                  const normSteps = ensureStepIds(updated.steps, updated.settings);
+                  setResult({ ...updated, steps: normSteps });
+                  if (mode === 'all') setRecordedSteps([]);
+                  else if (recordedSteps.length > 0) setRecordedSteps(normSteps);
+                  setActiveStepId(normSteps[0]?.step_id ?? null);
+                  setDirty(true);
+                  fetch(`/api/project/${result.file_hash}/why-order`)
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then((d) => {
+                      if (d) setWhyOrder(d);
+                    })
+                    .catch(() => {});
+                }}
+                onJumpToPart={(unitId) => {
+                  const found = playbackSteps.find((s) =>
+                    s.parts.some((p) => p.unit_id === unitId)
+                  );
+                  if (found?.step_id) setActiveStepId(found.step_id);
+                  const u = result.tree.children.find((c) => c.id === unitId);
+                  if (u) setSelectedId(makeStepPartForUnit(u).leaf_ids[0] ?? null);
+                }}
+                onSelectStep={(stepId) => {
+                  const idx = findStepIndexById(playbackSteps, stepId);
                   if (buildPlaybackMode) {
                     setBuildPlaying(false);
-                    setBuildCursor(buildModeType === 'step' ? idx : stepBoundaries[idx] ?? 0);
+                    setBuildCursor(buildModeType === 'step' ? Math.max(0, idx) : stepBoundaries[idx] ?? 0);
                   } else {
                     setActiveSub(null);
-                    setActiveStepIdx(idx);
+                    setActiveStepId(stepId);
                   }
                 }}
-                onMovePart={(fromIdx, unitId, toIdx) => {
-                  const next = result.steps.map((s) => ({ ...s, parts: [...s.parts] }));
+                onMovePart={(fromStepId, unitId, toStepId) => {
+                  const base = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                  const fromIdx = findStepIndexById(base, fromStepId);
+                  const toIdx = findStepIndexById(base, toStepId);
+                  if (fromIdx < 0 || toIdx < 0) return;
+                  const next = base.map((s) => ({ ...s, parts: [...s.parts] }));
                   const pIdx = next[fromIdx].parts.findIndex((p) => p.unit_id === unitId);
                   if (pIdx < 0) return;
                   const [moved] = next[fromIdx].parts.splice(pIdx, 1);
                   next[toIdx].parts.push(moved);
-                  updateSteps(next.filter((s) => s.parts.length > 0));
+                  const filtered = ensureStepIds(next.filter((s) => s.parts.length > 0), result.settings);
+                  if (recordedSteps.length > 0) setRecordedSteps(filtered);
+                  updateSteps(filtered);
                 }}
-                onReorderStep={(idx, delta) => {
+                onReorderStep={(stepId, delta) => {
+                  const base = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                  const idx = findStepIndexById(base, stepId);
                   const target = idx + delta;
-                  if (target < 0 || target >= result.steps.length) return;
-                  const next = [...result.steps];
+                  if (idx < 0 || target < 0 || target >= base.length) return;
+                  const next = [...base];
                   [next[idx], next[target]] = [next[target], next[idx]];
-                  updateSteps(next);
-                  setActiveStepIdx(target);
+                  const norm = ensureStepIds(next, result.settings);
+                  if (recordedSteps.length > 0) setRecordedSteps(norm);
+                  updateSteps(norm);
+                  setActiveStepId(stepId);
                 }}
-                onSplitStep={(idx) => {
-                  const cur = result.steps[idx];
+                onSplitStep={(stepId) => {
+                  const base = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                  const idx = findStepIndexById(base, stepId);
+                  if (idx < 0) return;
+                  const cur = base[idx];
                   if (cur.parts.length < 2) return;
                   const mid = Math.ceil(cur.parts.length / 2);
                   const s1 = { ...cur, parts: cur.parts.slice(0, mid) };
-                  const s2 = { ...cur, title: `${cur.title} (part 2)`, parts: cur.parts.slice(mid) };
-                  const next = [...result.steps];
+                  const s2 = { ...cur, step_id: undefined, title: `${cur.title} (part 2)`, parts: cur.parts.slice(mid) };
+                  const next = [...base];
                   next.splice(idx, 1, s1, s2);
-                  updateSteps(next);
+                  const norm = ensureStepIds(next, result.settings);
+                  if (recordedSteps.length > 0) setRecordedSteps(norm);
+                  updateSteps(norm);
                 }}
-                onMergeNext={(idx) => {
-                  if (idx >= result.steps.length - 1) return;
-                  const next = [...result.steps];
+                onMergeNext={(stepId) => {
+                  const base = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                  const idx = findStepIndexById(base, stepId);
+                  if (idx < 0 || idx >= base.length - 1) return;
+                  const next = [...base];
                   const merged = {
                     ...next[idx],
                     parts: [...next[idx].parts, ...next[idx + 1].parts],
                   };
                   next.splice(idx, 2, merged);
-                  updateSteps(next);
+                  const norm = ensureStepIds(next, result.settings);
+                  if (recordedSteps.length > 0) setRecordedSteps(norm);
+                  updateSteps(norm);
+                }}
+                onExportStep={(stepId) => {
+                  setActiveStepId(stepId);
+                  setExportInitialStepId(stepId);
+                  setShowExportModal(true);
+                }}
+              />
+            ) : tab === 'holders' ? (
+              <HolderGraphPanel
+                graph={holderGraph}
+                selectedUnitId={holderSelectedUnitId}
+                onSelectUnit={(uid, hIds) => {
+                  setHolderSelectedUnitId(uid);
+                  setHolderHighlightIds(hIds);
+                  setActiveStepId(null);
+                  setActiveSub(null);
                 }}
               />
             ) : tab === 'tree' ? (
@@ -849,7 +1663,7 @@ export function App() {
                 explodeFactor={explodeFactor}
                 onSelectSubassembly={(sub) => {
                   setActiveSub(sub);
-                  if (sub) setActiveStepIdx(null);
+                  if (sub) setActiveStepId(null);
                 }}
                 onExplodeChange={setExplodeFactor}
               />
@@ -864,6 +1678,128 @@ export function App() {
           )}
         </aside>
 
+        {result && recordMode && (
+          <ComponentsFinderPanel
+            fileHash={result.file_hash}
+            glbFiles={result.glb_files}
+            tree={result.tree}
+            recordedSteps={recordedSteps}
+            activeStepIdx={recStepIdx}
+            selectedSeqUnitId={selectedSeqUnitId}
+            selectedUnitIds={selectedFinderUnitIds}
+            hoveredUnitId={hoveredFinderUnitId ?? (hoveredId ? leafToUnit.get(hoveredId)?.id ?? null : null)}
+            onSelectUnitIds={(ids, primary) => {
+              setSelectedFinderUnitIds(ids);
+              if (primary) {
+                setSelectedSeqUnitId(primary);
+                const u = result.tree.children.find((c) => c.id === primary);
+                if (u) {
+                  const sp = makeStepPartForUnit(u);
+                  setSelectedId(sp.leaf_ids[0] ?? null);
+                }
+              } else {
+                setSelectedId(null);
+              }
+            }}
+            onHoverUnitId={(uid) => {
+              setHoveredFinderUnitId(uid);
+              if (uid) {
+                const u = result.tree.children.find((c) => c.id === uid);
+                if (u) {
+                  const sp = makeStepPartForUnit(u);
+                  setHoveredId(sp.leaf_ids[0] ?? null);
+                }
+              } else {
+                setHoveredId(null);
+              }
+            }}
+            onAddUnits={handleAddUnitsFromFinder}
+            onPreviewEntry={(entry: ComponentEntry, resultsList: ComponentEntry[], pin = true) => {
+              setPreviewState((prev) => {
+                if (!pin && prev?.pinned) return prev;
+                return { entry, results: resultsList, pinned: pin };
+              });
+            }}
+            onSelectIn3D={(entry: ComponentEntry) => {
+              setSelectedFinderUnitIds(new Set([entry.unitId]));
+              setSelectedSeqUnitId(entry.unitId);
+              setSelectedId(entry.leafIds[0] ?? null);
+              setFocusSignal((s) => s + 1);
+            }}
+            onSearchMatchesChange={setSearchMatchLeafIds}
+          />
+        )}
+
+        {result && recordMode && previewState && (() => {
+          const findNodeById = (n: AssemblyNode, id: string): AssemblyNode | null => {
+            if (n.id === id) return n;
+            for (const c of n.children) {
+              const hit = findNodeById(c, id);
+              if (hit) return hit;
+            }
+            return null;
+          };
+          const previewNode = findNodeById(result.tree, previewState.entry.id);
+          if (!previewNode) return null;
+          const idxInRes = previewState.results.findIndex((r) => r.id === previewState.entry.id);
+          const stepPart = defaultPartByUnitId.get(previewState.entry.unitId) ?? null;
+          let liveSeqPos: number | null = null;
+          let liveStepNum: number | null = null;
+          let gPos = 0;
+          for (const st of recordedSteps) {
+            for (const sp of st.parts) {
+              gPos += 1;
+              if (sp.unit_id === previewState.entry.unitId && liveSeqPos === null) {
+                liveSeqPos = gPos;
+                liveStepNum = st.step_number;
+              }
+            }
+          }
+          const liveEntry: ComponentEntry = {
+            ...previewState.entry,
+            seqPos: liveSeqPos,
+            stepNumber: liveStepNum,
+          };
+          return (
+            <PartPreviewPanel
+              fileHash={result.file_hash}
+              entry={liveEntry}
+              node={previewNode}
+              tree={result.tree}
+              glbFiles={result.glb_files}
+              stepPart={stepPart}
+              resultIndex={idxInRes}
+              resultTotal={previewState.results.length}
+              onPrev={() => {
+                if (idxInRes > 0) {
+                  setPreviewState({
+                    ...previewState,
+                    entry: previewState.results[idxInRes - 1],
+                    pinned: true,
+                  });
+                }
+              }}
+              onNext={() => {
+                if (idxInRes >= 0 && idxInRes < previewState.results.length - 1) {
+                  setPreviewState({
+                    ...previewState,
+                    entry: previewState.results[idxInRes + 1],
+                    pinned: true,
+                  });
+                }
+              }}
+              onAddToSequence={(ent) => handleAddUnitsFromFinder([ent.unitId], 'current_step', false)}
+              onFocusInMainView={(ent) => {
+                setSelectedFinderUnitIds(new Set([ent.unitId]));
+                setSelectedSeqUnitId(ent.unitId);
+                setSelectedId(ent.leafIds[0] ?? null);
+                setFocusSignal((s) => s + 1);
+              }}
+              onClose={() => setPreviewState(null)}
+            />
+          );
+        })()}
+
         <div className="flex-1 flex flex-col min-w-0">
           <main className="flex-1 relative min-h-0">
             {result ? (
@@ -874,6 +1810,7 @@ export function App() {
                   activeSubassembly={activeSub}
                   activeStep={activeStep}
                   previousLeafIds={previousLeafIds}
+                  baseLeafIds={baseLeafIds}
                   prevMode={prevMode}
                   explodeFactor={explodeFactor}
                   hoveredId={hoveredId}
@@ -882,6 +1819,25 @@ export function App() {
                   onSelect={setSelectedId}
                   recordState={recordViewState}
                   playbackState={buildPlaybackState}
+                  cameraBridgeRef={cameraBridgeRef}
+                  holderHighlight={
+                    tab === 'holders' && holderSelectedUnitId
+                      ? {
+                          selectedLeafIds: new Set(
+                            makeStepPartForUnit(
+                              result.tree.children.find((c) => c.id === holderSelectedUnitId) ??
+                                result.tree.children[0]
+                            ).leaf_ids
+                          ),
+                          holderLeafIds: new Set(
+                            holderHighlightIds.flatMap((hid) => {
+                              const hu = result.tree.children.find((c) => c.id === hid);
+                              return hu ? makeStepPartForUnit(hu).leaf_ids : [];
+                            })
+                          ),
+                        }
+                      : null
+                  }
                 />
                 {buildPlaybackMode && playbackCounterInfo && (
                   <div className="absolute top-3 left-3 space-y-1.5 max-w-md pointer-events-none">
@@ -904,13 +1860,105 @@ export function App() {
                     )}
                   </div>
                 )}
-                {!buildPlaybackMode && activeStep && activeStepIdx !== null && (
-                  <ActiveStepInspector
+                {!recordMode && !buildPlaybackMode && activeStep && activeStepIdx >= 0 && (
+                  <StepSettingsPanel
                     step={activeStep}
+                    stepIndex={activeStepIdx}
+                    totalSteps={activeSteps.length}
+                    allSteps={activeSteps}
+                    allUnits={result.tree.children}
+                    modelDiagonal={modelDiagonal}
+                    projectSettings={result.settings}
+                    whyOrder={whyOrder}
+                    makeStepPart={makeStepPartForUnit}
+                    canUndo={stepEditUndo.length > 0}
+                    canRedo={stepEditRedo.length > 0}
+                    onUndo={() => {
+                      if (stepEditUndo.length === 0) return;
+                      const prev = stepEditUndo[stepEditUndo.length - 1];
+                      const cur = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                      setStepEditUndo((u) => u.slice(0, -1));
+                      setStepEditRedo((r) => [...r, cur]);
+                      if (recordedSteps.length > 0) setRecordedSteps(prev);
+                      updateSteps(prev);
+                    }}
+                    onRedo={() => {
+                      if (stepEditRedo.length === 0) return;
+                      const nxt = stepEditRedo[stepEditRedo.length - 1];
+                      const cur = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                      setStepEditRedo((r) => r.slice(0, -1));
+                      setStepEditUndo((u) => [...u, cur]);
+                      if (recordedSteps.length > 0) setRecordedSteps(nxt);
+                      updateSteps(nxt);
+                    }}
                     onUpdateStep={(updated) => {
-                      const next = [...result.steps];
-                      next[activeStepIdx] = updated;
+                      if (!updated.step_id) return;
+                      const base = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                      setStepEditUndo((u) => [...u.slice(-29), base]);
+                      setStepEditRedo([]);
+                      const next = updateStepById(base, updated.step_id, () => updated);
+                      if (recordedSteps.length > 0) setRecordedSteps(next);
                       updateSteps(next);
+                    }}
+                    onApplyConfigToSteps={(targetIds, categories) => {
+                      if (!activeStep?.config) return;
+                      const base = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                      const targetSet = new Set(targetIds);
+                      setStepEditUndo((u) => [...u.slice(-29), base]);
+                      setStepEditRedo([]);
+                      const next = base.map((s) =>
+                        s.step_id && targetSet.has(s.step_id)
+                          ? {
+                              ...s,
+                              config: copyStepConfigFields(
+                                activeStep.config!,
+                                s.config ?? activeStep.config!,
+                                categories
+                              ),
+                            }
+                          : s
+                      );
+                      if (recordedSteps.length > 0) setRecordedSteps(next);
+                      updateSteps(next);
+                    }}
+                    onSaveCurrentCamera={() => {
+                      const cam = cameraBridgeRef.current?.getCamera();
+                      if (!cam || !activeStep?.step_id) return;
+                      const base = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                      setStepEditUndo((u) => [...u.slice(-29), base]);
+                      setStepEditRedo([]);
+                      const next = updateStepById(base, activeStep.step_id, (s) => ({
+                        ...s,
+                        config: {
+                          ...(s.config ?? activeStep.config!),
+                          quadrant: 'custom',
+                          camera_state: cam,
+                        },
+                      }));
+                      if (recordedSteps.length > 0) setRecordedSteps(next);
+                      updateSteps(next);
+                    }}
+                    onPickCustomDir={(unitId) => {
+                      const cam = cameraBridgeRef.current?.getCamera();
+                      if (!cam || !activeStep?.step_id) return;
+                      const vx = cam.position[0] - cam.target[0];
+                      const vy = cam.position[1] - cam.target[1];
+                      const vz = cam.position[2] - cam.target[2];
+                      const len = Math.hypot(vx, vy, vz) || 1;
+                      const vec: [number, number, number] = [vx / len, vy / len, vz / len];
+                      const base = recordedSteps.length > 0 ? recordedSteps : result.steps;
+                      const next = updateStepById(base, activeStep.step_id, (s) => ({
+                        ...s,
+                        parts: s.parts.map((p) =>
+                          p.unit_id === unitId ? { ...p, custom_dir: vec, remove_dir: vec } : p
+                        ),
+                      }));
+                      if (recordedSteps.length > 0) setRecordedSteps(next);
+                      updateSteps(next);
+                    }}
+                    onExportThisStep={(stepId) => {
+                      setExportInitialStepId(stepId);
+                      setShowExportModal(true);
                     }}
                   />
                 )}
@@ -991,18 +2039,20 @@ export function App() {
           ) : (
             result && (
               <StepTimeline
-                steps={result.steps}
-                activeStepIdx={activeStepIdx}
+                steps={playbackSteps}
+                activeStepId={activeStepId}
                 isPlaying={isPlaying}
                 explodeFactor={explodeFactor}
                 prevMode={prevMode}
-                onSelectStep={(idx) => {
+                onSelectStep={(stepId) => {
                   setActiveSub(null);
-                  setActiveStepIdx(idx);
+                  setActiveStepId(stepId);
                 }}
                 onTogglePlay={() => {
                   setActiveSub(null);
-                  if (activeStepIdx === null) setActiveStepIdx(0);
+                  if (!activeStepId && playbackSteps.length > 0) {
+                    setActiveStepId(playbackSteps[0]?.step_id ?? null);
+                  }
                   setIsPlaying((p) => !p);
                 }}
                 onExplodeChange={setExplodeFactor}
@@ -1012,21 +2062,70 @@ export function App() {
           )}
         </div>
       </div>
+      )}
+
+      {recoveryItems.length > 0 && (
+        <div className="px-4 py-1.5 bg-amber-100 border-b border-amber-300 text-xs text-amber-900 flex items-center justify-between">
+          <span>
+            Autosave recovery available for <strong>{recoveryItems[0].name}</strong> (
+            {recoveryItems[0].source_filename})
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => openAsmprojPath(recoveryItems[0].recovery_path)}
+              className="px-2.5 py-0.5 rounded bg-amber-700 text-white font-semibold"
+            >
+              Recover unsaved work
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await fetch(`/api/asmproj/recovery/${encodeURIComponent(recoveryItems[0].project_id)}`, {
+                  method: 'DELETE',
+                });
+                refreshRecentAndRecovery();
+              }}
+              className="px-2 py-0.5 rounded border border-amber-400 text-amber-900"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
+      {projectNotice && (
+        <div className="px-4 py-1.5 bg-blue-50 border-b border-blue-200 text-xs text-blue-900 flex items-center justify-between">
+          <span>{projectNotice}</span>
+          <button type="button" onClick={() => setProjectNotice(null)} className="font-bold">
+            ×
+          </button>
+        </div>
+      )}
 
       {showExportModal && result && (
         <ExportPdfModal
           result={result}
-          activeStep={activeStep}
+          activeStep={findStepById(activeSteps, exportInitialStepId ?? activeStepId)}
+          projectId={asmprojId}
+          initialMode={exportInitialStepId ? 'static' : 'static'}
+          initialScope={exportInitialStepId || activeStepId ? 'step' : 'all'}
           dirty={dirty}
           onBeforeExport={saveProject}
-          onClose={() => setShowExportModal(false)}
+          onClose={() => {
+            setExportInitialStepId(null);
+            setShowExportModal(false);
+          }}
         />
       )}
 
       {showSettings && result && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-white rounded-lg border border-slate-200 shadow-xl w-96 p-4 text-xs space-y-3">
-            <div className="font-bold text-sm text-[#0B2A4A]">Project Settings</div>
+          <div
+            data-testid="project-settings-modal"
+            className="bg-white rounded-lg border border-slate-200 shadow-xl w-[460px] max-h-[85vh] overflow-y-auto p-4 text-xs space-y-3"
+          >
+            <div className="font-bold text-sm text-[#0B2A4A]">Project &amp; Sequencer Settings</div>
             <label className="flex items-center justify-between">
               <span>Lock Camera Across Steps</span>
               <input
@@ -1047,6 +2146,24 @@ export function App() {
               </select>
             </label>
             <label className="flex items-center justify-between">
+              <span>Up Axis</span>
+              <select
+                value={result.settings.up_axis ?? 'auto'}
+                onChange={(e) =>
+                  updateSettings({
+                    up_axis: e.target.value as 'auto' | '+Y' | '+Z' | '-Y' | '-Z',
+                  })
+                }
+                className="border border-slate-300 rounded px-2 py-1"
+              >
+                <option value="auto">Auto-detect</option>
+                <option value="+Y">+Y</option>
+                <option value="+Z">+Z</option>
+                <option value="-Y">-Y</option>
+                <option value="-Z">-Z</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between">
               <span>Units</span>
               <input
                 type="text"
@@ -1055,6 +2172,67 @@ export function App() {
                 className="border border-slate-300 rounded px-2 py-1 w-24"
               />
             </label>
+
+            <div className="border-t border-slate-200 pt-2">
+              <div className="font-bold text-[11px] uppercase text-slate-500 mb-2">
+                Dynamic Sequencer Thresholds
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    ['min_holders', 'Min holders', 1, 0, 5],
+                    ['overlap_tolerance_mm', 'Overlap tol (mm)', 0.5, 0, 20],
+                    ['contact_tolerance_mm', 'Contact tol (mm)', 0.5, 0, 20],
+                    ['base_band_ratio', 'Base band ratio', 0.01, 0.01, 0.5],
+                    ['side_overlap_ratio', 'Side overlap ratio', 0.05, 0.05, 1],
+                    ['thin_aspect_ratio', 'Thin aspect ratio', 0.01, 0.01, 0.5],
+                    ['elongated_aspect_ratio', 'Elongated ratio', 0.1, 1.1, 10],
+                    ['hardware_vol_ratio', 'Hardware vol ratio', 0.01, 0.001, 0.5],
+                    ['perimeter_margin_ratio', 'Perimeter ratio', 0.02, 0.01, 0.5],
+                    ['min_steps', 'Min steps', 1, 1, 30],
+                    ['max_steps', 'Max steps', 1, 2, 50],
+                    ['candidate_directions', 'Candidate dirs', 1, 6, 14],
+                  ] as const
+                ).map(([key, label, stepVal, minVal, maxVal]) => {
+                  const curSeq = result.settings.sequencer ?? {
+                    min_holders: 1,
+                    overlap_tolerance_mm: 1.5,
+                    contact_tolerance_mm: 2.0,
+                    base_band_ratio: 0.08,
+                    side_overlap_ratio: 0.25,
+                    thin_aspect_ratio: 0.08,
+                    elongated_aspect_ratio: 1.6,
+                    hardware_vol_ratio: 0.05,
+                    perimeter_margin_ratio: 0.12,
+                    min_steps: 8,
+                    max_steps: 15,
+                    candidate_directions: 14,
+                  };
+                  return (
+                    <label key={key} className="flex items-center justify-between gap-1 bg-slate-50 px-2 py-1 rounded border border-slate-200">
+                      <span className="text-[11px]">{label}</span>
+                      <input
+                        type="number"
+                        step={stepVal}
+                        min={minVal}
+                        max={maxVal}
+                        value={curSeq[key]}
+                        onChange={(e) =>
+                          updateSettings({
+                            sequencer: {
+                              ...curSeq,
+                              [key]: parseFloat(e.target.value) || minVal,
+                            },
+                          })
+                        }
+                        className="w-16 px-1 py-0.5 text-right border border-slate-300 rounded bg-white text-[11px]"
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 onClick={() => setShowSettings(false)}
@@ -1065,6 +2243,182 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {result && showStepBoard && (
+        <StepBoardPanel
+          fileHash={result.file_hash}
+          allUnits={result.tree.children}
+          steps={recordedSteps.length > 0 ? recordedSteps : result.steps}
+          autoSteps={result.steps}
+          maxPartsPerStep={result.settings.max_parts_per_step}
+          selectedUnitIds={selectedFinderUnitIds}
+          historyPast={boardHistoryPast}
+          historyFuture={boardHistoryFuture}
+          makeStepPart={makeStepPartForUnit}
+          onCommitSteps={(nextSteps, label) => {
+            const prevSteps = recordedSteps.length > 0 ? recordedSteps : result.steps;
+            setBoardHistoryPast((past) => [
+              ...past.slice(-49),
+              {
+                id: `${Date.now()}_${Math.random()}`,
+                label,
+                timestamp: new Date().toISOString(),
+                steps: prevSteps,
+              },
+            ]);
+            setBoardHistoryFuture([]);
+            const norm = ensureStepIds(nextSteps, result?.settings);
+            setRecordedSteps(norm);
+            setResult((r) => (r ? { ...r, steps: norm } : r));
+            setDirty(true);
+            setSaveMsg(null);
+          }}
+          onUndo={() => {
+            if (boardHistoryPast.length === 0) return;
+            const prev = boardHistoryPast[boardHistoryPast.length - 1];
+            const cur = recordedSteps.length > 0 ? recordedSteps : result.steps;
+            setBoardHistoryFuture((f) => [
+              { id: `${Date.now()}`, label: prev.label, timestamp: new Date().toISOString(), steps: cur },
+              ...f,
+            ]);
+            setBoardHistoryPast((p) => p.slice(0, -1));
+            setRecordedSteps(prev.steps);
+            setResult((r) => (r ? { ...r, steps: prev.steps } : r));
+            setDirty(true);
+          }}
+          onRedo={() => {
+            if (boardHistoryFuture.length === 0) return;
+            const nxt = boardHistoryFuture[0];
+            const cur = recordedSteps.length > 0 ? recordedSteps : result.steps;
+            setBoardHistoryPast((p) => [
+              ...p,
+              { id: `${Date.now()}`, label: nxt.label, timestamp: new Date().toISOString(), steps: cur },
+            ]);
+            setBoardHistoryFuture((f) => f.slice(1));
+            setRecordedSteps(nxt.steps);
+            setResult((r) => (r ? { ...r, steps: nxt.steps } : r));
+            setDirty(true);
+          }}
+          onSelectUnitIds={(ids, primary) => {
+            setSelectedFinderUnitIds(ids);
+            if (primary) {
+              setSelectedSeqUnitId(primary);
+              const u = result.tree.children.find((c) => c.id === primary);
+              if (u) setSelectedId(makeStepPartForUnit(u).leaf_ids[0] ?? null);
+            }
+          }}
+          onClose={() => setShowStepBoard(false)}
+        />
+      )}
+
+      {saveModalMode && result && (
+        <SaveProjectModal
+          mode={saveModalMode}
+          defaultName={asmprojPath ? asmprojName : result.assembly_name}
+          defaultDir={defaultProjectsDir}
+          defaultEmbed={result.settings.embed_step_default ?? true}
+          onConfirm={async ({ name, targetPath, embedStep, description }) => {
+            await saveAsmprojFile({
+              mode: saveModalMode,
+              name,
+              targetPath,
+              embedStep,
+              description,
+            });
+            setSaveModalMode(null);
+          }}
+          onClose={() => setSaveModalMode(null)}
+        />
+      )}
+
+      {showNewFromStep && (
+        <NewFromStepModal
+          defaultDir={defaultProjectsDir}
+          onCreated={(data) => {
+            if (data.result) {
+              setResult(data.result);
+              setRecordedSteps(data.result.recorded_sequence?.steps ?? []);
+              setAsmprojPath(data.file_path);
+              setAsmprojId(data.manifest.project_id);
+              setAsmprojName(data.manifest.name);
+              setAsmprojCreatedAt(data.manifest.created_at);
+              setAsmprojSaveCount(data.manifest.save_count);
+              setAsmprojEmbedStep(data.manifest.source_model.embed_mode === 'embedded');
+              setDirty(false);
+              setShowDashboard(false);
+              setShowNewFromStep(false);
+              refreshRecentAndRecovery();
+            }
+          }}
+          onClose={() => setShowNewFromStep(false)}
+        />
+      )}
+
+      {showOpenModal && (
+        <OpenProjectModal
+          recentProjects={recentProjects}
+          onOpenPath={(p, ro) => openAsmprojPath(p, { readOnly: ro })}
+          onImportBundle={async (file) => {
+            const fd = new FormData();
+            fd.append('file', file);
+            const r = await fetch('/api/asmproj/import-bundle', { method: 'POST', body: fd });
+            if (r.ok) {
+              const data = await r.json();
+              if (data.result) {
+                setResult(data.result);
+                setRecordedSteps(data.result.recorded_sequence?.steps ?? []);
+                setAsmprojPath(data.file_path);
+                setAsmprojId(data.manifest.project_id);
+                setAsmprojName(data.manifest.name);
+                setDirty(false);
+                setShowOpenModal(false);
+                setShowDashboard(false);
+                refreshRecentAndRecovery();
+              }
+            }
+          }}
+          onRemoveFromList={async (pid) => {
+            await fetch(`/api/projects/${encodeURIComponent(pid)}/remove-from-list`, {
+              method: 'POST',
+            });
+            refreshRecentAndRecovery();
+          }}
+          onClose={() => setShowOpenModal(false)}
+        />
+      )}
+
+      {pendingAction && (
+        <UnsavedPromptModal
+          projectName={asmprojPath ? asmprojName : result?.assembly_name ?? 'Untitled'}
+          onSave={async () => {
+            if (asmprojPath && !asmprojReadOnly) await saveProject();
+            else setSaveModalMode('save_as');
+            const act = pendingAction;
+            setPendingAction(null);
+            act();
+          }}
+          onDontSave={() => {
+            const act = pendingAction;
+            setPendingAction(null);
+            act();
+          }}
+          onCancel={() => setPendingAction(null)}
+        />
+      )}
+
+      {relinkPrompt && (
+        <RelinkStepModal
+          expectedFilename={relinkPrompt.expectedFilename}
+          hashMismatch={relinkPrompt.hashMismatch}
+          onRelink={(path, treatAsUpdated) =>
+            openAsmprojPath(relinkPrompt.filePath, {
+              relinkStepPath: path,
+              treatAsUpdated,
+            })
+          }
+          onClose={() => setRelinkPrompt(null)}
+        />
       )}
     </div>
   );

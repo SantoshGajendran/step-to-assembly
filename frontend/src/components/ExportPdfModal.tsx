@@ -31,14 +31,28 @@ interface Estimate3D {
 export const ExportPdfModal: React.FC<{
   result: ImportResult;
   activeStep: AssemblyStep | null;
+  projectId?: string | null;
+  initialMode?: 'static' | '3d';
+  initialScope?: 'all' | 'step' | 'selected' | 'range';
   dirty?: boolean;
   onBeforeExport?: () => Promise<void>;
   onClose: () => void;
-}> = ({ result, activeStep, dirty, onBeforeExport, onClose }) => {
-  const [mode, setMode] = useState<'static' | '3d'>('3d');
+}> = ({
+  result,
+  activeStep,
+  projectId,
+  initialMode = 'static',
+  initialScope,
+  dirty,
+  onBeforeExport,
+  onClose,
+}) => {
+  const [mode, setMode] = useState<'static' | '3d'>(initialMode);
 
-  // Shared folder & job state
-  const [outputDir, setOutputDir] = useState('output');
+  // Shared folder & job state (remember last output folder)
+  const [outputDir, setOutputDir] = useState(
+    () => localStorage.getItem('step2asm_last_export_dir') || 'output'
+  );
   const [exportJob, setExportJob] = useState<JobStatus | null>(null);
   const [exportedPath, setExportedPath] = useState<string | null>(null);
 
@@ -46,11 +60,37 @@ export const ExportPdfModal: React.FC<{
   const [sequenceSource, setSequenceSource] = useState<'automatic' | 'recorded'>(
     hasRecorded ? 'recorded' : 'automatic'
   );
+  const activeList =
+    sequenceSource === 'recorded' && hasRecorded
+      ? result.recorded_sequence!.steps
+      : result.steps;
 
   // 1. Assembly instruction PDF (static) state
-  const [scope, setScope] = useState<'all' | 'step' | 'range'>('all');
+  const [scope, setScope] = useState<'all' | 'step' | 'selected' | 'range'>(
+    initialScope ?? (activeStep ? 'step' : 'all')
+  );
+  const [selectedStepIds, setSelectedStepIds] = useState<Set<string>>(() =>
+    new Set(activeStep?.step_id ? [activeStep.step_id] : [])
+  );
+  const [separateFiles, setSeparateFiles] = useState(false);
+  const [collisionMode, setCollisionMode] = useState<'ask' | 'revision' | 'overwrite'>('revision');
+  const [collisionPromptPath, setCollisionPromptPath] = useState<string | null>(null);
+  const [exportPng, setExportPng] = useState(false);
+  const [exportSvg, setExportSvg] = useState(false);
+  const [exportCsv, setExportCsv] = useState(false);
   const [pageRange, setPageRange] = useState('1-5');
   const [staticFilename, setStaticFilename] = useState(`${result.assembly_name}_Assembly_Steps.pdf`);
+
+  // Live preview state
+  const [previewData, setPreviewData] = useState<{
+    png_base64: string;
+    suggested_filename: string;
+    warnings: string[];
+    sheet_label: string;
+    settings_snapshot: Record<string, unknown>;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   // 2. Interactive 3D PDF state
   const [scope3d, setScope3d] = useState<'whole' | 'step' | 'all_steps'>('all_steps');
@@ -61,6 +101,11 @@ export const ExportPdfModal: React.FC<{
   const [estimate, setEstimate] = useState<Estimate3D | null>(null);
 
   useEffect(() => {
+    localStorage.setItem('step2asm_last_export_dir', outputDir);
+  }, [outputDir]);
+
+  useEffect(() => {
+    if (localStorage.getItem('step2asm_last_export_dir')) return;
     fetch('/api/health')
       .then((r) => r.json())
       .then((d) => {
@@ -68,6 +113,49 @@ export const ExportPdfModal: React.FC<{
       })
       .catch(() => {});
   }, []);
+
+  const previewStepId =
+    scope === 'step'
+      ? activeStep?.step_id
+      : scope === 'selected'
+      ? Array.from(selectedStepIds)[0]
+      : activeStep?.step_id ?? activeList[0]?.step_id;
+
+  useEffect(() => {
+    if (mode !== 'static' || !previewStepId) return;
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    fetch(`/api/export/${result.file_hash}/step-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        step_id: previewStepId,
+        sequence_source: sequenceSource,
+        lock_camera: result.settings.lock_camera,
+      }),
+    })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await r.text());
+        return r.json();
+      })
+      .then((d) => {
+        if (cancelled) return;
+        setPreviewData(d);
+        if (scope === 'step' && d.suggested_filename) {
+          setStaticFilename(d.suggested_filename);
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) setPreviewError(String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, previewStepId, sequenceSource, scope, result.file_hash, result.settings.lock_camera]);
 
   useEffect(() => {
     if (mode !== '3d') return;
@@ -87,32 +175,60 @@ export const ExportPdfModal: React.FC<{
       if (jd.status === 'done') {
         const sep = outputDir.includes('\\') ? '\\' : '/';
         const fname = mode === '3d' ? filename3d : staticFilename;
-        setExportedPath(`${outputDir.replace(/[\\/]+$/, '')}${sep}${fname}`);
+        setExportedPath(
+          jd.export_info?.pdf_path || `${outputDir.replace(/[\\/]+$/, '')}${sep}${fname}`
+        );
         break;
       }
-      if (jd.status === 'error') break;
+      if (jd.status === 'error' || jd.status === 'cancelled') break;
       await new Promise((r) => setTimeout(r, 300));
     }
   };
 
-  const startStaticExport = async () => {
+  const runStepsExport = async (overrideCollision?: 'overwrite' | 'revision') => {
     if (dirty && onBeforeExport) await onBeforeExport();
+    setCollisionPromptPath(null);
+    const effCollision = overrideCollision ?? collisionMode;
+    if (effCollision === 'ask' && !separateFiles) {
+      const chk = await fetch(
+        `/api/export/${result.file_hash}/check-collision?output_dir=${encodeURIComponent(
+          outputDir
+        )}&filename=${encodeURIComponent(staticFilename)}`
+      );
+      if (chk.ok) {
+        const d = await chk.json();
+        if (d.exists) {
+          setCollisionPromptPath(d.path);
+          return;
+        }
+      }
+    }
+
     const payload: Record<string, unknown> = {
       output_dir: outputDir,
       filename: staticFilename,
       lock_camera: result.settings.lock_camera,
       sequence_source: sequenceSource,
+      separate_files: separateFiles,
+      collision_mode: effCollision === 'ask' ? 'revision' : effCollision,
+      export_png: exportPng,
+      export_svg: exportSvg,
+      export_csv: exportCsv,
+      project_id: projectId ?? null,
     };
-    if (scope === 'step' && activeStep) payload.step_number = activeStep.step_number;
+    if (scope === 'step' && activeStep?.step_id) payload.step_id = activeStep.step_id;
+    else if (scope === 'selected') payload.step_ids = Array.from(selectedStepIds);
     else if (scope === 'range') payload.page_range = pageRange;
 
-    const res = await fetch(`/api/export/${result.file_hash}/pdf-job`, {
+    const res = await fetch(`/api/export/${result.file_hash}/steps-job`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     await pollExportJob(await res.json());
   };
+
+  const startStaticExport = () => runStepsExport();
 
   const start3dExport = async () => {
     if (dirty && onBeforeExport) await onBeforeExport();
@@ -157,11 +273,15 @@ export const ExportPdfModal: React.FC<{
     link.click();
   };
 
-  const isRunning = exportJob && exportJob.status !== 'done' && exportJob.status !== 'error';
+  const isRunning =
+    exportJob &&
+    exportJob.status !== 'done' &&
+    exportJob.status !== 'error' &&
+    exportJob.status !== 'cancelled';
 
   return (
     <div className="fixed inset-0 bg-black/45 flex items-center justify-center z-50">
-      <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-[520px] p-5 text-xs space-y-3.5">
+      <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-[860px] max-w-[96vw] max-h-[92vh] overflow-y-auto p-5 text-xs space-y-3.5">
         <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
           <span className="font-bold text-sm text-[#0B2A4A]">Export PDF &amp; 3D View</span>
           <button onClick={onClose} className="p-1 rounded hover:bg-slate-100">
@@ -240,34 +360,168 @@ export const ExportPdfModal: React.FC<{
         </div>
 
         {mode === 'static' ? (
-          <div className="space-y-2.5">
-            <div>
-              <div className="font-semibold text-slate-700 mb-1">Sheet Scope</div>
-              <div className="flex gap-2">
-                {(['all', 'step', 'range'] as const).map((sc) => (
-                  <button
-                    key={sc}
-                    onClick={() => setScope(sc)}
-                    disabled={sc === 'step' && !activeStep}
-                    className={`flex-1 py-1.5 rounded border font-semibold disabled:opacity-40 ${
-                      scope === sc ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]' : 'bg-white border-slate-300'
-                    }`}
-                  >
-                    {sc === 'all' ? 'All Sheets' : sc === 'step' ? 'Current Step' : 'Page Range'}
-                  </button>
-                ))}
+          activeList.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-600 bg-slate-50 border border-dashed border-slate-300 rounded-lg">
+              No steps in sequence. <strong>Create a step first</strong> before exporting a step sheet.
+            </div>
+          ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="space-y-2.5">
+              <div>
+                <div className="font-semibold text-slate-700 mb-1">Sheet Scope</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      ['step', 'This Step'],
+                      ['selected', 'Selected Steps'],
+                      ['range', 'Page Range'],
+                      ['all', 'All Steps'],
+                    ] as const
+                  ).map(([sc, lbl]) => (
+                    <button
+                      key={sc}
+                      onClick={() => setScope(sc)}
+                      disabled={sc === 'step' && !activeStep}
+                      className={`py-1.5 px-2 rounded border font-semibold disabled:opacity-40 ${
+                        scope === sc
+                          ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]'
+                          : 'bg-white border-slate-300'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                {scope === 'range' && (
+                  <input
+                    type="text"
+                    value={pageRange}
+                    onChange={(e) => setPageRange(e.target.value)}
+                    placeholder="e.g. 1-5, 19"
+                    className="mt-2 w-full px-2.5 py-1.5 border border-slate-300 rounded"
+                  />
+                )}
+                {scope === 'selected' && (
+                  <div className="mt-2 max-h-28 overflow-y-auto border border-slate-200 rounded p-1.5 space-y-0.5 bg-slate-50">
+                    {activeList.map((st, i) => {
+                      const sid = st.step_id ?? String(i);
+                      return (
+                        <label key={sid} className="flex items-center gap-1.5 text-[11px]">
+                          <input
+                            type="checkbox"
+                            checked={selectedStepIds.has(sid)}
+                            onChange={(e) => {
+                              const next = new Set(selectedStepIds);
+                              if (e.target.checked) next.add(sid);
+                              else next.delete(sid);
+                              setSelectedStepIds(next);
+                            }}
+                          />
+                          <span className="truncate">
+                            S{i + 1}: {st.title}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-              {scope === 'range' && (
-                <input
-                  type="text"
-                  value={pageRange}
-                  onChange={(e) => setPageRange(e.target.value)}
-                  placeholder="e.g. 1-5, 19"
-                  className="mt-2 w-full px-2.5 py-1.5 border border-slate-300 rounded"
-                />
+
+              {(scope === 'all' || scope === 'selected') && (
+                <label className="flex items-center justify-between text-[11px] bg-slate-50 p-2 rounded border border-slate-200">
+                  <span>Output mode</span>
+                  <select
+                    value={separateFiles ? 'separate' : 'combined'}
+                    onChange={(e) => setSeparateFiles(e.target.value === 'separate')}
+                    className="px-2 py-0.5 border border-slate-300 rounded bg-white"
+                  >
+                    <option value="combined">One combined PDF</option>
+                    <option value="separate">Separate PDF per step</option>
+                  </select>
+                </label>
+              )}
+
+              <label className="flex items-center justify-between text-[11px] bg-slate-50 p-2 rounded border border-slate-200">
+                <span>If file exists</span>
+                <select
+                  value={collisionMode}
+                  onChange={(e) =>
+                    setCollisionMode(e.target.value as 'ask' | 'revision' | 'overwrite')
+                  }
+                  className="px-2 py-0.5 border border-slate-300 rounded bg-white"
+                >
+                  <option value="revision">Add revision suffix (_rev2)</option>
+                  <option value="ask">Ask before overwriting</option>
+                  <option value="overwrite">Overwrite existing</option>
+                </select>
+              </label>
+
+              <div>
+                <div className="font-semibold text-slate-700 mb-1">Optional extras</div>
+                <div className="flex gap-3 text-[11px]">
+                  <label className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={exportPng}
+                      onChange={(e) => setExportPng(e.target.checked)}
+                    />
+                    PNG
+                  </label>
+                  <label className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={exportSvg}
+                      onChange={(e) => setExportSvg(e.target.checked)}
+                    />
+                    SVG
+                  </label>
+                  <label className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={exportCsv}
+                      onChange={(e) => setExportCsv(e.target.checked)}
+                    />
+                    Step BOM CSV
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Preview Pane */}
+            <div className="border border-slate-200 rounded-lg p-2.5 bg-slate-50 flex flex-col">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="font-bold text-[#0B2A4A]">Sheet Preview</span>
+                {previewData?.sheet_label && (
+                  <span className="text-[10px] font-semibold text-slate-500">
+                    Sheet {previewData.sheet_label}
+                  </span>
+                )}
+              </div>
+              <div className="flex-1 min-h-[210px] bg-white border border-slate-200 rounded flex items-center justify-center overflow-hidden">
+                {previewLoading ? (
+                  <span className="text-slate-400">Rendering preview...</span>
+                ) : previewError ? (
+                  <span className="text-red-600 p-2 text-[11px]">{previewError}</span>
+                ) : previewData?.png_base64 ? (
+                  <img
+                    src={`data:image/png;base64,${previewData.png_base64}`}
+                    alt="Sheet preview"
+                    className="max-w-full max-h-[240px] object-contain"
+                  />
+                ) : (
+                  <span className="text-slate-400">Select a step to preview</span>
+                )}
+              </div>
+              {previewData && previewData.warnings.length > 0 && (
+                <div className="mt-1.5 text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-1.5">
+                  {previewData.warnings.map((w, i) => (
+                    <div key={i}>⚠ {w}</div>
+                  ))}
+                </div>
               )}
             </div>
           </div>
+          )
         ) : (
           <div className="space-y-2.5">
             <div>
@@ -396,6 +650,33 @@ export const ExportPdfModal: React.FC<{
           </div>
         </div>
 
+        {/* Collision prompt */}
+        {collisionPromptPath && (
+          <div className="p-2.5 rounded bg-amber-50 border border-amber-300 text-amber-900 space-y-2">
+            <div className="font-semibold">File already exists: {collisionPromptPath}</div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => runStepsExport('revision')}
+                className="px-2.5 py-1 rounded bg-[#0B2A4A] text-white font-semibold"
+              >
+                Save as revision (_rev)
+              </button>
+              <button
+                onClick={() => runStepsExport('overwrite')}
+                className="px-2.5 py-1 rounded border border-amber-500 bg-white font-semibold"
+              >
+                Overwrite
+              </button>
+              <button
+                onClick={() => setCollisionPromptPath(null)}
+                className="px-2.5 py-1 rounded border border-slate-300 bg-white"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Progress Bar */}
         {exportJob && (
           <div className="p-2.5 rounded bg-slate-50 border border-slate-200 space-y-1.5">
@@ -427,6 +708,11 @@ export const ExportPdfModal: React.FC<{
               <span className="font-bold text-emerald-800 flex items-center gap-1.5">
                 <CheckCircle2 size={14} />
                 Export complete
+                {exportJob.export_info?.elapsed_ms !== undefined && (
+                  <span className="text-[10px] font-normal text-emerald-700">
+                    ({(exportJob.export_info.elapsed_ms / 1000).toFixed(2)}s)
+                  </span>
+                )}
               </span>
               <div className="flex gap-1.5">
                 <button
@@ -441,10 +727,28 @@ export const ExportPdfModal: React.FC<{
                   className="px-2.5 py-1 rounded bg-white border border-emerald-300 text-emerald-900 font-semibold flex items-center gap-1 hover:bg-emerald-100"
                 >
                   <FolderOpen size={12} />
-                  Open folder
+                  Show in folder
                 </button>
               </div>
             </div>
+            {exportJob.export_info?.step_results && exportJob.export_info.step_results.length > 0 && (
+              <div className="max-h-24 overflow-y-auto space-y-0.5 border-t border-emerald-200 pt-1.5 text-[10px]">
+                {exportJob.export_info.step_results.map((sr) => (
+                  <div key={sr.step_id} className="flex items-center justify-between gap-2">
+                    <span className="truncate">{sr.title}</span>
+                    <span
+                      className={
+                        sr.status === 'ok'
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-red-600 font-semibold'
+                      }
+                    >
+                      {sr.status === 'ok' ? (sr.cached ? 'Cached' : 'OK') : `Error: ${sr.error}`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
             {mode === '3d' && (
               <div className="text-[11px] text-emerald-900">
                 Viewer support: <strong>Adobe Acrobat / Reader</strong> renders interactive 3D rotation &amp; step

@@ -1,0 +1,3845 @@
+{
+  "file_hash": "58030356338f8632",
+  "filename": "MD3400-1-V2.STEP",
+  "steps": [
+    {
+      "step_id": "e5aad4bd-bae2-4578-a8bf-7b3d96f4b8c6",
+      "step_number": 1,
+      "title": "X2 Verified Step",
+      "notes": "Verify X2 single step PDF export.",
+      "bom": [
+        {
+          "part_no": "FR1359",
+          "qty": 1,
+          "step_name": "FR1359",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PN1376",
+          "qty": 1,
+          "step_name": "PN1376",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "APN1225",
+          "qty": 1,
+          "step_name": "APN1225_default",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "BF2007",
+          "qty": 1,
+          "step_name": "BF2007_BF2007",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_2",
+          "leaf_ids": [
+            "node_2"
+          ],
+          "part_no": "FR1359",
+          "step_name": "FR1359",
+          "instance_path": "MD3400-1-V2/FR1359#0",
+          "node_type": "part",
+          "center": [
+            5.4,
+            15.56,
+            5.4
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_8",
+          "leaf_ids": [
+            "node_8"
+          ],
+          "part_no": "PN1376",
+          "step_name": "PN1376",
+          "instance_path": "MD3400-1-V2/PN1376#0",
+          "node_type": "part",
+          "center": [
+            6.35,
+            31.69,
+            6.35
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_3",
+          "leaf_ids": [
+            "node_4"
+          ],
+          "part_no": "APN1225",
+          "step_name": "APN1225_default",
+          "instance_path": "MD3400-1-V2/APN1225#0",
+          "node_type": "subassembly",
+          "center": [
+            11.27,
+            223.75,
+            -213.2
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_31",
+          "leaf_ids": [
+            "node_31"
+          ],
+          "part_no": "BF2007",
+          "step_name": "BF2007_BF2007",
+          "instance_path": "MD3400-1-V2/BF2007#0",
+          "node_type": "part",
+          "center": [
+            11.27,
+            238.59,
+            -229.08
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "transparent",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A4",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "standalone"
+      }
+    },
+    {
+      "step_id": "72ebe255-15de-4829-9a1f-a22ee6930b64",
+      "step_number": 2,
+      "title": "X2 Verified Step",
+      "notes": "Verify X2 single step PDF export.",
+      "bom": [
+        {
+          "part_no": "RL4469",
+          "qty": 3,
+          "step_name": "RL4469_default",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4485",
+          "qty": 1,
+          "step_name": "RL4485",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4486",
+          "qty": 2,
+          "step_name": "RL4486",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4488",
+          "qty": 1,
+          "step_name": "RL4488_RL4488",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL1947-2",
+          "qty": 1,
+          "step_name": "RL1947_RL1947-2",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_11",
+          "leaf_ids": [
+            "node_11"
+          ],
+          "part_no": "RL4469",
+          "step_name": "RL4469_default",
+          "instance_path": "MD3400-1-V2/RL4469#0",
+          "node_type": "part",
+          "center": [
+            11.27,
+            17.65,
+            -46.83
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_13",
+          "leaf_ids": [
+            "node_13"
+          ],
+          "part_no": "RL4469",
+          "step_name": "RL4469_default",
+          "instance_path": "MD3400-1-V2/RL4469#2",
+          "node_type": "part",
+          "center": [
+            11.27,
+            17.65,
+            211.93
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_12",
+          "leaf_ids": [
+            "node_12"
+          ],
+          "part_no": "RL4469",
+          "step_name": "RL4469_default",
+          "instance_path": "MD3400-1-V2/RL4469#1",
+          "node_type": "part",
+          "center": [
+            11.27,
+            17.65,
+            -326.23
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_43",
+          "leaf_ids": [
+            "node_43"
+          ],
+          "part_no": "RL4485",
+          "step_name": "RL4485",
+          "instance_path": "MD3400-1-V2/RL4485#0",
+          "node_type": "part",
+          "center": [
+            0.0,
+            44.45,
+            264.85
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_45",
+          "leaf_ids": [
+            "node_45"
+          ],
+          "part_no": "RL4486",
+          "step_name": "RL4486",
+          "instance_path": "MD3400-1-V2/RL4486#1",
+          "node_type": "part",
+          "center": [
+            -626.69,
+            47.62,
+            324.26
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_44",
+          "leaf_ids": [
+            "node_44"
+          ],
+          "part_no": "RL4486",
+          "step_name": "RL4486",
+          "instance_path": "MD3400-1-V2/RL4486#0",
+          "node_type": "part",
+          "center": [
+            626.69,
+            47.62,
+            324.26
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_46",
+          "leaf_ids": [
+            "node_46"
+          ],
+          "part_no": "RL4488",
+          "step_name": "RL4488_RL4488",
+          "instance_path": "MD3400-1-V2/RL4488#0",
+          "node_type": "part",
+          "center": [
+            11.27,
+            112.8,
+            -213.2
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_143",
+          "leaf_ids": [
+            "node_143"
+          ],
+          "part_no": "RL1947-2",
+          "step_name": "RL1947_RL1947-2",
+          "instance_path": "MD3400-1-V2/RL1947-2#1",
+          "node_type": "part",
+          "center": [
+            34.92,
+            251.61,
+            -113.09
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "transparent",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A4",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "standalone"
+      }
+    },
+    {
+      "step_id": "67f6bbfb-2d07-4664-9635-9a8c757d9a39",
+      "step_number": 3,
+      "title": "Step 3 - Uprights and cross rails",
+      "notes": "PRELIMINARY: Position vertical posts and cross rails; check plumb and square.",
+      "bom": [
+        {
+          "part_no": "RL1947-2",
+          "qty": 2,
+          "step_name": "RL1947_RL1947-2",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4493",
+          "qty": 1,
+          "step_name": "RL4493",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "ARL1761",
+          "qty": 1,
+          "step_name": "ARL1761",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4483-1",
+          "qty": 1,
+          "step_name": "RL4483_RL4483-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4677",
+          "qty": 1,
+          "step_name": "RL4677_RL4677",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4676",
+          "qty": 1,
+          "step_name": "RL4676_RL4676",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4678-1",
+          "qty": 1,
+          "step_name": "RL4678_RL4678-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_144",
+          "leaf_ids": [
+            "node_144"
+          ],
+          "part_no": "RL1947-2",
+          "step_name": "RL1947_RL1947-2",
+          "instance_path": "MD3400-1-V2/RL1947-2#2",
+          "node_type": "part",
+          "center": [
+            -519.11,
+            251.61,
+            -113.09
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_93",
+          "leaf_ids": [
+            "node_93"
+          ],
+          "part_no": "RL1947-2",
+          "step_name": "RL1947_RL1947-2",
+          "instance_path": "MD3400-1-V2/RL1947-2#0",
+          "node_type": "part",
+          "center": [
+            601.66,
+            251.61,
+            -113.09
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_47",
+          "leaf_ids": [
+            "node_47"
+          ],
+          "part_no": "RL4493",
+          "step_name": "RL4493",
+          "instance_path": "MD3400-1-V2/RL4493#0",
+          "node_type": "part",
+          "center": [
+            0.0,
+            492.95,
+            264.85
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_26",
+          "leaf_ids": [
+            "node_27",
+            "node_28"
+          ],
+          "part_no": "ARL1761",
+          "step_name": "ARL1761",
+          "instance_path": "MD3400-1-V2/ARL1761#0",
+          "node_type": "subassembly",
+          "center": [
+            0.0,
+            541.02,
+            342.94
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_41",
+          "leaf_ids": [
+            "node_41"
+          ],
+          "part_no": "RL4483-1",
+          "step_name": "RL4483_RL4483-1",
+          "instance_path": "MD3400-1-V2/RL4483-1#0",
+          "node_type": "part",
+          "center": [
+            0.01,
+            712.3,
+            419.73
+          ],
+          "remove_dir": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_49",
+          "leaf_ids": [
+            "node_49"
+          ],
+          "part_no": "RL4677",
+          "step_name": "RL4677_RL4677",
+          "instance_path": "MD3400-1-V2/RL4677#0",
+          "node_type": "part",
+          "center": [
+            -522.32,
+            797.52,
+            -207.79
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_48",
+          "leaf_ids": [
+            "node_48"
+          ],
+          "part_no": "RL4676",
+          "step_name": "RL4676_RL4676",
+          "instance_path": "MD3400-1-V2/RL4676#0",
+          "node_type": "part",
+          "center": [
+            648.53,
+            797.52,
+            -207.79
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_60",
+          "leaf_ids": [
+            "node_60"
+          ],
+          "part_no": "RL4678-1",
+          "step_name": "RL4678_RL4678-1",
+          "instance_path": "MD3400-1-V2/RL4678-1#0",
+          "node_type": "part",
+          "center": [
+            -523.08,
+            837.1,
+            -184.75
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "e692ad95-0360-4c6c-9ba8-5062d7312b23",
+      "step_number": 4,
+      "title": "Step 4 - Uprights and cross rails",
+      "notes": "PRELIMINARY: Position vertical posts and cross rails; check plumb and square.",
+      "bom": [
+        {
+          "part_no": "RL4678-1",
+          "qty": 1,
+          "step_name": "RL4678_RL4678-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4473-1",
+          "qty": 1,
+          "step_name": "RL4473_RL4473-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4487-2",
+          "qty": 1,
+          "step_name": "RL4487_RL4487-2",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4487-1",
+          "qty": 1,
+          "step_name": "RL4487_RL4487-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4483-2",
+          "qty": 1,
+          "step_name": "RL4483_RL4483-2",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4490-1",
+          "qty": 2,
+          "step_name": "RL4490_RL4490-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "ARL1772-1",
+          "qty": 1,
+          "step_name": "ARL1772_ARL1772-1",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_61",
+          "leaf_ids": [
+            "node_61"
+          ],
+          "part_no": "RL4678-1",
+          "step_name": "RL4678_RL4678-1",
+          "instance_path": "MD3400-1-V2/RL4678-1#1",
+          "node_type": "part",
+          "center": [
+            658.02,
+            837.1,
+            -184.75
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_40",
+          "leaf_ids": [
+            "node_40"
+          ],
+          "part_no": "RL4473-1",
+          "step_name": "RL4473_RL4473-1",
+          "instance_path": "MD3400-1-V2/RL4473-1#0",
+          "node_type": "part",
+          "center": [
+            0.0,
+            936.62,
+            342.94
+          ],
+          "remove_dir": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_57",
+          "leaf_ids": [
+            "node_57"
+          ],
+          "part_no": "RL4487-2",
+          "step_name": "RL4487_RL4487-2",
+          "instance_path": "MD3400-1-V2/RL4487-2#0",
+          "node_type": "part",
+          "center": [
+            304.25,
+            956.04,
+            354.01
+          ],
+          "remove_dir": [
+            0.7071,
+            0.0,
+            0.7071
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_56",
+          "leaf_ids": [
+            "node_56"
+          ],
+          "part_no": "RL4487-1",
+          "step_name": "RL4487_RL4487-1",
+          "instance_path": "MD3400-1-V2/RL4487-1#0",
+          "node_type": "part",
+          "center": [
+            -371.07,
+            956.04,
+            397.35
+          ],
+          "remove_dir": [
+            -0.7071,
+            0.0,
+            0.7071
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_42",
+          "leaf_ids": [
+            "node_42"
+          ],
+          "part_no": "RL4483-2",
+          "step_name": "RL4483_RL4483-2",
+          "instance_path": "MD3400-1-V2/RL4483-2#0",
+          "node_type": "part",
+          "center": [
+            61.91,
+            965.2,
+            -403.7
+          ],
+          "remove_dir": [
+            0.0,
+            0.0,
+            -1.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_81",
+          "leaf_ids": [
+            "node_81"
+          ],
+          "part_no": "RL4490-1",
+          "step_name": "RL4490_RL4490-1",
+          "instance_path": "MD3400-1-V2/RL4490-1#1",
+          "node_type": "part",
+          "center": [
+            -723.11,
+            965.2,
+            352.9
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_80",
+          "leaf_ids": [
+            "node_80"
+          ],
+          "part_no": "RL4490-1",
+          "step_name": "RL4490_RL4490-1",
+          "instance_path": "MD3400-1-V2/RL4490-1#0",
+          "node_type": "part",
+          "center": [
+            -723.11,
+            965.2,
+            -352.9
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_29",
+          "leaf_ids": [
+            "node_30"
+          ],
+          "part_no": "ARL1772-1",
+          "step_name": "ARL1772_ARL1772-1",
+          "instance_path": "MD3400-1-V2/ARL1772-1#0",
+          "node_type": "subassembly",
+          "center": [
+            -1.71,
+            1420.49,
+            -71.95
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "82f1c768-9982-4e1b-aefa-aebc67e8672a",
+      "step_number": 5,
+      "title": "Step 5 - Top frame and roof panels",
+      "notes": "PRELIMINARY: Install upper perimeter rails and top panels. Square cabinet before tightening.",
+      "bom": [
+        {
+          "part_no": "RL4490-2",
+          "qty": 1,
+          "step_name": "RL4490_RL4490-2",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4483-3",
+          "qty": 1,
+          "step_name": "RL4483_RL4483-3",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4470",
+          "qty": 2,
+          "step_name": "RL4470",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4517-1",
+          "qty": 2,
+          "step_name": "RL4517_RL4517-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL4518",
+          "qty": 2,
+          "step_name": "RL4518",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_82",
+          "leaf_ids": [
+            "node_82"
+          ],
+          "part_no": "RL4490-2",
+          "step_name": "RL4490_RL4490-2",
+          "instance_path": "MD3400-1-V2/RL4490-2#0",
+          "node_type": "part",
+          "center": [
+            -722.53,
+            1435.1,
+            0.28
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_16",
+          "leaf_ids": [
+            "node_16"
+          ],
+          "part_no": "RL4483-3",
+          "step_name": "RL4483_RL4483-3",
+          "instance_path": "MD3400-1-V2/RL4483-3#0",
+          "node_type": "part",
+          "center": [
+            0.01,
+            1670.14,
+            419.73
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_15",
+          "leaf_ids": [
+            "node_15"
+          ],
+          "part_no": "RL4470",
+          "step_name": "RL4470",
+          "instance_path": "MD3400-1-V2/RL4470#1",
+          "node_type": "part",
+          "center": [
+            -495.3,
+            1912.75,
+            0.0
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_14",
+          "leaf_ids": [
+            "node_14"
+          ],
+          "part_no": "RL4470",
+          "step_name": "RL4470",
+          "instance_path": "MD3400-1-V2/RL4470#0",
+          "node_type": "part",
+          "center": [
+            495.3,
+            1912.75,
+            0.0
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_76",
+          "leaf_ids": [
+            "node_76"
+          ],
+          "part_no": "RL4517-1",
+          "step_name": "RL4517_RL4517-1",
+          "instance_path": "MD3400-1-V2/RL4517-1#0",
+          "node_type": "part",
+          "center": [
+            0.0,
+            1943.1,
+            404.02
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_77",
+          "leaf_ids": [
+            "node_77"
+          ],
+          "part_no": "RL4517-1",
+          "step_name": "RL4517_RL4517-1",
+          "instance_path": "MD3400-1-V2/RL4517-1#1",
+          "node_type": "part",
+          "center": [
+            0.0,
+            1943.1,
+            -404.02
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_79",
+          "leaf_ids": [
+            "node_79"
+          ],
+          "part_no": "RL4518",
+          "step_name": "RL4518",
+          "instance_path": "MD3400-1-V2/RL4518#1",
+          "node_type": "part",
+          "center": [
+            -704.06,
+            1943.1,
+            0.0
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_78",
+          "leaf_ids": [
+            "node_78"
+          ],
+          "part_no": "RL4518",
+          "step_name": "RL4518",
+          "instance_path": "MD3400-1-V2/RL4518#0",
+          "node_type": "part",
+          "center": [
+            704.06,
+            1943.1,
+            0.0
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "03f9daee-74b5-4833-af4b-98d09906f674",
+      "step_number": 6,
+      "title": "Step 6 - Internal baffles and brackets",
+      "notes": "PRELIMINARY: Install internal baffles, brackets and mounting plates.",
+      "bom": [
+        {
+          "part_no": "V01-1063",
+          "qty": 1,
+          "step_name": "V01-1063_Short connections",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "ACP1249-1",
+          "qty": 1,
+          "step_name": "ACP1249_ACP1249-1",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "ACP1251-1",
+          "qty": 1,
+          "step_name": "ACP1251_ACP1251-1",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "ACP1250-1",
+          "qty": 1,
+          "step_name": "ACP1250_ACP1250-1",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "CP1954-1",
+          "qty": 1,
+          "step_name": "CP1954_CP1954-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "BX1329-2",
+          "qty": 1,
+          "step_name": "BX1329_BX1329-2",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "BF2460-3",
+          "qty": 1,
+          "step_name": "BF2460_BF2460-3",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "BF2459-1",
+          "qty": 1,
+          "step_name": "BF2459_BF2459-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_83",
+          "leaf_ids": [
+            "node_83"
+          ],
+          "part_no": "V01-1063",
+          "step_name": "V01-1063_Short connections",
+          "instance_path": "MD3400-1-V2/V01-1063#0",
+          "node_type": "part",
+          "center": [
+            67.47,
+            787.32,
+            -57.21
+          ],
+          "remove_dir": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_17",
+          "leaf_ids": [
+            "node_18"
+          ],
+          "part_no": "ACP1249-1",
+          "step_name": "ACP1249_ACP1249-1",
+          "instance_path": "MD3400-1-V2/ACP1249-1#0",
+          "node_type": "subassembly",
+          "center": [
+            -601.82,
+            965.2,
+            -370.36
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_21",
+          "leaf_ids": [
+            "node_22"
+          ],
+          "part_no": "ACP1251-1",
+          "step_name": "ACP1251_ACP1251-1",
+          "instance_path": "MD3400-1-V2/ACP1251-1#0",
+          "node_type": "subassembly",
+          "center": [
+            667.23,
+            965.2,
+            -370.36
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_19",
+          "leaf_ids": [
+            "node_20"
+          ],
+          "part_no": "ACP1250-1",
+          "step_name": "ACP1250_ACP1250-1",
+          "instance_path": "MD3400-1-V2/ACP1250-1#0",
+          "node_type": "subassembly",
+          "center": [
+            -686.91,
+            965.2,
+            376.71
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_32",
+          "leaf_ids": [
+            "node_32"
+          ],
+          "part_no": "CP1954-1",
+          "step_name": "CP1954_CP1954-1",
+          "instance_path": "MD3400-1-V2/CP1954-1#0",
+          "node_type": "part",
+          "center": [
+            689.45,
+            965.2,
+            376.71
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_52",
+          "leaf_ids": [
+            "node_52"
+          ],
+          "part_no": "BX1329-2",
+          "step_name": "BX1329_BX1329-2",
+          "instance_path": "MD3400-1-V2/BX1329-2#0",
+          "node_type": "part",
+          "center": [
+            99.25,
+            1171.58,
+            319.31
+          ],
+          "remove_dir": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_59",
+          "leaf_ids": [
+            "node_59"
+          ],
+          "part_no": "BF2460-3",
+          "step_name": "BF2460_BF2460-3",
+          "instance_path": "MD3400-1-V2/BF2460-3#0",
+          "node_type": "part",
+          "center": [
+            67.46,
+            1346.53,
+            92.94
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_58",
+          "leaf_ids": [
+            "node_58"
+          ],
+          "part_no": "BF2459-1",
+          "step_name": "BF2459_BF2459-1",
+          "instance_path": "MD3400-1-V2/BF2459-1#0",
+          "node_type": "part",
+          "center": [
+            67.47,
+            1382.42,
+            8.02
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "c7d51841-9bc5-4a3e-92bd-f5cda334ef9a",
+      "step_number": 7,
+      "title": "Step 7 - Side and rear panels",
+      "notes": "PRELIMINARY: Mount side and rear enclosure panels working bottom-to-top.",
+      "bom": [
+        {
+          "part_no": "PL3687",
+          "qty": 1,
+          "step_name": "PL3687_default",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL4708",
+          "qty": 1,
+          "step_name": "PL4708_PL4708",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL3765",
+          "qty": 1,
+          "step_name": "PL3765",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL3768",
+          "qty": 1,
+          "step_name": "PL3768",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL4923-1",
+          "qty": 2,
+          "step_name": "PL4923_PL4923-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL3599-1",
+          "qty": 2,
+          "step_name": "PL3599_PL3599-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_90",
+          "leaf_ids": [
+            "node_90"
+          ],
+          "part_no": "PL3687",
+          "step_name": "PL3687_default",
+          "instance_path": "MD3400-1-V2/PL3687#0",
+          "node_type": "part",
+          "center": [
+            -730.25,
+            137.49,
+            0.0
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_51",
+          "leaf_ids": [
+            "node_51"
+          ],
+          "part_no": "PL4708",
+          "step_name": "PL4708_PL4708",
+          "instance_path": "MD3400-1-V2/PL4708#0",
+          "node_type": "part",
+          "center": [
+            730.52,
+            137.49,
+            0.0
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_34",
+          "leaf_ids": [
+            "node_34"
+          ],
+          "part_no": "PL3765",
+          "step_name": "PL3765",
+          "instance_path": "MD3400-1-V2/PL3765#0",
+          "node_type": "part",
+          "center": [
+            616.56,
+            491.81,
+            342.18
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_35",
+          "leaf_ids": [
+            "node_35"
+          ],
+          "part_no": "PL3768",
+          "step_name": "PL3768",
+          "instance_path": "MD3400-1-V2/PL3768#0",
+          "node_type": "part",
+          "center": [
+            -624.68,
+            491.81,
+            342.18
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_37",
+          "leaf_ids": [
+            "node_37"
+          ],
+          "part_no": "PL4923-1",
+          "step_name": "PL4923_PL4923-1",
+          "instance_path": "MD3400-1-V2/PL4923-1#1",
+          "node_type": "part",
+          "center": [
+            -242.33,
+            697.2,
+            -416.7
+          ],
+          "remove_dir": [
+            0.0,
+            0.0,
+            -1.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_36",
+          "leaf_ids": [
+            "node_36"
+          ],
+          "part_no": "PL4923-1",
+          "step_name": "PL4923_PL4923-1",
+          "instance_path": "MD3400-1-V2/PL4923-1#0",
+          "node_type": "part",
+          "center": [
+            366.16,
+            697.2,
+            -416.7
+          ],
+          "remove_dir": [
+            0.0,
+            0.0,
+            -1.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_145",
+          "leaf_ids": [
+            "node_145"
+          ],
+          "part_no": "PL3599-1",
+          "step_name": "PL3599_PL3599-1",
+          "instance_path": "MD3400-1-V2/PL3599-1#2",
+          "node_type": "part",
+          "center": [
+            -730.25,
+            1088.22,
+            0.0
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_142",
+          "leaf_ids": [
+            "node_142"
+          ],
+          "part_no": "PL3599-1",
+          "step_name": "PL3599_PL3599-1",
+          "instance_path": "MD3400-1-V2/PL3599-1#1",
+          "node_type": "part",
+          "center": [
+            -730.25,
+            1088.22,
+            0.0
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "13d7a269-b32c-4ce1-af4a-3d002df36aac",
+      "step_number": 8,
+      "title": "Step 8 - Side and rear panels",
+      "notes": "PRELIMINARY: Mount side and rear enclosure panels working bottom-to-top.",
+      "bom": [
+        {
+          "part_no": "PL3599-1",
+          "qty": 1,
+          "step_name": "PL3599_PL3599-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL4950-1",
+          "qty": 2,
+          "step_name": "PL4950_PL4950-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL40052",
+          "qty": 1,
+          "step_name": "PL40052_PL40052",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL4512",
+          "qty": 1,
+          "step_name": "PL4512_PL4512",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL4442",
+          "qty": 1,
+          "step_name": "PL4442_PL4442",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL3752-1",
+          "qty": 1,
+          "step_name": "PL3752_PL3752-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "APL1276-1",
+          "qty": 1,
+          "step_name": "APL1276_APL1276-1",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_50",
+          "leaf_ids": [
+            "node_50"
+          ],
+          "part_no": "PL3599-1",
+          "step_name": "PL3599_PL3599-1",
+          "instance_path": "MD3400-1-V2/PL3599-1#0",
+          "node_type": "part",
+          "center": [
+            730.25,
+            1088.22,
+            0.0
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_92",
+          "leaf_ids": [
+            "node_92"
+          ],
+          "part_no": "PL4950-1",
+          "step_name": "PL4950_PL4950-1",
+          "instance_path": "MD3400-1-V2/PL4950-1#1",
+          "node_type": "part",
+          "center": [
+            -514.96,
+            1138.24,
+            -235.11
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_91",
+          "leaf_ids": [
+            "node_91"
+          ],
+          "part_no": "PL4950-1",
+          "step_name": "PL4950_PL4950-1",
+          "instance_path": "MD3400-1-V2/PL4950-1#0",
+          "node_type": "part",
+          "center": [
+            649.9,
+            1138.24,
+            -235.11
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_55",
+          "leaf_ids": [
+            "node_55"
+          ],
+          "part_no": "PL40052",
+          "step_name": "PL40052_PL40052",
+          "instance_path": "MD3400-1-V2/PL40052#0",
+          "node_type": "part",
+          "center": [
+            49.15,
+            1171.58,
+            238.16
+          ],
+          "remove_dir": [
+            0.0,
+            0.7071,
+            0.7071
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_54",
+          "leaf_ids": [
+            "node_54"
+          ],
+          "part_no": "PL4512",
+          "step_name": "PL4512_PL4512",
+          "instance_path": "MD3400-1-V2/PL4512#0",
+          "node_type": "part",
+          "center": [
+            -572.04,
+            1171.58,
+            404.97
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_53",
+          "leaf_ids": [
+            "node_53"
+          ],
+          "part_no": "PL4442",
+          "step_name": "PL4442_PL4442",
+          "instance_path": "MD3400-1-V2/PL4442#0",
+          "node_type": "part",
+          "center": [
+            -564.17,
+            1225.55,
+            413.52
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_33",
+          "leaf_ids": [
+            "node_33"
+          ],
+          "part_no": "PL3752-1",
+          "step_name": "PL3752_PL3752-1",
+          "instance_path": "MD3400-1-V2/PL3752-1#0",
+          "node_type": "part",
+          "center": [
+            5.97,
+            1416.53,
+            7.96
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_23",
+          "leaf_ids": [
+            "node_24",
+            "node_25"
+          ],
+          "part_no": "APL1276-1",
+          "step_name": "APL1276_APL1276-1",
+          "instance_path": "MD3400-1-V2/APL1276-1#0",
+          "node_type": "subassembly",
+          "center": [
+            -1.71,
+            1419.32,
+            0.28
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "40941165-8b84-4223-a2a1-a7ef07d2f81c",
+      "step_number": 9,
+      "title": "Step 9 - Top frame and roof panels",
+      "notes": "PRELIMINARY: Install upper perimeter rails and top panels. Square cabinet before tightening.",
+      "bom": [
+        {
+          "part_no": "PL4923-2",
+          "qty": 2,
+          "step_name": "PL4923_PL4923-2",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL4872",
+          "qty": 1,
+          "step_name": "PL4872_PL4872",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL3767-1",
+          "qty": 1,
+          "step_name": "PL3767_PL3767-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PL3767-2",
+          "qty": 1,
+          "step_name": "PL3767_PL3767-2",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PN1377",
+          "qty": 1,
+          "step_name": "PN1377",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "PN1378",
+          "qty": 1,
+          "step_name": "PN1378",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "CV1495",
+          "qty": 1,
+          "step_name": "CV1495",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_39",
+          "leaf_ids": [
+            "node_39"
+          ],
+          "part_no": "PL4923-2",
+          "step_name": "PL4923_PL4923-2",
+          "instance_path": "MD3400-1-V2/PL4923-2#1",
+          "node_type": "part",
+          "center": [
+            -242.33,
+            1640.55,
+            -416.7
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_38",
+          "leaf_ids": [
+            "node_38"
+          ],
+          "part_no": "PL4923-2",
+          "step_name": "PL4923_PL4923-2",
+          "instance_path": "MD3400-1-V2/PL4923-2#0",
+          "node_type": "part",
+          "center": [
+            366.16,
+            1640.55,
+            -416.7
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_7",
+          "leaf_ids": [
+            "node_7"
+          ],
+          "part_no": "PL4872",
+          "step_name": "PL4872_PL4872",
+          "instance_path": "MD3400-1-V2/PL4872#0",
+          "node_type": "part",
+          "center": [
+            714.73,
+            1669.26,
+            0.79
+          ],
+          "remove_dir": [
+            0.7071,
+            0.7071,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_6",
+          "leaf_ids": [
+            "node_6"
+          ],
+          "part_no": "PL3767-1",
+          "step_name": "PL3767_PL3767-1",
+          "instance_path": "MD3400-1-V2/PL3767-1#0",
+          "node_type": "part",
+          "center": [
+            -358.38,
+            1674.39,
+            413.42
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_69",
+          "leaf_ids": [
+            "node_69"
+          ],
+          "part_no": "PL3767-2",
+          "step_name": "PL3767_PL3767-2",
+          "instance_path": "MD3400-1-V2/PL3767-2#0",
+          "node_type": "part",
+          "center": [
+            357.43,
+            1674.41,
+            413.67
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_9",
+          "leaf_ids": [
+            "node_9"
+          ],
+          "part_no": "PN1377",
+          "step_name": "PN1377",
+          "instance_path": "MD3400-1-V2/PN1377#0",
+          "node_type": "part",
+          "center": [
+            6.35,
+            1898.71,
+            6.35
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_10",
+          "leaf_ids": [
+            "node_10"
+          ],
+          "part_no": "PN1378",
+          "step_name": "PN1378",
+          "instance_path": "MD3400-1-V2/PN1378#0",
+          "node_type": "part",
+          "center": [
+            0.0,
+            1912.75,
+            15.88
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_5",
+          "leaf_ids": [
+            "node_5"
+          ],
+          "part_no": "CV1495",
+          "step_name": "CV1495",
+          "instance_path": "MD3400-1-V2/CV1495#0",
+          "node_type": "part",
+          "center": [
+            5.4,
+            1914.84,
+            5.4
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "35bb4f5c-68c1-4ecb-b4f6-c572ed12a580",
+      "step_number": 10,
+      "title": "Step 10 - Hinges and latches",
+      "notes": "PRELIMINARY: Install hinges, latch brackets and door hardware; leave fasteners snug until doors align.",
+      "bom": [
+        {
+          "part_no": "RL40692-1",
+          "qty": 2,
+          "step_name": "RL40692_RL40692-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL2545",
+          "qty": 2,
+          "step_name": "RL2545_RL2545",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "V02-0009",
+          "qty": 2,
+          "step_name": "V02-0009",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "V02-0008",
+          "qty": 2,
+          "step_name": "V02-0008",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_89",
+          "leaf_ids": [
+            "node_89"
+          ],
+          "part_no": "RL40692-1",
+          "step_name": "RL40692_RL40692-1",
+          "instance_path": "MD3400-1-V2/RL40692-1#5",
+          "node_type": "part",
+          "center": [
+            729.79,
+            205.57,
+            438.48
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_95",
+          "leaf_ids": [
+            "node_95"
+          ],
+          "part_no": "RL2545",
+          "step_name": "RL2545_RL2545",
+          "instance_path": "MD3400-1-V2/RL2545#1",
+          "node_type": "part",
+          "center": [
+            -700.42,
+            205.57,
+            416.34
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_94",
+          "leaf_ids": [
+            "node_94"
+          ],
+          "part_no": "RL2545",
+          "step_name": "RL2545_RL2545",
+          "instance_path": "MD3400-1-V2/RL2545#0",
+          "node_type": "part",
+          "center": [
+            700.42,
+            205.57,
+            416.34
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_108",
+          "leaf_ids": [
+            "node_108"
+          ],
+          "part_no": "V02-0009",
+          "step_name": "V02-0009",
+          "instance_path": "MD3400-1-V2/V02-0009#0",
+          "node_type": "part",
+          "center": [
+            730.61,
+            205.57,
+            430.62
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_109",
+          "leaf_ids": [
+            "node_109"
+          ],
+          "part_no": "V02-0009",
+          "step_name": "V02-0009",
+          "instance_path": "MD3400-1-V2/V02-0009#1",
+          "node_type": "part",
+          "center": [
+            -730.81,
+            205.57,
+            430.8
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_102",
+          "leaf_ids": [
+            "node_103",
+            "node_104",
+            "node_105",
+            "node_106",
+            "node_107"
+          ],
+          "part_no": "V02-0008",
+          "step_name": "V02-0008",
+          "instance_path": "MD3400-1-V2/V02-0008#1",
+          "node_type": "subassembly",
+          "center": [
+            -725.37,
+            205.57,
+            423.19
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_96",
+          "leaf_ids": [
+            "node_97",
+            "node_98",
+            "node_99",
+            "node_100",
+            "node_101"
+          ],
+          "part_no": "V02-0008",
+          "step_name": "V02-0008",
+          "instance_path": "MD3400-1-V2/V02-0008#0",
+          "node_type": "subassembly",
+          "center": [
+            725.37,
+            205.57,
+            423.19
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_86",
+          "leaf_ids": [
+            "node_86"
+          ],
+          "part_no": "RL40692-1",
+          "step_name": "RL40692_RL40692-1",
+          "instance_path": "MD3400-1-V2/RL40692-1#2",
+          "node_type": "part",
+          "center": [
+            -730.2,
+            205.57,
+            438.68
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "f5f2620f-902f-4a5f-940a-9e83bbee5218",
+      "step_number": 11,
+      "title": "Step 11 - Hinges and latches",
+      "notes": "PRELIMINARY: Install hinges, latch brackets and door hardware; leave fasteners snug until doors align.",
+      "bom": [
+        {
+          "part_no": "RL2545",
+          "qty": 2,
+          "step_name": "RL2545_RL2545",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "V02-0008",
+          "qty": 2,
+          "step_name": "V02-0008",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "V02-0009",
+          "qty": 2,
+          "step_name": "V02-0009",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL40692-1",
+          "qty": 2,
+          "step_name": "RL40692_RL40692-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_128",
+          "leaf_ids": [
+            "node_128"
+          ],
+          "part_no": "RL2545",
+          "step_name": "RL2545_RL2545",
+          "instance_path": "MD3400-1-V2/RL2545#4",
+          "node_type": "part",
+          "center": [
+            -700.42,
+            967.57,
+            416.34
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_130",
+          "leaf_ids": [
+            "node_131",
+            "node_132",
+            "node_133",
+            "node_134",
+            "node_135"
+          ],
+          "part_no": "V02-0008",
+          "step_name": "V02-0008",
+          "instance_path": "MD3400-1-V2/V02-0008#4",
+          "node_type": "subassembly",
+          "center": [
+            -725.37,
+            967.57,
+            423.19
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_110",
+          "leaf_ids": [
+            "node_111",
+            "node_112",
+            "node_113",
+            "node_114",
+            "node_115"
+          ],
+          "part_no": "V02-0008",
+          "step_name": "V02-0008",
+          "instance_path": "MD3400-1-V2/V02-0008#2",
+          "node_type": "subassembly",
+          "center": [
+            725.37,
+            967.57,
+            423.19
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_124",
+          "leaf_ids": [
+            "node_124"
+          ],
+          "part_no": "V02-0009",
+          "step_name": "V02-0009",
+          "instance_path": "MD3400-1-V2/V02-0009#2",
+          "node_type": "part",
+          "center": [
+            730.61,
+            967.57,
+            430.62
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_126",
+          "leaf_ids": [
+            "node_126"
+          ],
+          "part_no": "V02-0009",
+          "step_name": "V02-0009",
+          "instance_path": "MD3400-1-V2/V02-0009#4",
+          "node_type": "part",
+          "center": [
+            -730.81,
+            967.57,
+            430.8
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_87",
+          "leaf_ids": [
+            "node_87"
+          ],
+          "part_no": "RL40692-1",
+          "step_name": "RL40692_RL40692-1",
+          "instance_path": "MD3400-1-V2/RL40692-1#3",
+          "node_type": "part",
+          "center": [
+            729.79,
+            967.57,
+            438.48
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_84",
+          "leaf_ids": [
+            "node_84"
+          ],
+          "part_no": "RL40692-1",
+          "step_name": "RL40692_RL40692-1",
+          "instance_path": "MD3400-1-V2/RL40692-1#0",
+          "node_type": "part",
+          "center": [
+            -730.2,
+            967.57,
+            438.68
+          ],
+          "remove_dir": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_122",
+          "leaf_ids": [
+            "node_122"
+          ],
+          "part_no": "RL2545",
+          "step_name": "RL2545_RL2545",
+          "instance_path": "MD3400-1-V2/RL2545#2",
+          "node_type": "part",
+          "center": [
+            700.42,
+            967.57,
+            416.34
+          ],
+          "remove_dir": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "74fecabe-29cd-4a38-a23b-b93317213f73",
+      "step_number": 12,
+      "title": "Step 12 - Hinges and latches",
+      "notes": "PRELIMINARY: Install hinges, latch brackets and door hardware; leave fasteners snug until doors align.",
+      "bom": [
+        {
+          "part_no": "RL40692-1",
+          "qty": 2,
+          "step_name": "RL40692_RL40692-1",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "RL2545",
+          "qty": 2,
+          "step_name": "RL2545_RL2545",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "V02-0008",
+          "qty": 2,
+          "step_name": "V02-0008",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "V02-0009",
+          "qty": 2,
+          "step_name": "V02-0009",
+          "node_type": "part",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_88",
+          "leaf_ids": [
+            "node_88"
+          ],
+          "part_no": "RL40692-1",
+          "step_name": "RL40692_RL40692-1",
+          "instance_path": "MD3400-1-V2/RL40692-1#4",
+          "node_type": "part",
+          "center": [
+            729.29,
+            1729.57,
+            438.47
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_129",
+          "leaf_ids": [
+            "node_129"
+          ],
+          "part_no": "RL2545",
+          "step_name": "RL2545_RL2545",
+          "instance_path": "MD3400-1-V2/RL2545#5",
+          "node_type": "part",
+          "center": [
+            -700.42,
+            1729.57,
+            416.34
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_123",
+          "leaf_ids": [
+            "node_123"
+          ],
+          "part_no": "RL2545",
+          "step_name": "RL2545_RL2545",
+          "instance_path": "MD3400-1-V2/RL2545#3",
+          "node_type": "part",
+          "center": [
+            700.42,
+            1729.57,
+            416.34
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_136",
+          "leaf_ids": [
+            "node_137",
+            "node_138",
+            "node_139",
+            "node_140",
+            "node_141"
+          ],
+          "part_no": "V02-0008",
+          "step_name": "V02-0008",
+          "instance_path": "MD3400-1-V2/V02-0008#5",
+          "node_type": "subassembly",
+          "center": [
+            -725.37,
+            1729.57,
+            423.19
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_116",
+          "leaf_ids": [
+            "node_117",
+            "node_118",
+            "node_119",
+            "node_120",
+            "node_121"
+          ],
+          "part_no": "V02-0008",
+          "step_name": "V02-0008",
+          "instance_path": "MD3400-1-V2/V02-0008#3",
+          "node_type": "subassembly",
+          "center": [
+            725.37,
+            1729.57,
+            423.19
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_125",
+          "leaf_ids": [
+            "node_125"
+          ],
+          "part_no": "V02-0009",
+          "step_name": "V02-0009",
+          "instance_path": "MD3400-1-V2/V02-0009#3",
+          "node_type": "part",
+          "center": [
+            730.61,
+            1729.57,
+            430.62
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 848.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_127",
+          "leaf_ids": [
+            "node_127"
+          ],
+          "part_no": "V02-0009",
+          "step_name": "V02-0009",
+          "instance_path": "MD3400-1-V2/V02-0009#5",
+          "node_type": "part",
+          "center": [
+            -730.81,
+            1729.57,
+            430.8
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_85",
+          "leaf_ids": [
+            "node_85"
+          ],
+          "part_no": "RL40692-1",
+          "step_name": "RL40692_RL40692-1",
+          "instance_path": "MD3400-1-V2/RL40692-1#1",
+          "node_type": "part",
+          "center": [
+            -730.2,
+            1729.57,
+            438.68
+          ],
+          "remove_dir": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    },
+    {
+      "step_id": "e4f5b316-f985-4c24-8ae7-8c6e3e949810",
+      "step_number": 13,
+      "title": "Step 13 - Doors",
+      "notes": "PRELIMINARY: Hang door sub-assemblies onto hinges and verify latch alignment.",
+      "bom": [
+        {
+          "part_no": "APL1279-5",
+          "qty": 1,
+          "step_name": "APL1279_APL1279-5",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        },
+        {
+          "part_no": "APL1278-1",
+          "qty": 1,
+          "step_name": "APL1278_APL1278-1 w-latches",
+          "node_type": "subassembly",
+          "volume_mm3": 0.0
+        }
+      ],
+      "parts": [
+        {
+          "unit_id": "node_70",
+          "leaf_ids": [
+            "node_71",
+            "node_72",
+            "node_73",
+            "node_74",
+            "node_75"
+          ],
+          "part_no": "APL1279-5",
+          "step_name": "APL1279_APL1279-5",
+          "instance_path": "MD3400-1-V2/APL1279-5#0",
+          "node_type": "subassembly",
+          "center": [
+            -373.06,
+            967.57,
+            433.95
+          ],
+          "remove_dir": [
+            -0.7071,
+            0.0,
+            0.7071
+          ],
+          "explode_dist": 731.3,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        },
+        {
+          "unit_id": "node_62",
+          "leaf_ids": [
+            "node_63",
+            "node_64",
+            "node_65",
+            "node_66",
+            "node_67",
+            "node_68"
+          ],
+          "part_no": "APL1278-1",
+          "step_name": "APL1278_APL1278-1 w-latches",
+          "instance_path": "MD3400-1-V2/APL1278-1#0",
+          "node_type": "subassembly",
+          "center": [
+            373.06,
+            967.57,
+            433.95
+          ],
+          "remove_dir": [
+            0.7071,
+            0.0,
+            0.7071
+          ],
+          "explode_dist": 789.8,
+          "collision_checked": true,
+          "collision_free": true,
+          "suggested": false,
+          "custom_dir": null,
+          "explode_dist_ratio": null,
+          "move_with_parent_id": null,
+          "auto_remove_dir": null,
+          "auto_explode_dist": null
+        }
+      ],
+      "locked": false,
+      "custom_title": false,
+      "config": {
+        "custom_notes": false,
+        "auto_title": null,
+        "auto_notes": null,
+        "explode_factor": 1.0,
+        "auto_spacing": true,
+        "previous_parts_mode": "grey",
+        "base_part_always_visible": true,
+        "new_parts_color": "#1657B4",
+        "show_arrows": true,
+        "show_labels": true,
+        "label_style": "pill",
+        "show_edges": true,
+        "quadrant": "iso_ne",
+        "camera_state": null,
+        "lock_camera": false,
+        "auto_fit_bounds": true,
+        "show_parts_table": true,
+        "show_notes": true,
+        "show_legend": true,
+        "show_title_block": true,
+        "stamp": "PRELIMINARY",
+        "table_columns": [
+          "part_no",
+          "qty",
+          "step_name"
+        ],
+        "paper_size": "A3",
+        "orientation": "landscape",
+        "view_zoom": 1.0,
+        "sheet_numbering": "sequence"
+      }
+    }
+  ],
+  "recorded_sequence": null,
+  "settings": {
+    "tolerance_mm": 2.0,
+    "max_parts_per_step": 8,
+    "units": "mm",
+    "page_size": "A3",
+    "lock_camera": false,
+    "assembly_name_override": null,
+    "company_name": null,
+    "up_axis": "+Y",
+    "language": "en",
+    "autosave_interval_sec": 30,
+    "trash_retention_days": 30,
+    "embed_step_default": true,
+    "export_options": {}
+  }
+}
