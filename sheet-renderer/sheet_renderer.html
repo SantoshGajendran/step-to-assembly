@@ -321,6 +321,45 @@
     }
 
     window.renderSheet = async function(spec) {
+      // 0. Paper size & orientation
+      const isA4 = spec.paper_size === 'A4';
+      const isPortrait = spec.orientation === 'portrait';
+      const pageWmm = isPortrait ? (isA4 ? 210 : 297) : (isA4 ? 297 : 420);
+      const pageHmm = isPortrait ? (isA4 ? 297 : 420) : (isA4 ? 210 : 297);
+      const scale = pageWmm / 420;
+
+      document.documentElement.style.width = `${pageWmm}mm`;
+      document.documentElement.style.height = `${pageHmm}mm`;
+      document.body.style.width = `${pageWmm}mm`;
+      document.body.style.height = `${pageHmm}mm`;
+      const sheetEl = document.querySelector('.sheet');
+      sheetEl.style.width = `${pageWmm}mm`;
+      sheetEl.style.height = `${pageHmm}mm`;
+
+      const vpEl = document.querySelector('.viewport-area');
+      const rpEl = document.querySelector('.right-panel');
+      if (isPortrait) {
+        vpEl.style.left = '3mm';
+        vpEl.style.top = '3mm';
+        vpEl.style.width = `${pageWmm - 6}mm`;
+        vpEl.style.height = `${Math.round(pageHmm * 0.54)}mm`;
+        rpEl.style.left = '6mm';
+        rpEl.style.top = `${Math.round(pageHmm * 0.56)}mm`;
+        rpEl.style.right = '6mm';
+        rpEl.style.bottom = '24mm';
+      } else {
+        const vpW = Math.round(274 * scale);
+        const vpH = Math.round(269 * (pageHmm / 297));
+        vpEl.style.left = '3mm';
+        vpEl.style.top = '3mm';
+        vpEl.style.width = `${vpW}mm`;
+        vpEl.style.height = `${vpH}mm`;
+        rpEl.style.left = `${vpW + 6}mm`;
+        rpEl.style.top = '10mm';
+        rpEl.style.right = '6mm';
+        rpEl.style.bottom = '24mm';
+      }
+
       // 1. Populate text & title block
       const titleEl = document.getElementById('sheetTitle');
       titleEl.textContent = spec.title;
@@ -330,11 +369,18 @@
       subEl.textContent = spec.subtitle || '';
       subEl.style.display = spec.subtitle ? 'block' : 'none';
 
-      // BOM Table
+      // BOM Table (supports table_columns & show_parts_table)
       const bomTable = document.getElementById('bomTable');
+      const bomHead = bomTable.querySelector('thead tr');
       const bomBody = document.getElementById('bomBody');
       bomBody.innerHTML = '';
-      if (spec.bom && spec.bom.length > 0) {
+      const cols = Array.isArray(spec.table_columns) && spec.table_columns.length > 0
+        ? spec.table_columns
+        : ['part_no', 'qty', 'step_name'];
+      const colLabels = { part_no: 'Part No.', qty: 'Qty', step_name: 'STEP name', node_type: 'Type' };
+      bomHead.innerHTML = cols.map(c => `<th>${colLabels[c] || c}</th>`).join('');
+
+      if (spec.show_parts_table !== false && spec.bom && spec.bom.length > 0) {
         bomTable.style.display = 'table';
         const rows = spec.bom.length;
         const fs = rows > 42 ? '6.6pt' : rows > 22 ? '7.8pt' : rows > 12 ? '8.5pt' : '9.5pt';
@@ -342,7 +388,7 @@
         bomTable.style.fontSize = fs;
         for (const row of spec.bom) {
           const tr = document.createElement('tr');
-          tr.innerHTML = `<td class="col-pn">${row.part_no}</td><td class="col-qty">${row.qty}</td><td class="col-sn">${row.step_name}</td>`;
+          tr.innerHTML = cols.map(c => `<td>${row[c] ?? ''}</td>`).join('');
           for (const td of tr.children) td.style.padding = pad;
           bomBody.appendChild(tr);
         }
@@ -354,7 +400,7 @@
       const notesBox = document.getElementById('notesBox');
       const notesBody = document.getElementById('notesBody');
       notesBody.innerHTML = '';
-      if (spec.notes && spec.notes.length > 0) {
+      if (spec.show_notes !== false && spec.notes && spec.notes.length > 0) {
         notesBox.style.display = 'block';
         for (const line of spec.notes) {
           const p = document.createElement('p');
@@ -365,10 +411,24 @@
         notesBox.style.display = 'none';
       }
 
+      // Stamp & Legend
+      const discEl = document.querySelector('.disclaimer');
+      const discLines = [];
+      if (spec.stamp && spec.stamp !== 'none') {
+        discLines.push(`<div>${spec.stamp} - sequence inferred from 3D model geometry; verify against engineering before release.</div>`);
+      }
+      if (spec.show_legend !== false) {
+        discLines.push('<div>Blue = parts installed in this step (shown exploded with arrow of install direction). Grey = previously installed.</div>');
+      }
+      discEl.innerHTML = discLines.join('');
+      discEl.style.display = discLines.length > 0 ? 'block' : 'none';
+
       // Title block
+      const tbEl = document.querySelector('.title-block');
+      tbEl.style.display = spec.show_title_block === false ? 'none' : 'grid';
       document.getElementById('tbAsm').textContent = spec.assembly_name;
       document.getElementById('tbSrc').textContent = spec.filename;
-      document.getElementById('tbSheet').textContent = `${spec.sheet_num} OF ${spec.total_sheets}`;
+      document.getElementById('tbSheet').textContent = spec.sheet_label || `${spec.sheet_num} OF ${spec.total_sheets}`;
       document.getElementById('tbDate').textContent = `DATE  ${spec.date_str}`;
       document.getElementById('tbUnits').textContent = `UNITS  ${spec.units}`;
 
@@ -396,11 +456,15 @@
         const scl = new THREE.Vector3();
         m.decompose(pos, quat, scl);
 
-        const colorHex = inst.role === 'prev' ? COLOR_PREV : inst.role === 'new' ? COLOR_NEW : COLOR_OVERVIEW;
+        const newHex = spec.new_parts_color ? parseInt(spec.new_parts_color.replace('#', ''), 16) : COLOR_NEW;
+        const colorHex = inst.role === 'prev' ? COLOR_PREV : inst.role === 'new' ? newHex : COLOR_OVERVIEW;
+        const prevOpacity = inst.role === 'prev' && spec.prev_opacity !== undefined ? spec.prev_opacity : 1.0;
         const mat = new THREE.MeshStandardMaterial({
           color: colorHex,
           roughness: 0.55,
           metalness: 0.08,
+          transparent: prevOpacity < 1.0,
+          opacity: prevOpacity,
           polygonOffset: true,
           polygonOffsetFactor: 1,
           polygonOffsetUnits: 1,
@@ -409,10 +473,12 @@
         mesh.position.copy(pos); mesh.quaternion.copy(quat); mesh.scale.copy(scl);
         scene.add(mesh);
 
-        const edgeMat = new THREE.LineBasicMaterial({ color: COLOR_EDGE });
-        const edges = new THREE.LineSegments(asset.edges, edgeMat);
-        edges.position.copy(pos); edges.quaternion.copy(quat); edges.scale.copy(scl);
-        scene.add(edges);
+        if (spec.show_edges !== false) {
+          const edgeMat = new THREE.LineBasicMaterial({ color: COLOR_EDGE });
+          const edges = new THREE.LineSegments(asset.edges, edgeMat);
+          edges.position.copy(pos); edges.quaternion.copy(quat); edges.scale.copy(scl);
+          scene.add(edges);
+        }
 
         // Compute world bbox
         asset.geometry.computeBoundingBox();
@@ -466,7 +532,24 @@
       }
 
       // 4. Final render + ID-buffer anchor sampling
-      fitOrthoCamera(camera, bounds, bestDir, aspect);
+      if (spec.camera_state && Array.isArray(spec.camera_state.position)) {
+        fitOrthoCamera(camera, bounds, bestDir, aspect);
+        camera.position.set(...spec.camera_state.position);
+        camera.up.set(...(spec.camera_state.up || [0, 1, 0]));
+        camera.lookAt(...(spec.camera_state.target || [0, 0, 0]));
+        if (spec.view_zoom && spec.view_zoom !== 1.0) {
+          camera.zoom = spec.view_zoom;
+        } else if (spec.camera_state.zoom) {
+          camera.zoom = spec.camera_state.zoom;
+        }
+        camera.updateProjectionMatrix();
+      } else {
+        fitOrthoCamera(camera, bounds, bestDir, aspect);
+        if (spec.view_zoom && spec.view_zoom !== 1.0) {
+          camera.zoom = spec.view_zoom;
+          camera.updateProjectionMatrix();
+        }
+      }
       renderer.setRenderTarget(null);
       renderer.setClearColor(0xffffff, 1);
       renderer.clear();
@@ -490,7 +573,7 @@
       `;
 
       // Project 3D explode arrows to 2D SVG
-      if (spec.arrows && spec.arrows.length > 0) {
+      if (spec.show_arrows !== false && spec.arrows && spec.arrows.length > 0) {
         for (const arr of spec.arrows) {
           const pStart = new THREE.Vector3(...arr.start).project(camera);
           const pEnd = new THREE.Vector3(...arr.end).project(camera);
@@ -514,7 +597,7 @@
       }
 
       // Sample ID buffer on winning camera
-      if (labelTargets.length > 0) {
+      if (spec.show_labels !== false && labelTargets.length > 0) {
         renderer.setRenderTarget(idTarget);
         renderer.setClearColor(0x000000, 1);
         renderer.clear();

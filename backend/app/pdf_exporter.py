@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import io
 import json
+import math
+import re
 import zipfile
 from datetime import date
 from pathlib import Path
@@ -38,6 +41,78 @@ def _translate_matrix(mat_list: list[float], dx: float, dy: float, dz: float) ->
     return m.ravel().tolist()
 
 
+def sanitise_filename(name: str, replacement: str = "_") -> str:
+    """Sanitise a filename component for Windows/POSIX filesystems."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', replacement, name.strip())
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._ ")
+    return cleaned or "Untitled"
+
+
+def build_step_pdf_filename(assembly_name: str, step_index_1based: int, step_title: str) -> str:
+    model = sanitise_filename(assembly_name)
+    title = sanitise_filename(step_title)
+    return f"{model}_Step{step_index_1based:02d}_{title}.pdf"
+
+
+def resolve_collision_path(
+    out_dir: Path,
+    filename: str,
+    collision_mode: Literal["ask", "overwrite", "revision"] = "revision",
+) -> Path:
+    """Resolve destination path safely without silent overwrites unless requested."""
+    target = out_dir / filename
+    if not target.exists() or collision_mode == "overwrite":
+        return target
+    if collision_mode == "ask":
+        raise FileExistsError(f"File already exists: {target}")
+    stem = target.stem
+    suffix = target.suffix
+    rev = 2
+    while True:
+        cand = out_dir / f"{stem}_rev{rev}{suffix}"
+        if not cand.exists():
+            return cand
+        rev += 1
+
+
+def compute_step_content_hash(step) -> str:
+    """Deterministic hash of step title, notes, parts, order, and StepConfig."""
+    payload = {
+        "step_id": getattr(step, "step_id", ""),
+        "title": step.title,
+        "notes": step.notes,
+        "parts": [
+            {
+                "unit_id": p.unit_id,
+                "part_no": p.part_no,
+                "step_name": p.step_name,
+                "remove_dir": p.remove_dir,
+                "explode_dist": p.explode_dist,
+                "custom_dir": getattr(p, "custom_dir", None),
+                "explode_dist_ratio": getattr(p, "explode_dist_ratio", None),
+                "move_with_parent_id": getattr(p, "move_with_parent_id", None),
+            }
+            for p in step.parts
+        ],
+        "config": step.config.model_dump() if getattr(step, "config", None) else {},
+    }
+    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _model_diagonal(result: ImportResult) -> float:
+    bb = result.tree.bbox
+    if not bb:
+        return 1000.0
+    diag = math.sqrt(
+        (bb.max[0] - bb.min[0]) ** 2
+        + (bb.max[1] - bb.min[1]) ** 2
+        + (bb.max[2] - bb.min[2]) ** 2
+    )
+    return diag if diag > 1e-3 else 1000.0
+
+
 def _resolve_steps_for_export(
     result: ImportResult,
     sequence_source: Literal["automatic", "recorded"] = "automatic",
@@ -48,9 +123,9 @@ def _resolve_steps_for_export(
         and result.recorded_sequence is not None
         and len(result.recorded_sequence.steps) > 0
     ):
-        from .models import AssemblyStep, BomLine
+        from .models import BomLine
 
-        resolved: list[AssemblyStep] = []
+        resolved = []
         for idx, st in enumerate(result.recorded_sequence.steps, start=1):
             bom_counts: dict[tuple[str, str], dict] = {}
             for p in st.parts:
@@ -69,12 +144,13 @@ def _resolve_steps_for_export(
                 pns = ", ".join(list(dict.fromkeys(p.part_no for p in st.parts))[:3])
                 title = f"Step {idx} - {pns or 'Assembly'}"
             resolved.append(
-                AssemblyStep(
-                    step_number=idx,
-                    title=title,
-                    notes=st.notes or f"PRELIMINARY: Install {', '.join(k[0] for k in bom_counts)}.",
-                    bom=[BomLine(**v) for v in bom_counts.values()],
-                    parts=st.parts,
+                st.model_copy(
+                    update={
+                        "step_number": idx,
+                        "title": title,
+                        "notes": st.notes or f"PRELIMINARY: Install {', '.join(k[0] for k in bom_counts)}.",
+                        "bom": [BomLine(**v) for v in bom_counts.values()],
+                    }
                 )
             )
         return resolved, "My clicked sequence"
@@ -206,30 +282,88 @@ def build_sheet_specs(
         sheet_idx += 1
 
     # Main Steps 1..M
+    model_diag = _model_diagonal(result)
     prev_leaf_ids: set[str] = set()
-    for step in active_steps:
+    base_leaf_ids: set[str] = set()
+    if active_steps:
+        for sp in active_steps[0].parts:
+            base_leaf_ids.update(sp.leaf_ids)
+
+    quadrant_idx_map = {"iso_nw": 0, "iso_ne": 1, "iso_se": 2, "iso_sw": 3}
+
+    for step_idx_0, step in enumerate(active_steps):
+        cfg = getattr(step, "config", None)
+        explode_factor = cfg.explode_factor if cfg else 1.0
+        auto_spacing = cfg.auto_spacing if cfg else True
+        prev_mode = cfg.previous_parts_mode if cfg else "grey"
+        base_always = cfg.base_part_always_visible if cfg else True
+        new_color = cfg.new_parts_color if cfg else "#1657B4"
+        show_arrows = cfg.show_arrows if cfg else True
+        show_labels = cfg.show_labels if cfg else True
+        show_edges = cfg.show_edges if cfg else True
+        quad_str = cfg.quadrant if cfg else "iso_ne"
+        cam_state = cfg.camera_state.model_dump() if (cfg and cfg.camera_state) else None
+        step_lock_cam = (cfg.lock_camera if cfg else False) or lock_camera
+        paper_size = cfg.paper_size if cfg else result.settings.page_size
+        orientation = cfg.orientation if cfg else "landscape"
+        view_zoom = cfg.view_zoom if cfg else 1.0
+        sheet_numbering = cfg.sheet_numbering if cfg else "sequence"
+        show_parts_table = cfg.show_parts_table if cfg else True
+        show_notes = cfg.show_notes if cfg else True
+        show_legend = cfg.show_legend if cfg else True
+        show_title_block = cfg.show_title_block if cfg else True
+        stamp = cfg.stamp if cfg else "PRELIMINARY"
+        table_columns = cfg.table_columns if cfg else ["part_no", "qty", "step_name"]
+
         step_instances = []
         step_arrows = []
         new_leaf_map = {}
         label_counter = 1
 
-        # Group by unique part_no installation order so identical parts align & later parts sit higher
         part_ranks: dict[str, int] = {}
         for sp in step.parts:
             if sp.part_no not in part_ranks:
                 part_ranks[sp.part_no] = len(part_ranks)
 
-        for p_idx, sp in enumerate(step.parts):
-            rdir = list(sp.remove_dir)
-            # Ensure vertical moves explode upward (+Y) so install arrows point top-to-down (-Y)
-            if rdir[1] < -0.25:
+        part_by_id = {sp.unit_id: sp for sp in step.parts}
+
+        def _part_delta(sp_obj, seen=None):
+            if seen is None:
+                seen = set()
+            if sp_obj.unit_id in seen:
+                return (0.0, 0.0, 0.0)
+            seen.add(sp_obj.unit_id)
+            raw_dir = getattr(sp_obj, "custom_dir", None) or sp_obj.remove_dir
+            rdir = list(raw_dir)
+            if not getattr(sp_obj, "custom_dir", None) and rdir[1] < -0.25:
                 rdir = [rdir[0], abs(rdir[1]), rdir[2]]
-            rank = part_ranks[sp.part_no]
-            stagger_mult = 0.0 if (step.step_number == 1 and rank == 0) else (0.55 + 0.55 * (rank - (1 if step.step_number == 1 else 0)))
-            eff_dist = sp.explode_dist * stagger_mult
+            dlen = math.sqrt(rdir[0] ** 2 + rdir[1] ** 2 + rdir[2] ** 2) or 1.0
+            rdir = [rdir[0] / dlen, rdir[1] / dlen, rdir[2] / dlen]
+
+            rank = part_ranks[sp_obj.part_no]
+            stagger_mult = (
+                1.0
+                if not auto_spacing
+                else (
+                    0.0
+                    if (step_idx_0 == 0 and rank == 0)
+                    else (0.55 + 0.55 * (rank - (1 if step_idx_0 == 0 else 0)))
+                )
+            )
+            ratio = getattr(sp_obj, "explode_dist_ratio", None)
+            base_dist = ratio * model_diag if ratio is not None else sp_obj.explode_dist
+            eff_dist = base_dist * stagger_mult * explode_factor
             dx, dy, dz = (v * eff_dist for v in rdir)
+            parent_id = getattr(sp_obj, "move_with_parent_id", None)
+            if parent_id and parent_id in part_by_id:
+                pdx, pdy, pdz = _part_delta(part_by_id[parent_id], seen)
+                dx, dy, dz = dx + pdx, dy + pdy, dz + pdz
+            return (dx, dy, dz)
+
+        for sp in step.parts:
+            dx, dy, dz = _part_delta(sp)
             c = sp.center
-            if eff_dist > 10.0:
+            if show_arrows and math.sqrt(dx * dx + dy * dy + dz * dz) > 10.0:
                 step_arrows.append({"start": [c[0] + dx, c[1] + dy, c[2] + dz], "end": c})
             lid_id = label_counter
             label_counter += 1
@@ -251,6 +385,9 @@ def build_sheet_specs(
                     }
                 )
             elif l.id in prev_leaf_ids:
+                is_base = l.id in base_leaf_ids
+                if prev_mode == "hidden" and not (base_always and is_base):
+                    continue
                 step_instances.append(
                     {
                         "mesh_id": l.mesh_id,
@@ -261,20 +398,53 @@ def build_sheet_specs(
                     }
                 )
 
+        sheet_label = (
+            "1 OF 1"
+            if sheet_numbering == "standalone"
+            else f"{sheet_idx} OF {total_sheets}"
+        )
+
+        # Warnings for preview & export report
+        step_warnings: list[str] = []
+        if len(step.title) > 55:
+            step_warnings.append("Step title is long and may wrap or clip in the header.")
+        if len(step.notes or "") > 450:
+            step_warnings.append("Step notes are long and may clip in the notes panel.")
+
         specs.append(
             {
+                "step_id": getattr(step, "step_id", ""),
+                "step_index_1based": step_idx_0 + 1,
+                "step_content_hash": compute_step_content_hash(step),
                 "sheet_num": sheet_idx,
                 "total_sheets": total_sheets,
+                "sheet_label": sheet_label,
                 "title": step.title,
-                "subtitle": f"Main assembly step {step.step_number} of {len(active_steps)}",
+                "subtitle": f"Main assembly step {step_idx_0 + 1} of {len(active_steps)}",
                 "assembly_name": result.assembly_name,
                 "filename": result.filename,
                 "date_str": today_str,
                 "units": result.units,
                 "bom": [b.model_dump() for b in step.bom],
-                "notes": [step.notes],
-                "fixed_quadrant": 0,
-                "auto_quadrant": not lock_camera,
+                "notes": [step.notes] if step.notes else [],
+                "fixed_quadrant": quadrant_idx_map.get(quad_str, 1),
+                "auto_quadrant": (quad_str != "custom") and not step_lock_cam and cam_state is None,
+                "camera_state": cam_state,
+                "paper_size": paper_size,
+                "orientation": orientation,
+                "view_zoom": view_zoom,
+                "new_parts_color": new_color,
+                "prev_opacity": 0.25 if prev_mode == "transparent" else 1.0,
+                "show_arrows": show_arrows,
+                "show_labels": show_labels,
+                "show_edges": show_edges,
+                "show_parts_table": show_parts_table,
+                "show_notes": show_notes,
+                "show_legend": show_legend,
+                "show_title_block": show_title_block,
+                "stamp": stamp,
+                "table_columns": table_columns,
+                "warnings": step_warnings,
                 "instances": step_instances,
                 "arrows": step_arrows,
             }
@@ -334,6 +504,322 @@ def _parse_page_range(page_range: Optional[str], total_sheets: int) -> set[int]:
     return selected or set(range(1, total_sheets + 1))
 
 
+def _spec_page_dims(spec: dict, default_page_size: str) -> tuple[str, str, int, int]:
+    ps = spec.get("paper_size", default_page_size)
+    orient = spec.get("orientation", "landscape")
+    w_mm = 297 if ps == "A4" else 420
+    h_mm = 210 if ps == "A4" else 297
+    if orient == "portrait":
+        w_mm, h_mm = h_mm, w_mm
+    vp_w = int(round(w_mm * 3.7795275591))
+    vp_h = int(round(h_mm * 3.7795275591))
+    return f"{w_mm}mm", f"{h_mm}mm", vp_w, vp_h
+
+
+def _spec_cache_key(spec: dict) -> str:
+    h = spec.get("step_content_hash") or ""
+    if not h:
+        return ""
+    ps = spec.get("paper_size", "A3")
+    orient = spec.get("orientation", "landscape")
+    sl = sanitise_filename(spec.get("sheet_label", str(spec.get("sheet_num", 0))))
+    return f"{h}_{ps}_{orient}_{sl}"
+
+
+def _build_sheet_svg(page, spec: dict, vp_w: int, vp_h: int) -> bytes:
+    """Export a self-contained SVG of the rendered sheet (3D raster + vector overlay + metadata)."""
+    view_src = page.evaluate("() => document.getElementById('viewImg').src") or ""
+    overlay_inner = page.evaluate("() => document.getElementById('overlaySvg').innerHTML") or ""
+    title = spec.get("title", "")
+    sheet_lbl = spec.get("sheet_label", f"{spec.get('sheet_num', 1)} OF {spec.get('total_sheets', 1)}")
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{vp_w}" height="{vp_h}" viewBox="0 0 {vp_w} {vp_h}">'
+        f'<rect width="100%" height="100%" fill="#ffffff" stroke="#000000" stroke-width="2"/>'
+        f'<image href="{view_src}" x="12" y="12" width="{int(vp_w*0.64)}" height="{int(vp_h*0.9)}" preserveAspectRatio="xMidYMid meet"/>'
+        f'<g transform="translate(12,12)">{overlay_inner}</g>'
+        f'<text x="{int(vp_w*0.67)}" y="48" font-family="Arial, sans-serif" font-size="22" font-weight="700" fill="#000000">{title}</text>'
+        f'<text x="{vp_w - 24}" y="{vp_h - 18}" text-anchor="end" font-family="Arial, sans-serif" font-size="14" font-weight="700" fill="#000000">{sheet_lbl}</text>'
+        f"</svg>"
+    )
+    return svg.encode("utf-8")
+
+
+def export_step_csv_bytes(step) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Part No.", "Qty", "STEP name", "Type"])
+    for b in step.bom:
+        writer.writerow([b.part_no, b.qty, b.step_name, b.node_type])
+    return buf.getvalue().encode("utf-8")
+
+
+def render_step_preview(
+    result: ImportResult,
+    base_url: str,
+    cache_dir: Path,
+    step_id: str,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+    lock_camera: bool = False,
+) -> dict:
+    """Render a single step sheet PNG preview + warnings + suggested filename using the exact PDF renderer."""
+    all_specs = build_sheet_specs(result, lock_camera=lock_camera, sequence_source=sequence_source)
+    spec = next((s for s in all_specs if s.get("step_id") == step_id), None)
+    if spec is None:
+        raise ValueError(f"Step not found: {step_id}")
+
+    cache_key = _spec_cache_key(spec)
+    sheet_cache_dir = cache_dir / result.file_hash / "sheet_cache"
+    sheet_cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_png = sheet_cache_dir / f"{cache_key}.png" if cache_key else None
+
+    if cached_png and cached_png.exists():
+        png_bytes = cached_png.read_bytes()
+    else:
+        _, _, vp_w, vp_h = _spec_page_dims(spec, result.settings.page_size)
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                channel="msedge",
+                headless=True,
+                args=["--enable-webgl", "--use-gl=angle"],
+            )
+            page = browser.new_page(viewport={"width": vp_w, "height": vp_h})
+            page.goto(f"{base_url}/sheet-renderer/sheet_renderer.html", wait_until="networkidle")
+            page.evaluate("async (glbFiles) => await window.preloadMeshes(glbFiles)", result.glb_files)
+            page.evaluate("async (s) => await window.renderSheet(s)", spec)
+            png_bytes = page.screenshot(type="png")
+            browser.close()
+        if cached_png:
+            cached_png.write_bytes(png_bytes)
+
+    suggested_name = build_step_pdf_filename(
+        result.assembly_name,
+        spec.get("step_index_1based", 1),
+        spec.get("title", "Step"),
+    )
+    return {
+        "step_id": step_id,
+        "step_index": spec.get("step_index_1based", 1),
+        "title": spec.get("title", ""),
+        "sheet_label": spec.get("sheet_label", ""),
+        "suggested_filename": suggested_name,
+        "content_hash": spec.get("step_content_hash", ""),
+        "warnings": spec.get("warnings", []),
+        "png_base64": base64.b64encode(png_bytes).decode("ascii"),
+        "settings_snapshot": {
+            "paper_size": spec.get("paper_size"),
+            "orientation": spec.get("orientation"),
+            "sheet_label": spec.get("sheet_label"),
+            "prev_opacity": spec.get("prev_opacity"),
+            "stamp": spec.get("stamp"),
+            "table_columns": spec.get("table_columns"),
+        },
+    }
+
+
+def export_steps_advanced(
+    result: ImportResult,
+    base_url: str,
+    cache_dir: Path,
+    *,
+    output_dir: Optional[Path] = None,
+    filename: Optional[str] = None,
+    step_id: Optional[str] = None,
+    step_ids: Optional[list[str]] = None,
+    page_range: Optional[str] = None,
+    step_number: Optional[int] = None,
+    separate_files: bool = False,
+    collision_mode: Literal["ask", "overwrite", "revision"] = "revision",
+    export_png: bool = False,
+    export_svg: bool = False,
+    export_csv: bool = False,
+    lock_camera: bool = False,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict:
+    """Export single step, selected steps, range, or all steps with caching, cancellation, and extras."""
+    out_dir = output_dir if output_dir is not None else (cache_dir / result.file_hash / "exports")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    all_specs = build_sheet_specs(result, lock_camera=lock_camera, sequence_source=sequence_source)
+    active_steps, src_label = _resolve_steps_for_export(result, sequence_source)
+    step_by_id = {getattr(st, "step_id", ""): st for st in active_steps}
+
+    if step_id:
+        specs = [s for s in all_specs if s.get("step_id") == step_id]
+    elif step_ids:
+        wanted = set(step_ids)
+        specs = [s for s in all_specs if s.get("step_id") in wanted]
+    elif step_number is not None:
+        target_sheet = 1 + len(result.subassemblies) + step_number
+        specs = [s for s in all_specs if s["sheet_num"] == target_sheet]
+    else:
+        allowed = _parse_page_range(page_range, len(all_specs))
+        specs = [s for s in all_specs if s["sheet_num"] in allowed]
+
+    if not specs:
+        raise ValueError("No matching steps or sheets found to export.")
+
+    sheet_cache_dir = cache_dir / result.file_hash / "sheet_cache"
+    sheet_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if progress_cb:
+        progress_cb(5.0, "Starting headless renderer")
+
+    merged_doc = fitz.open() if not separate_files else None
+    step_results: list[dict] = []
+    extra_files: list[str] = []
+    primary_pdf_path: Optional[Path] = None
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            channel="msedge",
+            headless=True,
+            args=["--enable-webgl", "--use-gl=angle"],
+        )
+        page = browser.new_page(viewport={"width": 1587, "height": 1123})
+        page.goto(f"{base_url}/sheet-renderer/sheet_renderer.html", wait_until="networkidle")
+        if progress_cb:
+            progress_cb(15.0, "Preloading 3D meshes")
+        page.evaluate("async (glbFiles) => await window.preloadMeshes(glbFiles)", result.glb_files)
+
+        total = len(specs)
+        for idx, spec in enumerate(specs):
+            if cancel_check and cancel_check():
+                if progress_cb:
+                    progress_cb(100.0, "Export cancelled")
+                break
+            sid = spec.get("step_id") or f"sheet_{spec['sheet_num']}"
+            try:
+                page_w, page_h, vp_w, vp_h = _spec_page_dims(spec, result.settings.page_size)
+                page.set_viewport_size({"width": vp_w, "height": vp_h})
+                cache_key = _spec_cache_key(spec)
+                cached_pdf = sheet_cache_dir / f"{cache_key}.pdf" if cache_key else None
+                cached_png = sheet_cache_dir / f"{cache_key}.png" if cache_key else None
+
+                need_render = (
+                    cached_pdf is None
+                    or not cached_pdf.exists()
+                    or export_svg
+                    or (export_png and (cached_png is None or not cached_png.exists()))
+                )
+                if need_render:
+                    page.evaluate("async (s) => await window.renderSheet(s)", spec)
+                    page_pdf_bytes = page.pdf(
+                        width=page_w,
+                        height=page_h,
+                        print_background=True,
+                        margin={"top": "0mm", "right": "0mm", "bottom": "0mm", "left": "0mm"},
+                    )
+                    if cached_pdf:
+                        cached_pdf.write_bytes(page_pdf_bytes)
+                    if cached_png or export_png:
+                        png_bytes = page.screenshot(type="png")
+                        if cached_png:
+                            cached_png.write_bytes(png_bytes)
+                else:
+                    page_pdf_bytes = cached_pdf.read_bytes()
+                    png_bytes = cached_png.read_bytes() if (export_png and cached_png and cached_png.exists()) else b""
+
+                if separate_files or len(specs) == 1:
+                    default_name = (
+                        filename
+                        if (filename and len(specs) == 1)
+                        else build_step_pdf_filename(
+                            result.assembly_name,
+                            spec.get("step_index_1based", spec["sheet_num"]),
+                            spec.get("title", "Step"),
+                        )
+                    )
+                    if not default_name.lower().endswith(".pdf"):
+                        default_name += ".pdf"
+                    dest = resolve_collision_path(out_dir, default_name, collision_mode)
+                    if separate_files:
+                        sub_doc = fitz.open(stream=page_pdf_bytes, filetype="pdf")
+                        sub_doc.save(str(dest))
+                        sub_doc.close()
+                        if primary_pdf_path is None:
+                            primary_pdf_path = dest
+                    else:
+                        sub_doc = fitz.open(stream=page_pdf_bytes, filetype="pdf")
+                        merged_doc.insert_pdf(sub_doc)
+                        sub_doc.close()
+                        primary_pdf_path = dest
+                    stem_base = dest.with_suffix("")
+                else:
+                    sub_doc = fitz.open(stream=page_pdf_bytes, filetype="pdf")
+                    merged_doc.insert_pdf(sub_doc)
+                    sub_doc.close()
+                    stem_base = out_dir / sanitise_filename(f"{result.assembly_name}_Step{spec.get('step_index_1based', spec['sheet_num']):02d}")
+
+                if export_png and png_bytes:
+                    png_out = Path(f"{stem_base}.png")
+                    png_out.write_bytes(png_bytes)
+                    extra_files.append(str(png_out))
+                if export_svg:
+                    svg_out = Path(f"{stem_base}.svg")
+                    svg_out.write_bytes(_build_sheet_svg(page, spec, vp_w, vp_h))
+                    extra_files.append(str(svg_out))
+                if export_csv and sid in step_by_id:
+                    csv_out = Path(f"{stem_base}.csv")
+                    csv_out.write_bytes(export_step_csv_bytes(step_by_id[sid]))
+                    extra_files.append(str(csv_out))
+
+                step_results.append(
+                    {
+                        "step_id": sid,
+                        "title": spec.get("title", ""),
+                        "status": "ok",
+                        "file_path": str(primary_pdf_path or ""),
+                        "content_hash": spec.get("step_content_hash", ""),
+                        "cached": not need_render,
+                    }
+                )
+            except Exception as exc:
+                step_results.append(
+                    {
+                        "step_id": sid,
+                        "title": spec.get("title", ""),
+                        "status": "error",
+                        "error": str(exc),
+                    }
+                )
+
+            if progress_cb:
+                pct = 20.0 + 75.0 * ((idx + 1) / total)
+                progress_cb(pct, f"Rendered sheet {spec['sheet_num']} ({idx + 1}/{total})")
+
+        browser.close()
+
+    if merged_doc is not None and merged_doc.page_count > 0:
+        if primary_pdf_path is None:
+            pdf_name = filename or f"{sanitise_filename(result.assembly_name)}_Assembly_Steps.pdf"
+            if not pdf_name.lower().endswith(".pdf"):
+                pdf_name += ".pdf"
+            primary_pdf_path = resolve_collision_path(out_dir, pdf_name, collision_mode)
+        merged_doc.set_metadata(
+            {
+                "title": f"{result.assembly_name} - Assembly Sequence",
+                "subject": f"Sequence source: {src_label}",
+                "keywords": f"STEP-to-Assembly, Sequence source: {src_label}",
+                "creator": "STEP-to-Assembly",
+            }
+        )
+        merged_doc.save(str(primary_pdf_path))
+        merged_doc.close()
+        for r in step_results:
+            if r["status"] == "ok" and not r["file_path"]:
+                r["file_path"] = str(primary_pdf_path)
+
+    if progress_cb:
+        progress_cb(100.0, f"Saved {primary_pdf_path.name if primary_pdf_path else 'export'}")
+
+    return {
+        "pdf_path": str(primary_pdf_path) if primary_pdf_path else None,
+        "extra_files": extra_files,
+        "step_results": step_results,
+    }
+
+
 def export_pdf_and_pngs(
     result: ImportResult,
     base_url: str,
@@ -368,9 +854,6 @@ def export_pdf_and_pngs(
     if not specs:
         specs = all_specs
 
-    page_w = "297mm" if result.settings.page_size == "A4" else "420mm"
-    page_h = "210mm" if result.settings.page_size == "A4" else "297mm"
-
     merged_doc = fitz.open()
     png_files: list[tuple[str, bytes]] = []
 
@@ -391,6 +874,8 @@ def export_pdf_and_pngs(
 
         total = len(specs)
         for idx, spec in enumerate(specs):
+            page_w, page_h, vp_w, vp_h = _spec_page_dims(spec, result.settings.page_size)
+            page.set_viewport_size({"width": vp_w, "height": vp_h})
             page.evaluate("async (s) => await window.renderSheet(s)", spec)
             page_pdf_bytes = page.pdf(
                 width=page_w,

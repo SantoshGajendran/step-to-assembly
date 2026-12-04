@@ -4,13 +4,16 @@ import { Html, Line, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { AssemblyNode, AssemblyStep, SubassemblySpec } from '../types';
+import type { AssemblyNode, AssemblyStep, CameraState, SubassemblySpec } from '../types';
+import { computeModelDiagonal, getEffectivePartDirection, getEffectivePartDistance } from '../utils/stepStore';
 
 const COLOR_OVERVIEW = '#8FA9D0';
 const COLOR_BASE = '#8FA9D0';
 const COLOR_NEW = '#3F7CCB';
 const COLOR_PREV = '#B9BCC1';
-const COLOR_HOVER = '#E4572E';
+const COLOR_HOVER = '#38BDF8';       // Light blue for hover
+const COLOR_SELECTED = '#F97316';    // Strong orange for selection
+const COLOR_SELECTED_EDGE = '#9A3412';
 const COLOR_ARROW = '#E4572E';
 const COLOR_EDGE = '#0B2A4A';
 const COLOR_GHOST = '#94A3B8';
@@ -19,12 +22,23 @@ export interface RecordViewState {
   enabled: boolean;
   sequencedLeafIds: Set<string>;
   justAddedLeafIds: Set<string>;
+  selectedLeafIds?: Set<string>;
+  hoveredLeafIds?: Set<string>;
+  searchMatchLeafIds?: Set<string> | null;
+  showOnlySearchResults?: boolean;
+  dimNonSelected?: boolean;
+  autoFrameSelected?: boolean;
+  focusSignal?: number;
   hiddenLeafIds: Set<string>;
   isolatedLeafIds: Set<string> | null;
   showGhosts: boolean;
   xrayMode: boolean;
   onRecordClick: (leafId: string) => void;
   onBoxSelectLeafIds: (leafIds: string[]) => void;
+  onToggleShowOnlySearch?: () => void;
+  onToggleDimOthers?: () => void;
+  onToggleAutoFrame?: () => void;
+  onIsolateSelected?: () => void;
 }
 
 export interface BuildPlaybackState {
@@ -65,6 +79,10 @@ interface ArrowSpec {
   start: [number, number, number];
   end: [number, number, number];
   dir: [number, number, number];
+}
+
+function normalizeExplodeDir(dir: [number, number, number]): [number, number, number] {
+  return dir[1] < -0.25 ? [dir[0], Math.abs(dir[1]), dir[2]] : dir;
 }
 
 function ExplodeArrow({ arrow, headSize }: { arrow: ArrowSpec; headSize: number }) {
@@ -128,8 +146,9 @@ function PartMesh({
     };
   }, [item.matrix]);
 
-  const fillColor = isHovered ? COLOR_HOVER : isSelected ? '#2563EB' : item.color;
-  const transparent = item.opacity < 1.0;
+  const fillColor = isSelected ? COLOR_SELECTED : isHovered ? COLOR_HOVER : item.color;
+  const transparent = item.opacity < 1.0 && !isSelected && !isHovered;
+  const effOpacity = isSelected || isHovered ? 1.0 : item.opacity;
 
   return (
     <group position={pos} quaternion={quat} scale={scale}>
@@ -150,10 +169,12 @@ function PartMesh({
       >
         <meshStandardMaterial
           color={fillColor}
+          emissive={isSelected ? '#EA580C' : isHovered ? '#0284C7' : '#000000'}
+          emissiveIntensity={isSelected ? 0.28 : isHovered ? 0.2 : 0}
           roughness={0.55}
           metalness={0.08}
           transparent={transparent}
-          opacity={item.opacity}
+          opacity={effOpacity}
           depthWrite={!transparent}
           polygonOffset
           polygonOffsetFactor={1}
@@ -163,9 +184,9 @@ function PartMesh({
       {!hideEdges && (
         <lineSegments geometry={asset.edges}>
           <lineBasicMaterial
-            color={isHovered ? '#7C2D12' : COLOR_EDGE}
+            color={isSelected ? COLOR_SELECTED_EDGE : isHovered ? '#0369A1' : COLOR_EDGE}
             transparent={transparent}
-            opacity={transparent ? 0.28 : 1.0}
+            opacity={transparent ? (effOpacity < 0.2 ? 0.09 : 0.22) : 1.0}
           />
         </lineSegments>
       )}
@@ -176,14 +197,82 @@ function PartMesh({
 function AutoFitCamera({
   bounds,
   resetSignal,
+  focusBounds,
+  focusSignal,
+  quadrant,
+  savedCamera,
+  lockCamera,
+  cameraBridgeRef,
 }: {
   bounds: THREE.Box3 | null;
   resetSignal: number;
+  focusBounds?: THREE.Box3 | null;
+  focusSignal?: number;
+  quadrant?: 'iso_ne' | 'iso_nw' | 'iso_se' | 'iso_sw' | 'custom';
+  savedCamera?: CameraState | null;
+  lockCamera?: boolean;
+  cameraBridgeRef?: React.MutableRefObject<{ getCamera: () => CameraState | null } | null>;
 }) {
   const { camera, size } = useThree();
   const controlsRef = useRef<any>(null);
 
   useEffect(() => {
+    if (!cameraBridgeRef) return;
+    cameraBridgeRef.current = {
+      getCamera: () => {
+        const tgt = controlsRef.current?.target;
+        return {
+          position: [camera.position.x, camera.position.y, camera.position.z],
+          target: tgt ? [tgt.x, tgt.y, tgt.z] : [0, 0, 0],
+          up: [camera.up.x, camera.up.y, camera.up.z],
+          zoom: (camera as THREE.OrthographicCamera).zoom ?? 1,
+        };
+      },
+    };
+  }, [camera, cameraBridgeRef]);
+
+  useEffect(() => {
+    if (!focusBounds || focusBounds.isEmpty() || !focusSignal) return;
+    const center = new THREE.Vector3();
+    const boxSize = new THREE.Vector3();
+    focusBounds.getCenter(center);
+    focusBounds.getSize(boxSize);
+    const maxDim = Math.max(boxSize.x, boxSize.y, boxSize.z, 80);
+    const dist = maxDim * 2.2;
+    camera.position.set(center.x - dist * 0.65, center.y + dist * 0.45, center.z + dist * 0.72);
+    camera.lookAt(center);
+    if (camera instanceof THREE.OrthographicCamera) {
+      const aspect = size.width / Math.max(1, size.height);
+      const halfH = maxDim * 0.95;
+      camera.top = halfH;
+      camera.bottom = -halfH;
+      camera.left = -halfH * aspect;
+      camera.right = halfH * aspect;
+      camera.zoom = 1;
+      camera.updateProjectionMatrix();
+    }
+    if (controlsRef.current) {
+      controlsRef.current.target.copy(center);
+      controlsRef.current.update();
+    }
+  }, [focusBounds, focusSignal, camera, size.width, size.height]);
+
+  useEffect(() => {
+    if (lockCamera) return;
+    if (savedCamera) {
+      camera.position.set(...savedCamera.position);
+      camera.up.set(...savedCamera.up);
+      camera.lookAt(...savedCamera.target);
+      if (camera instanceof THREE.OrthographicCamera) {
+        camera.zoom = savedCamera.zoom || 1;
+        camera.updateProjectionMatrix();
+      }
+      if (controlsRef.current) {
+        controlsRef.current.target.set(...savedCamera.target);
+        controlsRef.current.update();
+      }
+      return;
+    }
     if (!bounds || bounds.isEmpty()) return;
     const center = new THREE.Vector3();
     const boxSize = new THREE.Vector3();
@@ -192,7 +281,14 @@ function AutoFitCamera({
     const maxDim = Math.max(boxSize.x, boxSize.y, boxSize.z, 100);
     const dist = maxDim * 2.2;
 
-    camera.position.set(center.x - dist * 0.65, center.y + dist * 0.45, center.z + dist * 0.72);
+    const qSigns: Record<string, [number, number, number]> = {
+      iso_ne: [0.65, 0.45, 0.72],
+      iso_nw: [-0.65, 0.45, 0.72],
+      iso_se: [0.65, 0.45, -0.72],
+      iso_sw: [-0.65, 0.45, -0.72],
+    };
+    const [sx, sy, sz] = qSigns[quadrant ?? 'iso_ne'] ?? [-0.65, 0.45, 0.72];
+    camera.position.set(center.x + dist * sx, center.y + dist * sy, center.z + dist * sz);
     camera.up.set(0, 1, 0);
     camera.lookAt(center);
 
@@ -212,7 +308,7 @@ function AutoFitCamera({
       controlsRef.current.target.copy(center);
       controlsRef.current.update();
     }
-  }, [bounds, resetSignal, camera, size.width, size.height]);
+  }, [bounds, resetSignal, quadrant, savedCamera, lockCamera, camera, size.width, size.height]);
 
   return <OrbitControls ref={controlsRef} makeDefault enableDamping dampingFactor={0.08} />;
 }
@@ -271,7 +367,8 @@ export const CadViewer: React.FC<{
   activeSubassembly: SubassemblySpec | null;
   activeStep: AssemblyStep | null;
   previousLeafIds: Set<string>;
-  prevMode: 'grey' | 'transparent';
+  baseLeafIds?: Set<string>;
+  prevMode: 'grey' | 'transparent' | 'hidden';
   explodeFactor: number;
   hoveredId: string | null;
   selectedId: string | null;
@@ -279,12 +376,15 @@ export const CadViewer: React.FC<{
   onSelect: (id: string | null) => void;
   recordState?: RecordViewState;
   playbackState?: BuildPlaybackState;
+  cameraBridgeRef?: React.MutableRefObject<{ getCamera: () => CameraState | null } | null>;
+  holderHighlight?: { selectedLeafIds: Set<string>; holderLeafIds: Set<string> } | null;
 }> = ({
   tree,
   glbFiles,
   activeSubassembly,
   activeStep,
   previousLeafIds,
+  baseLeafIds,
   prevMode,
   explodeFactor,
   hoveredId,
@@ -293,6 +393,8 @@ export const CadViewer: React.FC<{
   onSelect,
   recordState,
   playbackState,
+  cameraBridgeRef,
+  holderHighlight,
 }) => {
   const [assets, setAssets] = useState<Map<string, MeshAsset>>(new Map());
   const [resetSignal, setResetSignal] = useState(0);
@@ -366,7 +468,8 @@ export const CadViewer: React.FC<{
           if (idx > activeIdx) return;
           const isMoving = idx === activeIdx && cur < flat.length;
           const offsetScale = isMoving ? slideFactor : 0;
-          const offset = new THREE.Vector3(...sp.remove_dir)
+          const normDir = normalizeExplodeDir(sp.remove_dir);
+          const offset = new THREE.Vector3(...normDir)
             .normalize()
             .multiplyScalar(sp.explode_dist * offsetScale);
 
@@ -384,7 +487,7 @@ export const CadViewer: React.FC<{
             const c = new THREE.Vector3(...sp.center);
             const curPos = c.clone().add(offset);
             if (playbackState.showArrows && offsetScale > 0.04) {
-              const d = new THREE.Vector3(...sp.remove_dir).normalize().negate();
+              const d = new THREE.Vector3(...normDir).normalize().negate();
               arrowList.push({
                 id: sp.unit_id,
                 start: [curPos.x, curPos.y, curPos.z],
@@ -408,7 +511,8 @@ export const CadViewer: React.FC<{
           const isMoving = sIdx === activeStepIdx && cur < playbackState.steps.length;
           const offsetScale = isMoving ? slideFactor : 0;
           for (const sp of st.parts) {
-            const offset = new THREE.Vector3(...sp.remove_dir)
+            const normDir = normalizeExplodeDir(sp.remove_dir);
+            const offset = new THREE.Vector3(...normDir)
               .normalize()
               .multiplyScalar(sp.explode_dist * offsetScale);
             for (const lid of sp.leaf_ids) {
@@ -424,7 +528,7 @@ export const CadViewer: React.FC<{
               const c = new THREE.Vector3(...sp.center);
               const curPos = c.clone().add(offset);
               if (playbackState.showArrows && offsetScale > 0.04) {
-                const d = new THREE.Vector3(...sp.remove_dir).normalize().negate();
+                const d = new THREE.Vector3(...normDir).normalize().negate();
                 arrowList.push({
                   id: sp.unit_id,
                   start: [curPos.x, curPos.y, curPos.z],
@@ -445,17 +549,40 @@ export const CadViewer: React.FC<{
 
     if (recordState?.enabled) {
       const outItems: InstanceRenderItem[] = [];
+      const hasSelection = (recordState.selectedLeafIds?.size ?? 0) > 0;
+      const searchSet = recordState.searchMatchLeafIds;
       for (const node of allLeaves) {
         if (recordState.hiddenLeafIds.has(node.id)) continue;
         if (recordState.isolatedLeafIds && !recordState.isolatedLeafIds.has(node.id)) continue;
+        if (recordState.showOnlySearchResults && searchSet && !searchSet.has(node.id)) continue;
 
+        const isSel = recordState.selectedLeafIds?.has(node.id) ?? false;
         const isJust = recordState.justAddedLeafIds.has(node.id);
         const isSeq = recordState.sequencedLeafIds.has(node.id);
-        if (!isJust && !isSeq && !recordState.showGhosts) continue;
+        const isSearchHit = searchSet ? searchSet.has(node.id) : false;
+        if (!isSel && !isJust && !isSeq && !isSearchHit && !recordState.showGhosts) continue;
 
         const m = new THREE.Matrix4().fromArray(node.transform).transpose();
-        const color = isJust ? COLOR_NEW : isSeq ? COLOR_PREV : COLOR_GHOST;
-        const opacity = isJust || isSeq ? (recordState.xrayMode && !isJust ? 0.45 : 1.0) : recordState.xrayMode ? 0.22 : 0.14;
+        const color = isJust
+          ? COLOR_NEW
+          : isSeq
+          ? COLOR_PREV
+          : isSearchHit && !recordState.showOnlySearchResults
+          ? '#FDE047'
+          : COLOR_GHOST;
+        let opacity =
+          isJust || isSeq
+            ? recordState.xrayMode && !isJust
+              ? 0.45
+              : 1.0
+            : isSearchHit
+            ? 0.45
+            : recordState.xrayMode
+            ? 0.12
+            : 0.06;
+        if (recordState.dimNonSelected && hasSelection && !isSel) {
+          opacity = 0.14;
+        }
         outItems.push({ node, matrix: m, color, opacity });
       }
       return { items: outItems, arrows: arrowList, activeLabels: labelList };
@@ -480,16 +607,53 @@ export const CadViewer: React.FC<{
     }
 
     if (activeStep) {
-      const newLeafToPart = new Map<string, typeof activeStep.parts[number]>();
+      const cfg = activeStep.config;
+      const effExplode = cfg?.explode_factor ?? explodeFactor;
+      const effPrevMode = cfg?.previous_parts_mode ?? prevMode;
+      const newColor = cfg?.new_parts_color ?? COLOR_NEW;
+      const showArrows = cfg?.show_arrows ?? true;
+      const showLabels = cfg?.show_labels ?? true;
+      const baseVisible = cfg?.base_part_always_visible ?? true;
+      const autoSpacing = cfg?.auto_spacing ?? true;
+      const modelDiag = computeModelDiagonal(tree);
+
+      const partRanks = new Map<string, number>();
       for (const sp of activeStep.parts) {
-        for (const lid of sp.leaf_ids) {
-          newLeafToPart.set(lid, sp);
+        if (!partRanks.has(sp.part_no)) partRanks.set(sp.part_no, partRanks.size);
+      }
+
+      const partById = new Map(activeStep.parts.map((p) => [p.unit_id, p]));
+      const computePartOffset = (sp: typeof activeStep.parts[number], visited = new Set<string>()): THREE.Vector3 => {
+        if (visited.has(sp.unit_id)) return new THREE.Vector3();
+        visited.add(sp.unit_id);
+        const rank = partRanks.get(sp.part_no) ?? 0;
+        const staggerMult = !autoSpacing
+          ? 1.0
+          : activeStep.step_number === 1 && rank === 0
+          ? 0.0
+          : 0.55 + 0.55 * (rank - (activeStep.step_number === 1 ? 1 : 0));
+        const baseDist = getEffectivePartDistance(sp, modelDiag, 1.0);
+        const effDist = baseDist * staggerMult;
+        const dir = normalizeExplodeDir(getEffectivePartDirection(sp));
+        const localOffset = new THREE.Vector3(...dir).normalize().multiplyScalar(effDist * effExplode);
+        if (sp.move_with_parent_id && partById.has(sp.move_with_parent_id)) {
+          localOffset.add(computePartOffset(partById.get(sp.move_with_parent_id)!, visited));
         }
-        if (explodeFactor > 0.05) {
+        return localOffset;
+      };
+
+      const newLeafToPart = new Map<string, { sp: typeof activeStep.parts[number]; offset: THREE.Vector3; dir: [number, number, number] }>();
+      for (const sp of activeStep.parts) {
+        const offset = computePartOffset(sp);
+        const dir = normalizeExplodeDir(getEffectivePartDirection(sp));
+
+        for (const lid of sp.leaf_ids) {
+          newLeafToPart.set(lid, { sp, offset, dir });
+        }
+        if (showArrows && effExplode > 0.05 && offset.length() > 10.0) {
           const c = new THREE.Vector3(...sp.center);
-          const d = new THREE.Vector3(...sp.remove_dir).normalize();
-          const start = c.clone().addScaledVector(d, sp.explode_dist * explodeFactor);
-          const installDir = d.clone().negate();
+          const start = c.clone().add(offset);
+          const installDir = offset.clone().negate().normalize();
           arrowList.push({
             id: sp.unit_id,
             start: [start.x, start.y, start.z],
@@ -497,27 +661,36 @@ export const CadViewer: React.FC<{
             dir: [installDir.x, installDir.y, installDir.z],
           });
         }
+        if (showLabels) {
+          const c = new THREE.Vector3(...sp.center).add(offset);
+          labelList.push({
+            id: sp.unit_id,
+            part_no: sp.part_no,
+            pos: [c.x, c.y, c.z],
+          });
+        }
       }
 
       const outItems: InstanceRenderItem[] = [];
       for (const node of allLeaves) {
-        const sp = newLeafToPart.get(node.id);
-        if (sp) {
+        const entry = newLeafToPart.get(node.id);
+        if (entry) {
           const m = new THREE.Matrix4().fromArray(node.transform).transpose();
-          if (explodeFactor > 0) {
-            const offset = new THREE.Vector3(...sp.remove_dir)
-              .normalize()
-              .multiplyScalar(sp.explode_dist * explodeFactor);
-            m.premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
+          if (entry.offset.lengthSq() > 0) {
+            m.premultiply(
+              new THREE.Matrix4().makeTranslation(entry.offset.x, entry.offset.y, entry.offset.z)
+            );
           }
-          outItems.push({ node, matrix: m, color: COLOR_NEW, opacity: 1.0 });
+          outItems.push({ node, matrix: m, color: newColor, opacity: 1.0 });
         } else if (previousLeafIds.has(node.id)) {
+          const isBase = baseLeafIds?.has(node.id) ?? false;
+          if (effPrevMode === 'hidden' && !(baseVisible && isBase)) continue;
           const m = new THREE.Matrix4().fromArray(node.transform).transpose();
           outItems.push({
             node,
             matrix: m,
             color: COLOR_PREV,
-            opacity: prevMode === 'transparent' ? 0.25 : 1.0,
+            opacity: effPrevMode === 'transparent' ? 0.25 : 1.0,
           });
         }
       }
@@ -525,16 +698,30 @@ export const CadViewer: React.FC<{
     }
 
     return {
-      items: allLeaves.map((node) => ({
-        node,
-        matrix: new THREE.Matrix4().fromArray(node.transform).transpose(),
-        color: COLOR_OVERVIEW,
-        opacity: 1.0,
-      })),
+      items: allLeaves.map((node) => {
+        let color = COLOR_OVERVIEW;
+        let opacity = 1.0;
+        if (holderHighlight && (holderHighlight.selectedLeafIds.size > 0 || holderHighlight.holderLeafIds.size > 0)) {
+          if (holderHighlight.selectedLeafIds.has(node.id)) {
+            color = COLOR_SELECTED;
+          } else if (holderHighlight.holderLeafIds.has(node.id)) {
+            color = '#10B981';
+          } else {
+            color = '#CBD5E1';
+            opacity = 0.28;
+          }
+        }
+        return {
+          node,
+          matrix: new THREE.Matrix4().fromArray(node.transform).transpose(),
+          color,
+          opacity,
+        };
+      }),
       arrows: arrowList,
       activeLabels: labelList,
     };
-  }, [tree, activeSubassembly, activeStep, previousLeafIds, prevMode, explodeFactor, recordState, playbackState]);
+  }, [tree, activeSubassembly, activeStep, previousLeafIds, baseLeafIds, prevMode, explodeFactor, recordState, playbackState, holderHighlight]);
 
   const bounds = useMemo(() => {
     const box = new THREE.Box3();
@@ -554,6 +741,19 @@ export const CadViewer: React.FC<{
     return box.isEmpty() ? null : box;
   }, [items, arrows, tree, playbackState?.enabled, playbackState?.autoFrame]);
 
+  const focusBounds = useMemo(() => {
+    const sel = recordState?.selectedLeafIds;
+    if (!sel || sel.size === 0) return null;
+    const b = new THREE.Box3();
+    for (const it of items) {
+      if (sel.has(it.node.id) && it.node.bbox) {
+        b.expandByPoint(new THREE.Vector3(...it.node.bbox.min));
+        b.expandByPoint(new THREE.Vector3(...it.node.bbox.max));
+      }
+    }
+    return b.isEmpty() ? null : b;
+  }, [items, recordState?.selectedLeafIds]);
+
   const arrowHeadSize = useMemo(() => {
     if (!bounds) return 24;
     const s = new THREE.Vector3();
@@ -565,6 +765,16 @@ export const CadViewer: React.FC<{
     () => items.find((i) => i.node.id === hoveredId)?.node ?? null,
     [items, hoveredId]
   );
+
+  const hoveredParentPartNo = useMemo(() => {
+    if (!hoveredNode) return null;
+    for (const unit of tree.children) {
+      if (unit.id === hoveredNode.id) return null;
+      const leaves = collectLeaves(unit);
+      if (leaves.some((l) => l.id === hoveredNode.id)) return unit.part_no || unit.step_name;
+    }
+    return null;
+  }, [tree, hoveredNode]);
 
   return (
     <div
@@ -599,7 +809,19 @@ export const CadViewer: React.FC<{
         <directionalLight position={[-1200, -800, -1000]} intensity={0.35} />
         <directionalLight position={[0, -1200, 1000]} intensity={0.25} />
 
-        <AutoFitCamera bounds={bounds} resetSignal={resetSignal} />
+        <AutoFitCamera
+          bounds={bounds}
+          resetSignal={resetSignal}
+          focusBounds={focusBounds}
+          quadrant={activeStep?.config?.quadrant}
+          savedCamera={activeStep?.config?.camera_state}
+          lockCamera={activeStep?.config?.lock_camera}
+          cameraBridgeRef={cameraBridgeRef}
+          focusSignal={
+            (recordState?.focusSignal ?? 0) +
+            (recordState?.autoFrameSelected && focusBounds ? recordState.selectedLeafIds?.size ?? 0 : 0)
+          }
+        />
         {recordState?.enabled && (
           <BoxSelectHelper items={items} boxRect={boxRect} onComplete={recordState.onBoxSelectLeafIds} />
         )}
@@ -612,9 +834,18 @@ export const CadViewer: React.FC<{
               key={item.node.id}
               item={item}
               asset={asset}
-              isHovered={hoveredId === item.node.id}
-              isSelected={selectedId === item.node.id}
-              hideEdges={!!(playbackState?.enabled && playbackState.isPlaying && item.color === COLOR_PREV)}
+              isHovered={
+                hoveredId === item.node.id ||
+                (recordState?.hoveredLeafIds?.has(item.node.id) ?? false)
+              }
+              isSelected={
+                selectedId === item.node.id ||
+                (recordState?.selectedLeafIds?.has(item.node.id) ?? false)
+              }
+              hideEdges={
+                (activeStep?.config?.show_edges === false) ||
+                !!(playbackState?.enabled && playbackState.isPlaying && item.color === COLOR_PREV)
+              }
               onHover={onHover}
               onSelect={(id) => {
                 if (recordState?.enabled && id && !boxRect) {
@@ -632,7 +863,7 @@ export const CadViewer: React.FC<{
         ))}
 
         {activeLabels.map((lbl) => (
-          <Html key={lbl.id} position={lbl.pos} center style={{ pointerEvents: 'none' }}>
+          <Html key={lbl.id} position={lbl.pos} center zIndexRange={[10, 0]} style={{ pointerEvents: 'none' }}>
             <div className="px-1.5 py-0.5 rounded bg-[#FBF3D5] border border-[#0B2A4A] text-[#0B2A4A] text-[10px] font-bold shadow-sm whitespace-nowrap">
               {lbl.part_no}
             </div>
@@ -652,7 +883,59 @@ export const CadViewer: React.FC<{
         />
       )}
 
-      <div className="absolute top-3 right-3 flex items-center gap-2">
+      <div className="absolute top-3 right-3 flex items-center gap-1.5 flex-wrap justify-end">
+        {recordState?.enabled && (
+          <>
+            {recordState.onToggleAutoFrame && (
+              <button
+                type="button"
+                onClick={recordState.onToggleAutoFrame}
+                className={`px-2 py-1 text-xs font-semibold rounded shadow-sm border ${
+                  recordState.autoFrameSelected
+                    ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]'
+                    : 'bg-white/95 text-[#0B2A4A] border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                Auto-frame
+              </button>
+            )}
+            {recordState.onToggleDimOthers && (
+              <button
+                type="button"
+                onClick={recordState.onToggleDimOthers}
+                className={`px-2 py-1 text-xs font-semibold rounded shadow-sm border ${
+                  recordState.dimNonSelected
+                    ? 'bg-orange-500 text-white border-orange-600'
+                    : 'bg-white/95 text-[#0B2A4A] border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                Dim others
+              </button>
+            )}
+            {recordState.onIsolateSelected && (recordState.selectedLeafIds?.size ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={recordState.onIsolateSelected}
+                className="px-2 py-1 text-xs font-semibold bg-white/95 border border-orange-400 text-orange-700 rounded shadow-sm hover:bg-orange-50"
+              >
+                Isolate
+              </button>
+            )}
+            {recordState.onToggleShowOnlySearch && (
+              <button
+                type="button"
+                onClick={recordState.onToggleShowOnlySearch}
+                className={`px-2 py-1 text-xs font-semibold rounded shadow-sm border ${
+                  recordState.showOnlySearchResults
+                    ? 'bg-yellow-400 text-slate-900 border-yellow-500'
+                    : 'bg-white/95 text-[#0B2A4A] border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                Only search
+              </button>
+            )}
+          </>
+        )}
         <button
           onClick={() => setResetSignal((s) => s + 1)}
           className="px-2.5 py-1 text-xs font-semibold bg-white/95 border border-slate-300 rounded shadow-sm hover:bg-slate-100 text-[#0B2A4A]"
@@ -663,6 +946,9 @@ export const CadViewer: React.FC<{
 
       {hoveredNode && (
         <div className="absolute bottom-3 left-3 px-3 py-1.5 bg-[#FBF3D5] border border-[#0B2A4A] rounded shadow-sm text-xs text-[#0B2A4A]">
+          {hoveredParentPartNo && (
+            <span className="font-semibold text-slate-600 mr-1">{hoveredParentPartNo} ›</span>
+          )}
           <span className="font-bold">{hoveredNode.part_no}</span>
           <span className="ml-2 text-slate-600">{hoveredNode.step_name}</span>
         </div>

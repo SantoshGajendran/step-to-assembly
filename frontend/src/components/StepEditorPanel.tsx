@@ -1,6 +1,24 @@
-import React from 'react';
-import { ArrowDown, ArrowUp, Merge, Scissors } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, ArrowDown, ArrowUp, FileDown, Merge, RefreshCw, Scissors } from 'lucide-react';
 import type { AssemblyStep, StepPart } from '../types';
+
+export interface WhyOrderData {
+  violations: Array<{ unit_ids: string[]; part_nos: string[]; rules: string[] }>;
+  disagreements: Array<{ unit_id: string; part_no: string; forward_free: boolean; reverse_free: boolean }>;
+  by_unit_id: Record<
+    string,
+    {
+      unit_id: string;
+      part_no: string;
+      role: string;
+      holders: string[];
+      holder_ids: string[];
+      grounded: boolean;
+      rule: string;
+      violation: boolean;
+    }
+  >;
+}
 
 const AXES: { label: string; vec: [number, number, number] }[] = [
   { label: '+X', vec: [1, 0, 0] },
@@ -13,36 +31,143 @@ const AXES: { label: string; vec: [number, number, number] }[] = [
 
 export const StepListEditor: React.FC<{
   steps: AssemblyStep[];
-  activeStepIdx: number | null;
-  onSelectStep: (idx: number) => void;
-  onMovePart: (fromStepIdx: number, unitId: string, toStepIdx: number) => void;
-  onReorderStep: (idx: number, delta: -1 | 1) => void;
-  onSplitStep: (idx: number) => void;
-  onMergeNext: (idx: number) => void;
+  activeStepId: string | null;
+  hasManualOrLocked?: boolean;
+  whyOrder?: WhyOrderData | null;
+  onSelectStep: (stepId: string) => void;
+  onMovePart: (fromStepId: string, unitId: string, toStepId: string) => void;
+  onReorderStep: (stepId: string, delta: -1 | 1) => void;
+  onSplitStep: (stepId: string) => void;
+  onMergeNext: (stepId: string) => void;
+  onExportStep?: (stepId: string) => void;
+  onRegenerateSequence?: (mode: 'all' | 'unlocked_only') => void;
+  onJumpToPart?: (unitId: string) => void;
 }> = ({
   steps,
-  activeStepIdx,
+  activeStepId,
+  hasManualOrLocked,
+  whyOrder,
   onSelectStep,
   onMovePart,
   onReorderStep,
   onSplitStep,
   onMergeNext,
+  onExportStep,
+  onRegenerateSequence,
+  onJumpToPart,
 }) => {
+  const [confirmRegen, setConfirmRegen] = useState(false);
+
+  if (steps.length === 0) {
+    return (
+      <div className="p-4 text-center text-xs text-slate-500 border border-dashed border-slate-300 rounded-lg m-2.5 bg-slate-50 space-y-2">
+        <div>
+          No steps yet. Create a step first using <strong>Record Sequence</strong> or{' '}
+          <strong>Step Board</strong>.
+        </div>
+        {onRegenerateSequence && (
+          <button
+            onClick={() => onRegenerateSequence('all')}
+            className="px-2.5 py-1 rounded bg-[#0B2A4A] text-white text-[11px] font-semibold inline-flex items-center gap-1"
+          >
+            <RefreshCw size={11} /> Regenerate suggested sequence
+          </button>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="p-2.5 space-y-2">
+      {onRegenerateSequence && (
+        <div className="space-y-1.5">
+          <button
+            onClick={() => {
+              if (hasManualOrLocked) setConfirmRegen((v) => !v);
+              else onRegenerateSequence('all');
+            }}
+            className="w-full py-1.5 px-2 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[#0B2A4A] text-[11px] font-semibold flex items-center justify-center gap-1.5"
+          >
+            <RefreshCw size={12} /> Regenerate suggested sequence
+          </button>
+          {confirmRegen && (
+            <div className="p-2 rounded bg-amber-50 border border-amber-300 text-[10px] text-amber-900 space-y-1.5">
+              <div className="font-semibold">
+                Manual or locked steps detected. Choose how to regenerate:
+              </div>
+              <div className="flex flex-wrap gap-1">
+                <button
+                  onClick={() => {
+                    setConfirmRegen(false);
+                    onRegenerateSequence('unlocked_only');
+                  }}
+                  className="px-2 py-0.5 rounded bg-[#0B2A4A] text-white font-semibold"
+                >
+                  Regenerate only unlocked steps
+                </button>
+                <button
+                  onClick={() => {
+                    setConfirmRegen(false);
+                    onRegenerateSequence('all');
+                  }}
+                  className="px-2 py-0.5 rounded border border-amber-600 bg-white font-semibold"
+                >
+                  Overwrite all
+                </button>
+                <button
+                  onClick={() => setConfirmRegen(false)}
+                  className="px-2 py-0.5 rounded border border-slate-300 bg-white"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {whyOrder && whyOrder.violations.length > 0 && (
+        <div
+          data-testid="sequence-violations-box"
+          className="p-2 rounded bg-amber-50 border border-amber-300 text-[10px] text-amber-900 space-y-1"
+        >
+          <div className="font-bold flex items-center gap-1">
+            <AlertTriangle size={11} className="text-amber-600" />
+            {whyOrder.violations.length} sequence warning(s)
+          </div>
+          <div className="max-h-24 overflow-y-auto space-y-1">
+            {whyOrder.violations.slice(0, 6).map((v, idx) => (
+              <div key={idx} className="flex items-center justify-between gap-1">
+                <span className="truncate" title={v.rules.join('; ')}>
+                  <strong>{v.part_nos[0]}</strong>: {v.rules[0]}
+                </span>
+                {onJumpToPart && v.unit_ids[0] && (
+                  <button
+                    onClick={() => onJumpToPart(v.unit_ids[0])}
+                    className="px-1.5 py-0.5 rounded bg-white border border-amber-400 text-[9px] font-semibold shrink-0 hover:bg-amber-100"
+                  >
+                    Jump
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {steps.map((s, idx) => {
-        const isActive = activeStepIdx === idx;
+        const sid = s.step_id ?? String(idx);
+        const isActive = activeStepId !== null && s.step_id === activeStepId;
         return (
           <div
-            key={`${s.step_number}-${idx}`}
-            onClick={() => onSelectStep(idx)}
+            key={sid}
+            data-step-id={sid}
+            onClick={() => onSelectStep(sid)}
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
               const raw = e.dataTransfer.getData('application/json');
               if (!raw) return;
-              const { fromIdx, unitId } = JSON.parse(raw);
-              if (fromIdx !== idx) onMovePart(fromIdx, unitId, idx);
+              const { fromStepId, unitId } = JSON.parse(raw);
+              if (fromStepId && fromStepId !== sid) onMovePart(fromStepId, unitId, sid);
             }}
             className={`p-2 rounded-lg border cursor-pointer transition-all ${
               isActive
@@ -53,8 +178,17 @@ export const StepListEditor: React.FC<{
             <div className="flex items-center justify-between gap-1">
               <span className="text-xs font-bold text-[#0B2A4A] truncate">{s.title}</span>
               <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                {onExportStep && (
+                  <button
+                    onClick={() => onExportStep(sid)}
+                    className="p-0.5 rounded hover:bg-slate-200 text-[#1657B4]"
+                    title="Export this step"
+                  >
+                    <FileDown size={12} />
+                  </button>
+                )}
                 <button
-                  onClick={() => onReorderStep(idx, -1)}
+                  onClick={() => onReorderStep(sid, -1)}
                   disabled={idx === 0}
                   className="p-0.5 rounded hover:bg-slate-200 disabled:opacity-30"
                   title="Move step up"
@@ -62,7 +196,7 @@ export const StepListEditor: React.FC<{
                   <ArrowUp size={12} />
                 </button>
                 <button
-                  onClick={() => onReorderStep(idx, 1)}
+                  onClick={() => onReorderStep(sid, 1)}
                   disabled={idx === steps.length - 1}
                   className="p-0.5 rounded hover:bg-slate-200 disabled:opacity-30"
                   title="Move step down"
@@ -71,7 +205,7 @@ export const StepListEditor: React.FC<{
                 </button>
                 {s.parts.length >= 2 && (
                   <button
-                    onClick={() => onSplitStep(idx)}
+                    onClick={() => onSplitStep(sid)}
                     className="p-0.5 rounded hover:bg-slate-200 text-slate-600"
                     title="Split step"
                   >
@@ -80,7 +214,7 @@ export const StepListEditor: React.FC<{
                 )}
                 {idx < steps.length - 1 && (
                   <button
-                    onClick={() => onMergeNext(idx)}
+                    onClick={() => onMergeNext(sid)}
                     className="p-0.5 rounded hover:bg-slate-200 text-slate-600"
                     title="Merge with next step"
                   >
@@ -99,7 +233,7 @@ export const StepListEditor: React.FC<{
                     e.stopPropagation();
                     e.dataTransfer.setData(
                       'application/json',
-                      JSON.stringify({ fromIdx: idx, unitId: p.unit_id })
+                      JSON.stringify({ fromStepId: sid, unitId: p.unit_id })
                     );
                   }}
                   className="px-1.5 py-0.5 rounded bg-[#FBF3D5] border border-[#0B2A4A]/40 text-[10px] font-semibold text-[#0B2A4A] cursor-grab active:cursor-grabbing"
