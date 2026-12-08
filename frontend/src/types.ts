@@ -27,6 +27,7 @@ export interface BomLine {
   step_name: string;
   node_type: 'subassembly' | 'part';
   volume_mm3: number;
+  item_no?: number | null;
 }
 
 export interface DuplicateWarning {
@@ -88,6 +89,12 @@ export interface StepPart {
   role?: string | null;
   confidence?: number | null;
   explode_override?: boolean;
+  item_no?: number | null;
+  manual_insertion?: boolean;
+  manual_reason?: string | null;
+  manual_fingerprint?: string | null;
+  collision_free_with_loose_fit?: boolean | null;
+  requires_loose_fit?: boolean;
 }
 
 export interface StepCamera {
@@ -111,6 +118,23 @@ export interface CustomSubassemblyGroup {
 
 export type ExportLanguage = 'en' | 'de' | 'fr' | 'es' | 'ta' | 'ja';
 
+export type JointStateChoice = 'placed' | 'loose' | 'snug' | 'final';
+export type StepOperationChoice = 'place' | 'fit_loose' | 'close' | 'fasten' | 'torque' | 'route' | 'inspect';
+
+export interface JointSpec {
+  joint_id: string;
+  kind: 'bolt' | 'clip' | 'weld' | 'press' | 'friction' | 'heuristic';
+  fastener_unit_id: string;
+  part_no: string;
+  host_unit_id: string;
+  host_part_no: string;
+  mate_unit_ids?: string[];
+  count: number;
+  tool_access_dir?: number[] | null;
+  confirmed: boolean;
+  group_key: string;
+}
+
 export interface AssemblyStep {
   step_number: number;
   title: string;
@@ -119,6 +143,15 @@ export interface AssemblyStep {
   parts: StepPart[];
   source?: 'auto' | 'manual';
   locked?: boolean;
+  operation?: StepOperationChoice;
+  sub_operations?: string[];
+  station?: string | null;
+  joint_state?: JointStateChoice | null;
+  joint_ids?: string[];
+  gate_check?: string | null;
+  reason?: string | null;
+  requires_loose_fit?: boolean;
+  working_part_order?: string[];
   tools_required?: string[];
   torque_spec?: string | null;
   safety_warning?: string | null;
@@ -146,6 +179,53 @@ export interface SequenceConstraint {
   unit_or_part_nos?: string[];
 }
 
+export type SequenceStrategyChoice =
+  | 'auto'
+  | 'outside_in'
+  | 'exposure_peel'
+  | 'bottom_up'
+  | 'inside_out'
+  | 'subassembly_first'
+  | 'axial_stack'
+  | 'line_sweep';
+
+export type CategoryProfileChoice =
+  | 'generic'
+  | 'enclosure'
+  | 'mechanical_frame'
+  | 'electrical_panel';
+
+export interface SequenceDiagnosticIssue {
+  issue_id: string;
+  severity: 'error' | 'warning' | 'info';
+  kind: 'support' | 'interlock' | 'intra_step' | 'joint' | 'access' | 'process';
+  step_number: number;
+  unit_id: string;
+  part_no: string;
+  blocked_by: string[];
+  blocked_by_ids?: string[];
+  knock_on_count: number;
+  instance_count: number;
+  message: string;
+  suggestion: string;
+  can_accept_manual: boolean;
+  manual_reason?: string | null;
+}
+
+export interface StrategyScore {
+  id: Exclude<SequenceStrategyChoice, 'auto'>;
+  label: string;
+  warnings: number;
+  unresolved_errors?: number;
+  unresolved_warnings?: number;
+  support_warnings: number;
+  interlock_warnings: number;
+  steps: number;
+  effort_score?: number;
+  fixture_flips?: number;
+  loose_rehandling?: number;
+}
+
 export interface ProjectSettings {
   tolerance_mm: number;
   max_parts_per_step: number;
@@ -171,6 +251,18 @@ export interface ProjectSettings {
   flattened_subassembly_ids?: string[];
   group_identical_fasteners?: boolean;
   sequence_constraints?: SequenceConstraint[];
+  item_numbers?: Record<string, number>;
+  part_no_overrides?: Record<string, string>;
+  sequence_strategy?: SequenceStrategyChoice;
+  category_profile?: CategoryProfileChoice;
+  fastener_order?: 'after_host' | 'batch_end';
+  line_axis?: '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z' | null;
+  exposure_band_margin?: number;
+  role_overrides?: Record<string, 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door'>;
+  reference_sequence?: Array<{ instance_path?: string | null; part_no?: string | null; step_number: number }>;
+  joints?: JointSpec[];
+  learned_rules?: SequenceConstraint[];
+  solver_rule_version?: number;
 }
 
 export interface ImportResult {

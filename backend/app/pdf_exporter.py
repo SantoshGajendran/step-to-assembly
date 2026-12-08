@@ -89,6 +89,86 @@ def filter_subassemblies(
     return [s for s in result.subassemblies if _subassembly_key(s) in allowed]
 
 
+def _assign_stable_item_numbers(result: ImportResult, active_steps) -> tuple[dict[str, int], dict[tuple[str, str], int]]:
+    """
+    Assign deterministic 1-based Item # persisted by stable unit/instance key first,
+    then shared consistently per (part_no, step_name) BOM group across all sheets.
+    """
+    item_map = dict(result.settings.item_numbers or {})
+    next_num = (max(item_map.values()) + 1) if item_map else 1
+    bom_item_map: dict[tuple[str, str], int] = {}
+
+    def _alloc(unit_key: str, part_no: str, step_name: str) -> int:
+        nonlocal next_num
+        bkey = (part_no, step_name)
+        bkey_str = f"{part_no}::{step_name}"
+        if bkey in bom_item_map:
+            val = bom_item_map[bkey]
+            if unit_key and unit_key not in item_map:
+                item_map[unit_key] = val
+            return val
+        existing = item_map.get(unit_key) if unit_key else None
+        if existing is None:
+            existing = item_map.get(bkey_str)
+        if existing is None:
+            existing = next_num
+            next_num += 1
+        bom_item_map[bkey] = existing
+        item_map[bkey_str] = existing
+        if unit_key:
+            item_map[unit_key] = existing
+        return existing
+
+    for st in active_steps:
+        for sp in st.parts:
+            ukey = sp.instance_path or sp.unit_id
+            _alloc(ukey, sp.part_no, sp.step_name)
+
+    for b in result.top_level_bom:
+        _alloc("", b.part_no, b.step_name)
+
+    return item_map, bom_item_map
+
+
+def _build_part_no_resolver(result: ImportResult):
+    """Resolve UI part_no_overrides saved by leaf.id, unit_id, instance_path, or part_no."""
+    overrides = result.settings.part_no_overrides or {}
+    bom_key_map: dict[tuple[str, str], str] = {}
+    if overrides:
+        for leaf in _collect_leaves(result.tree):
+            ov = overrides.get(leaf.id) or (
+                overrides.get(leaf.instance_path) if leaf.instance_path else None
+            )
+            if ov:
+                bom_key_map[(leaf.part_no or leaf.step_name, leaf.step_name)] = ov
+
+    def _resolve(
+        part_no: str,
+        step_name: str = "",
+        *,
+        unit_id: str = "",
+        leaf_ids: Optional[list[str]] = None,
+        instance_path: str = "",
+    ) -> str:
+        if not overrides:
+            return part_no
+        if leaf_ids:
+            for lid in leaf_ids:
+                if lid in overrides:
+                    return overrides[lid]
+        if unit_id and unit_id in overrides:
+            return overrides[unit_id]
+        if instance_path and instance_path in overrides:
+            return overrides[instance_path]
+        if part_no in overrides:
+            return overrides[part_no]
+        if step_name and (part_no, step_name) in bom_key_map:
+            return bom_key_map[(part_no, step_name)]
+        return part_no
+
+    return _resolve
+
+
 def plan_sheets(
     result: ImportResult,
     lock_camera: bool = False,
@@ -106,6 +186,8 @@ def plan_sheets(
     today_str = date.today().isoformat()
     active_steps, _ = _resolve_steps_for_export(result, sequence_source)
     active_subs = filter_subassemblies(result, include_subassemblies, included_subassembly_ids)
+    item_map, bom_item_map = _assign_stable_item_numbers(result, active_steps)
+    resolve_part_no = _build_part_no_resolver(result)
     page_size = result.settings.page_size
     company_name = result.settings.company_name or ""
     lang = result.settings.export_language or "en"
@@ -116,10 +198,16 @@ def plan_sheets(
         "logo_data_uri": result.settings.logo_data_uri or "",
         "monochrome_print": bool(result.settings.monochrome_print),
         "strings": strings,
+        "item_numbers": item_map,
     }
 
+    def _enrich_bom_row(b):
+        pno = resolve_part_no(b.part_no, b.step_name)
+        ino = b.item_no if b.item_no is not None else bom_item_map.get((b.part_no, b.step_name))
+        return b.model_copy(update={"part_no": pno, "item_no": ino})
+
     # Sheet 1: Overview — order top-level BOM by installation sequence (BOM invariant across sub toggle)
-    bom_by_key = {(b.part_no, b.step_name): b for b in result.top_level_bom}
+    bom_by_key = {(b.part_no, b.step_name): _enrich_bom_row(b) for b in result.top_level_bom}
     ordered_bom = []
     seen_bom_keys = set()
     for st in active_steps:
@@ -132,7 +220,7 @@ def plan_sheets(
         k = (b.part_no, b.step_name)
         if k not in seen_bom_keys:
             seen_bom_keys.add(k)
-            ordered_bom.append(b)
+            ordered_bom.append(bom_by_key.get(k, _enrich_bom_row(b)))
 
     base_overview_rows = 24 if page_size == "A4" else 38
     max_cont_rows = 34 if page_size == "A4" else 52
@@ -260,13 +348,23 @@ def plan_sheets(
                     "transform": tr_mat,
                     "role": role,
                     "label_id": label_counter,
-                    "part_no": sp.part_no,
+                    "item_no": bom_item_map.get((sp.part_no, sp.step_name), label_counter),
+                    "part_no": resolve_part_no(sp.part_no, sp.step_name, unit_id=sp.node_id, leaf_ids=[sp.node_id]),
                 }
             )
             label_counter += 1
 
         skey = _subassembly_key(sub)
         scam = sub_cams.get(skey)
+        sub_bom_rows = [
+            b.model_copy(
+                update={
+                    "part_no": resolve_part_no(b.part_no, b.step_name),
+                    "item_no": bom_item_map.get((b.part_no, b.step_name), idx_b),
+                }
+            ).model_dump()
+            for idx_b, b in enumerate(sub.bom, start=1)
+        ]
         specs.append(
             {
                 "kind": "subassembly",
@@ -281,7 +379,7 @@ def plan_sheets(
                 "date_str": today_str,
                 "units": result.units,
                 "page_size": page_size,
-                "bom": [b.model_dump() for b in sub.bom],
+                "bom": sub_bom_rows,
                 "notes": sub.notes,
                 "fixed_quadrant": 0,
                 "auto_quadrant": not lock_camera and scam is None,
@@ -312,21 +410,33 @@ def plan_sheets(
                 step_arrows.append({"start": [c[0] + dx, c[1] + dy, c[2] + dz], "end": c})
             lid_id = label_counter
             label_counter += 1
+            sp_ino = sp.item_no if sp.item_no is not None else (
+                item_map.get(sp.instance_path or sp.unit_id)
+                or bom_item_map.get((sp.part_no, sp.step_name))
+                or lid_id
+            )
             for lid in active_sp_lids:
-                new_leaf_map[lid] = (sp, (dx, dy, dz), lid_id)
+                new_leaf_map[lid] = (sp, (dx, dy, dz), lid_id, sp_ino)
 
         for l in all_leaves:
             if not l.mesh_id:
                 continue
             if l.id in new_leaf_map:
-                sp, (dx, dy, dz), lid_id = new_leaf_map[l.id]
+                sp, (dx, dy, dz), lid_id, sp_ino = new_leaf_map[l.id]
                 step_instances.append(
                     {
                         "mesh_id": l.mesh_id,
                         "transform": _translate_matrix(l.transform, dx, dy, dz),
                         "role": "new",
                         "label_id": lid_id,
-                        "part_no": sp.part_no,
+                        "item_no": sp_ino,
+                        "part_no": resolve_part_no(
+                            sp.part_no,
+                            sp.step_name,
+                            unit_id=sp.unit_id,
+                            leaf_ids=[l.id],
+                            instance_path=sp.instance_path or l.instance_path,
+                        ),
                     }
                 )
             elif l.id in prev_leaf_ids:
@@ -336,7 +446,13 @@ def plan_sheets(
                         "transform": l.transform,
                         "role": "prev",
                         "label_id": 0,
-                        "part_no": l.part_no,
+                        "part_no": resolve_part_no(
+                            l.part_no,
+                            l.step_name,
+                            unit_id=l.id,
+                            leaf_ids=[l.id],
+                            instance_path=l.instance_path,
+                        ),
                     }
                 )
 
@@ -345,7 +461,44 @@ def plan_sheets(
             "torque_spec": step.torque_spec or "",
             "safety_warning": step.safety_warning or "",
             "estimated_minutes": step.estimated_minutes,
+            "operation": getattr(step, "operation", "place") or "place",
+            "station": getattr(step, "station", None) or "",
+            "joint_state": getattr(step, "joint_state", None) or "",
+            "gate_check": getattr(step, "gate_check", None) or "",
         }
+        step_notes = [step.notes] if step.notes else []
+        is_manual_step = getattr(step, "source", "auto") == "manual"
+        op_bits: list[str] = []
+        if getattr(step, "station", None):
+            st_lbl = step.station if is_manual_step else f"Suggested station: {step.station}"
+            op_bits.append(st_lbl if not is_manual_step else f"Station: {st_lbl}")
+        if getattr(step, "operation", "place") != "place":
+            op_bits.append(f"Op: {step.operation}")
+        if getattr(step, "joint_state", None):
+            op_bits.append(f"Joints: {step.joint_state}")
+        if getattr(step, "gate_check", None):
+            gt_lbl = step.gate_check if is_manual_step else f"Suggested gate: {step.gate_check}"
+            op_bits.append(gt_lbl if not is_manual_step else f"Gate: {gt_lbl}")
+        if op_bits:
+            step_notes.append(" | ".join(op_bits))
+        if getattr(step, "reason", None):
+            step_notes.append(f"Build reason: {step.reason}")
+        if getattr(step, "requires_loose_fit", False) or any(getattr(sp, "requires_loose_fit", False) for sp in step.parts):
+            step_notes.append("Requires loose fit: keep adjacent joints loose until frame closes.")
+        for sp in step.parts:
+            if getattr(sp, "manual_insertion", False):
+                disp_pno = resolve_part_no(
+                    sp.part_no,
+                    sp.step_name,
+                    unit_id=sp.unit_id,
+                    leaf_ids=list(sp.leaf_ids),
+                    instance_path=sp.instance_path,
+                )
+                reason = (sp.manual_reason or "angled / 2-segment installation").strip()
+                note_line = f"Manual insertion: {disp_pno} — {reason}"
+                if note_line not in step_notes:
+                    step_notes.append(note_line)
+
         specs.append(
             {
                 "kind": "step",
@@ -360,8 +513,8 @@ def plan_sheets(
                 "date_str": today_str,
                 "units": result.units,
                 "page_size": page_size,
-                "bom": [b.model_dump() for b in step.bom],
-                "notes": [step.notes],
+                "bom": [_enrich_bom_row(b).model_dump() for b in step.bom],
+                "notes": step_notes,
                 "step_meta": step_meta,
                 "fixed_quadrant": 0,
                 "auto_quadrant": not lock_camera and step.camera is None,
@@ -933,11 +1086,18 @@ def export_bom_csv_bytes(result: ImportResult) -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf)
     meta_map = result.settings.part_metadata or {}
-    writer.writerow(["Part No.", "Qty", "STEP name", "Type", "Material", "Finish", "Vendor", "Source"])
-    for b in result.top_level_bom:
+    resolve_part_no = _build_part_no_resolver(result)
+    active_steps, _ = _resolve_steps_for_export(
+        result, "recorded" if (result.recorded_sequence and result.recorded_sequence.steps) else "automatic"
+    )
+    _, bom_item_map = _assign_stable_item_numbers(result, active_steps)
+    writer.writerow(["Item", "Part No.", "Qty", "STEP name", "Type", "Material", "Finish", "Vendor", "Source"])
+    for idx_b, b in enumerate(result.top_level_bom, start=1):
         pm = meta_map.get(b.part_no)
+        ino = b.item_no if b.item_no is not None else bom_item_map.get((b.part_no, b.step_name), idx_b)
         writer.writerow([
-            _safe_csv_cell(b.part_no),
+            ino,
+            _safe_csv_cell(resolve_part_no(b.part_no, b.step_name)),
             b.qty,
             _safe_csv_cell(b.step_name),
             b.node_type,
@@ -956,7 +1116,7 @@ def export_bom_xlsx_bytes(result: ImportResult) -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Top-Level BOM"
-    headers = ["Part No.", "Qty", "STEP name", "Type", "Material", "Finish", "Vendor", "Source"]
+    headers = ["Item", "Part No.", "Qty", "STEP name", "Type", "Material", "Finish", "Vendor", "Source"]
     ws.append(headers)
     fill = PatternFill(start_color="0B2A4A", end_color="0B2A4A", fill_type="solid")
     font = Font(color="FFFFFF", bold=True)
@@ -964,10 +1124,17 @@ def export_bom_xlsx_bytes(result: ImportResult) -> bytes:
         cell.fill = fill
         cell.font = font
     meta_map = result.settings.part_metadata or {}
-    for b in result.top_level_bom:
+    resolve_part_no = _build_part_no_resolver(result)
+    active_steps, _ = _resolve_steps_for_export(
+        result, "recorded" if (result.recorded_sequence and result.recorded_sequence.steps) else "automatic"
+    )
+    _, bom_item_map = _assign_stable_item_numbers(result, active_steps)
+    for idx_b, b in enumerate(result.top_level_bom, start=1):
         pm = meta_map.get(b.part_no)
+        ino = b.item_no if b.item_no is not None else bom_item_map.get((b.part_no, b.step_name), idx_b)
         ws.append([
-            _safe_csv_cell(b.part_no),
+            ino,
+            _safe_csv_cell(resolve_part_no(b.part_no, b.step_name)),
             b.qty,
             _safe_csv_cell(b.step_name),
             b.node_type,

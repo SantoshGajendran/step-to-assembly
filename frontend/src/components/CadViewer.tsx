@@ -512,6 +512,7 @@ export const CadViewer: React.FC<{
   onLocateInTree?: (id: string) => void;
   onShowHelp?: () => void;
   onMeshesSettled?: (fileHash: string) => void;
+  onMeshLoadingChange?: (state: { loaded: number; total: number } | null) => void;
   onHover: (id: string | null) => void;
   onSelect: (id: string | null) => void;
   recordState?: RecordViewState;
@@ -545,6 +546,7 @@ export const CadViewer: React.FC<{
   onLocateInTree,
   onShowHelp,
   onMeshesSettled,
+  onMeshLoadingChange,
   onHover,
   onSelect,
   recordState,
@@ -989,6 +991,13 @@ export const CadViewer: React.FC<{
   const fitKey = `${fileHash}:${upAxis ?? '+Y'}:${activeSubassembly?.part_no ?? ''}`;
 
   useEffect(() => {
+    onMeshLoadingChange?.(
+      totalMeshes > 0 && settledCount < totalMeshes ? { loaded: settledCount, total: totalMeshes } : null
+    );
+    return () => onMeshLoadingChange?.(null);
+  }, [onMeshLoadingChange, settledCount, totalMeshes]);
+
+  useEffect(() => {
     if (totalMeshes > 0 && settledCount >= totalMeshes && settledNotifiedHashRef.current !== fileHash) {
       settledNotifiedHashRef.current = fileHash;
       const timer = setTimeout(() => {
@@ -1334,11 +1343,6 @@ export const CadViewer: React.FC<{
         </div>
       )}
 
-      {settledCount < totalMeshes && (
-        <div className="absolute top-3 left-3 px-2.5 py-1 bg-slate-900/80 text-white text-xs rounded">
-          Loading meshes {settledCount}/{totalMeshes}...
-        </div>
-      )}
     </div>
   );
 };

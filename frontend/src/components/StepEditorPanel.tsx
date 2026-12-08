@@ -1,7 +1,399 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, ArrowDown, ArrowUp, Camera, CheckCircle2, ChevronDown, ChevronUp, CircleDot, Lock, Merge, Redo2, Scissors, ShieldCheck, Undo2, Unlock, Wrench } from 'lucide-react';
-import type { AssemblyStep, StepCamera, StepPart, UnitChoice } from '../types';
+import { AlertTriangle, ArrowDown, ArrowUp, Camera, CheckCircle2, ChevronDown, ChevronUp, CircleDot, Eye, Lock, Merge, Redo2, RotateCcw, Scissors, ShieldCheck, Sparkles, Undo2, Unlock, Wrench } from 'lucide-react';
+import type { AssemblyStep, JointSpec, SequenceConstraint, SequenceDiagnosticIssue, SequenceStrategyChoice, StepCamera, StepPart, UnitChoice } from '../types';
 import { formatDim } from '../utils/units';
+
+export const SequenceTriagePanel: React.FC<{
+  validationNote?: string | null;
+  actionWarnings?: string[];
+  diagnostics?: SequenceDiagnosticIssue[];
+  rungSummary?: string[];
+  rawWarningsCount?: number;
+  acceptedManualCount?: number;
+  reachableNextCount?: number;
+  autoFixing?: boolean;
+  onHighlightReachable?: () => void;
+  onAutoFixSequence?: () => void;
+  onAcceptManual?: (stepNumber: number, unitId: string, reason?: string | null) => void;
+  onJumpToDiagnostic?: (stepNumber: number, partNo?: string, blockedByIds?: string[]) => void;
+  onDismissWarnings?: () => void;
+  joints?: JointSpec[];
+  onConfirmJointGroup?: (groupKey: string, confirmed: boolean) => void;
+  learnedRules?: SequenceConstraint[];
+  onSaveLearnedRule?: (earlierPart: string, laterPart: string) => void;
+  onRemoveLearnedRule?: (idx: number) => void;
+  forcedPrecedence?: [string, string, string][];
+  deadlockSccs?: string[][];
+}> = ({
+  validationNote,
+  actionWarnings = [],
+  diagnostics = [],
+  rungSummary = [],
+  rawWarningsCount = 0,
+  acceptedManualCount = 0,
+  reachableNextCount = 0,
+  autoFixing = false,
+  onHighlightReachable,
+  onAutoFixSequence,
+  onAcceptManual,
+  onJumpToDiagnostic,
+  onDismissWarnings,
+  joints = [],
+  onConfirmJointGroup,
+  learnedRules = [],
+  onSaveLearnedRule,
+  onRemoveLearnedRule,
+  forcedPrecedence = [],
+  deadlockSccs = [],
+}) => {
+  const [showAllDiags, setShowAllDiags] = useState(false);
+  const [showRungs, setShowRungs] = useState(false);
+  const [showJoints, setShowJoints] = useState(false);
+  const [showBlocking, setShowBlocking] = useState(false);
+
+  const jointGroups = React.useMemo(() => {
+    const map = new Map<string, { groupKey: string; partNo: string; hostPartNo: string; count: number; confirmed: boolean }>();
+    for (const j of joints) {
+      const k = j.group_key || `${j.part_no}::${j.host_part_no}`;
+      const cur = map.get(k);
+      if (cur) {
+        cur.count += j.count || 1;
+        cur.confirmed = cur.confirmed && j.confirmed;
+      } else {
+        map.set(k, {
+          groupKey: k,
+          partNo: j.part_no,
+          hostPartNo: j.host_part_no || 'Host',
+          count: j.count || 1,
+          confirmed: j.confirmed,
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [joints]);
+  const confirmedJointsCount = joints.filter((j) => j.confirmed).length;
+
+  const unresolved = diagnostics.filter((d) => d.severity !== 'info');
+  const hasContent =
+    Boolean(validationNote) ||
+    actionWarnings.length > 0 ||
+    diagnostics.length > 0 ||
+    rungSummary.length > 0 ||
+    acceptedManualCount > 0 ||
+    joints.length > 0 ||
+    learnedRules.length > 0 ||
+    forcedPrecedence.length > 0 ||
+    deadlockSccs.length > 0;
+
+  if (!hasContent) return null;
+
+  const isClean = unresolved.length === 0 && actionWarnings.length === 0;
+  const visibleDiags = showAllDiags ? diagnostics : diagnostics.slice(0, 6);
+
+  return (
+    <div
+      className={`text-[10px] rounded border px-2 py-1.5 space-y-1.5 ${
+        isClean
+          ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
+          : 'bg-amber-50/70 border-amber-300 text-amber-950'
+      }`}
+    >
+      <div className="flex items-center justify-between gap-1.5 flex-wrap">
+        <div className="flex items-center gap-1 font-semibold min-w-0">
+          {isClean ? (
+            <CheckCircle2 size={12} className="text-emerald-600 shrink-0" />
+          ) : (
+            <AlertTriangle size={12} className="text-amber-600 shrink-0" />
+          )}
+          <span className="truncate" title={validationNote || undefined}>
+            {unresolved.length > 0
+              ? `${unresolved.length} root issue${unresolved.length === 1 ? '' : 's'}${
+                  rawWarningsCount > unresolved.length ? ` (from ${rawWarningsCount} alerts)` : ''
+                }`
+              : validationNote || 'All checks clear'}
+            {acceptedManualCount > 0 && ` • ${acceptedManualCount} manual`}
+          </span>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          {unresolved.length > 0 && onAutoFixSequence && (
+            <button
+              type="button"
+              disabled={autoFixing}
+              onClick={onAutoFixSequence}
+              className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50"
+            >
+              Auto-Fix
+            </button>
+          )}
+          {reachableNextCount > 0 && onHighlightReachable && (
+            <button
+              type="button"
+              onClick={onHighlightReachable}
+              className="px-1.5 py-0.5 rounded bg-white border border-emerald-300 text-emerald-900 font-semibold hover:bg-emerald-100"
+            >
+              Next ({reachableNextCount})
+            </button>
+          )}
+          {onDismissWarnings && (actionWarnings.length > 0 || rungSummary.length > 0) && (
+            <button
+              type="button"
+              onClick={onDismissWarnings}
+              className="px-1 py-0.5 text-[9.5px] text-slate-600 hover:underline"
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      </div>
+
+      {validationNote && unresolved.length > 0 && (
+        <div className="text-[9.5px] text-slate-700 leading-tight">{validationNote}</div>
+      )}
+
+      {actionWarnings.length > 0 && (
+        <div className="space-y-0.5 pt-0.5 border-t border-amber-200/80">
+          {actionWarnings.slice(0, 3).map((msg, idx) => (
+            <div key={idx} className="leading-tight truncate" title={msg}>
+              • {msg}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {rungSummary.length > 0 && (
+        <div className="pt-0.5 border-t border-slate-200/70">
+          <button
+            type="button"
+            onClick={() => setShowRungs((v) => !v)}
+            className="text-[9.5px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-0.5"
+          >
+            {showRungs ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+            Escalation report ({rungSummary.length} steps)
+          </button>
+          {showRungs && (
+            <div className="mt-0.5 space-y-0.5 text-[9.5px] text-slate-700 bg-white/80 rounded p-1.5 border border-slate-200">
+              {rungSummary.map((line, i) => (
+                <div key={i} className="leading-tight">
+                  • {line}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {visibleDiags.length > 0 && (
+        <div className="max-h-48 overflow-auto space-y-1 pt-1 border-t border-amber-200/70">
+          {visibleDiags.map((d, idx) => {
+            const isErr = d.severity === 'error';
+            const sevClass = isErr
+              ? 'bg-red-100 text-red-800 border-red-200'
+              : d.severity === 'info'
+              ? 'bg-slate-100 text-slate-700 border-slate-200'
+              : 'bg-amber-100 text-amber-900 border-amber-300';
+            const kindLabel =
+              d.kind === 'support'
+                ? 'Support'
+                : d.kind === 'intra_step'
+                ? 'Same-Step'
+                : d.kind === 'joint'
+                ? 'Joint'
+                : d.kind === 'access'
+                ? 'Tool Access'
+                : d.kind === 'process'
+                ? 'Process'
+                : d.severity;
+            return (
+              <div
+                key={`${d.issue_id || d.unit_id}-${idx}`}
+                className="bg-white rounded border border-slate-200/90 p-1.5 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span className={`px-1 py-0.2 rounded text-[8.5px] font-bold uppercase border shrink-0 ${sevClass}`}>
+                      {kindLabel}
+                    </span>
+                    <span className="font-bold text-[#0B2A4A] truncate">
+                      S{d.step_number} {d.part_no}
+                    </span>
+                    {d.instance_count > 1 && (
+                      <span className="px-1 rounded bg-slate-100 text-slate-600 text-[8.5px] font-semibold shrink-0">
+                        ×{d.instance_count}
+                      </span>
+                    )}
+                    {d.knock_on_count > 0 && (
+                      <span
+                        className="px-1 rounded bg-purple-100 text-purple-800 text-[8.5px] font-semibold shrink-0"
+                        title="Downstream issues referencing this part"
+                      >
+                        +{d.knock_on_count} knock-on
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {onJumpToDiagnostic && (
+                      <button
+                        type="button"
+                        onClick={() => onJumpToDiagnostic(d.step_number, d.part_no, d.blocked_by_ids)}
+                        className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 text-[#0B2A4A] text-[9px] font-semibold flex items-center gap-0.5"
+                        title="Focus part and blocker(s) in 3D viewport"
+                      >
+                        <Eye size={9} />
+                        3D
+                      </button>
+                    )}
+                    {d.can_accept_manual && onAcceptManual && (
+                      <button
+                        type="button"
+                        onClick={() => onAcceptManual(d.step_number, d.unit_id, d.manual_reason)}
+                        className="px-1.5 py-0.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[9px] font-semibold"
+                        title="Accept angled/2-segment manual installation and document in SOP notes"
+                      >
+                        Accept Manual
+                      </button>
+                    )}
+                    {onSaveLearnedRule && d.blocked_by && d.blocked_by.length > 0 && d.kind !== 'support' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          d.kind === 'joint'
+                            ? onSaveLearnedRule(d.blocked_by[0], d.part_no)
+                            : onSaveLearnedRule(d.part_no, d.blocked_by[0])
+                        }
+                        className="px-1.5 py-0.5 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#0B2A4A] text-[9px] font-semibold"
+                        title={
+                          d.kind === 'joint'
+                            ? `Always install ${d.blocked_by[0]} before ${d.part_no} on future Auto-Records`
+                            : `Always install ${d.part_no} before ${d.blocked_by[0]} on future Auto-Records`
+                        }
+                      >
+                        Save rule
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {d.blocked_by && d.blocked_by.length > 0 && (
+                  <div className="text-[9.5px] text-red-700 font-medium">
+                    Blocked by: {d.blocked_by.join(', ')}
+                  </div>
+                )}
+                {d.suggestion && (
+                  <div className="text-[9.5px] text-slate-600 leading-tight">{d.suggestion}</div>
+                )}
+              </div>
+            );
+          })}
+          {diagnostics.length > 6 && (
+            <button
+              type="button"
+              onClick={() => setShowAllDiags((v) => !v)}
+              className="w-full py-0.5 text-[9.5px] font-semibold text-[#3F7CCB] hover:underline"
+            >
+              {showAllDiags ? 'Show fewer issues' : `Show all ${diagnostics.length} issues`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {joints.length > 0 && (
+        <div className="pt-0.5 border-t border-slate-200/70">
+          <button
+            type="button"
+            onClick={() => setShowJoints((v) => !v)}
+            className="text-[9.5px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-1"
+          >
+            {showJoints ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+            Joints confirmed: {confirmedJointsCount} / {joints.length} ({jointGroups.length} groups)
+          </button>
+          {showJoints && onConfirmJointGroup && (
+            <div className="mt-1 max-h-32 overflow-auto space-y-1 bg-white/80 rounded p-1 border border-slate-200">
+              {jointGroups.map((jg) => (
+                <div key={jg.groupKey} className="flex items-center justify-between gap-1 text-[9.5px]">
+                  <span className="truncate" title={`${jg.partNo} → ${jg.hostPartNo}`}>
+                    {jg.count}× {jg.partNo} → {jg.hostPartNo}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onConfirmJointGroup(jg.groupKey, !jg.confirmed)}
+                    className={`px-1.5 py-0.2 rounded border text-[9px] font-semibold shrink-0 ${
+                      jg.confirmed
+                        ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                        : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-blue-50'
+                    }`}
+                  >
+                    {jg.confirmed ? 'Confirmed ✓' : 'Confirm'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {learnedRules.length > 0 && (
+        <div className="pt-0.5 border-t border-slate-200/70 space-y-0.5">
+          <div className="text-[9.5px] font-semibold text-[#0B2A4A]">Learned project rules ({learnedRules.length})</div>
+          <div className="flex flex-wrap gap-1">
+            {learnedRules.map((lr, i) => (
+              <span
+                key={i}
+                className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-white border border-slate-300 text-[9px] text-slate-700"
+              >
+                {lr.a_part_or_unit} → {lr.b_part_or_unit}
+                {onRemoveLearnedRule && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveLearnedRule(i)}
+                    className="text-red-600 hover:text-red-800 font-bold"
+                    title="Remove learned rule"
+                  >
+                    ×
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(forcedPrecedence.length > 0 || deadlockSccs.length > 0) && (
+        <div className="pt-0.5 border-t border-slate-200/70">
+          <button
+            type="button"
+            onClick={() => setShowBlocking((v) => !v)}
+            className="text-[9.5px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-1"
+          >
+            {showBlocking ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+            <span>
+              Blocking graph (inferred): {forcedPrecedence.length} forced edge{forcedPrecedence.length === 1 ? '' : 's'}
+              {deadlockSccs.length > 0 ? ` • ${deadlockSccs.length} deadlock cycle${deadlockSccs.length === 1 ? '' : 's'}` : ''}
+            </span>
+          </button>
+          {showBlocking && (
+            <div className="mt-1 max-h-32 overflow-auto space-y-1 bg-white/80 rounded p-1.5 border border-slate-200 text-[9.5px]">
+              {deadlockSccs.map((scc, i) => (
+                <div key={`scc-${i}`} className="text-red-800 bg-red-50 border border-red-200 rounded px-1.5 py-0.5">
+                  <span className="font-bold">Deadlock cycle (inferred):</span> {scc.join(' ↔ ')}
+                </div>
+              ))}
+              {forcedPrecedence.slice(0, 12).map(([beforeId, afterId, reason], i) => (
+                <div key={`fp-${i}`} className="text-slate-700 flex items-center justify-between gap-1">
+                  <span className="truncate" title={`${beforeId} before ${afterId} (${reason})`}>
+                    {beforeId} → {afterId}
+                  </span>
+                  <span className="text-[8.5px] text-slate-500 shrink-0">{reason}</span>
+                </div>
+              ))}
+              {forcedPrecedence.length > 12 && (
+                <div className="text-[9px] text-slate-500">+{forcedPrecedence.length - 12} more forced edges</div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
 
 const AXES: { label: string; vec: [number, number, number] }[] = [
   { label: '+X', vec: [1, 0, 0] },
@@ -18,12 +410,35 @@ export const StepListEditor: React.FC<{
   canUndo?: boolean;
   canRedo?: boolean;
   validating?: boolean;
+  autoFixing?: boolean;
   validationNote?: string | null;
+  actionWarnings?: string[];
+  onDismissWarnings?: () => void;
   reachableNextCount?: number;
+  hasRecordedSteps?: boolean;
+  autoRecordRunning?: boolean;
+  diagnostics?: SequenceDiagnosticIssue[];
+  rungSummary?: string[];
+  rawWarningsCount?: number;
+  acceptedManualCount?: number;
+  joints?: JointSpec[];
+  onConfirmJointGroup?: (groupKey: string, confirmed: boolean) => void;
+  learnedRules?: SequenceConstraint[];
+  onSaveLearnedRule?: (earlierPart: string, laterPart: string) => void;
+  onRemoveLearnedRule?: (idx: number) => void;
+  forcedPrecedence?: [string, string, string][];
+  deadlockSccs?: string[][];
+  strategy?: SequenceStrategyChoice;
+  onChangeStrategy?: (s: SequenceStrategyChoice) => void;
+  onAcceptManual?: (stepNumber: number, unitId: string, reason?: string | null) => void;
+  onJumpToDiagnostic?: (stepNumber: number, partNo?: string, blockedByIds?: string[]) => void;
   onHighlightReachable?: () => void;
   onUndo?: () => void;
   onRedo?: () => void;
   onValidateSequence?: () => void;
+  onAutoFixSequence?: () => void;
+  onResetToAuto?: () => void;
+  onRerunSelectedSteps?: (stepNumbers: number[], strategyOverride?: SequenceStrategyChoice) => void;
   onEnterRecordMode?: () => void;
   onSelectStep: (idx: number) => void;
   onMovePart: (fromStepIdx: number, unitId: string, toStepIdx: number) => void;
@@ -39,12 +454,35 @@ export const StepListEditor: React.FC<{
   canUndo = false,
   canRedo = false,
   validating = false,
+  autoFixing = false,
   validationNote,
+  actionWarnings = [],
+  onDismissWarnings,
   reachableNextCount = 0,
+  hasRecordedSteps = false,
+  autoRecordRunning = false,
+  diagnostics = [],
+  rungSummary = [],
+  rawWarningsCount = 0,
+  acceptedManualCount = 0,
+  joints = [],
+  onConfirmJointGroup,
+  learnedRules = [],
+  onSaveLearnedRule,
+  onRemoveLearnedRule,
+  forcedPrecedence = [],
+  deadlockSccs = [],
+  strategy = 'auto',
+  onChangeStrategy,
+  onAcceptManual,
+  onJumpToDiagnostic,
   onHighlightReachable,
   onUndo,
   onRedo,
   onValidateSequence,
+  onAutoFixSequence,
+  onResetToAuto,
+  onRerunSelectedSteps,
   onEnterRecordMode,
   onSelectStep,
   onMovePart,
@@ -55,12 +493,18 @@ export const StepListEditor: React.FC<{
   onHoverPart,
   onSelectPart,
 }) => {
+  const [selectedStepNums, setSelectedStepNums] = useState<Set<number>>(new Set());
+
+  const unlockedSelectedStepNums = steps
+    .filter((s) => !s.locked && selectedStepNums.has(s.step_number))
+    .map((s) => s.step_number);
+
   return (
     <div className="p-2.5 space-y-2">
-      {(onUndo || onValidateSequence || onEnterRecordMode) && (
+      {(onUndo || onValidateSequence || onEnterRecordMode || onRerunSelectedSteps || onResetToAuto) && (
         <div className="p-1.5 rounded bg-slate-50 border border-slate-200 space-y-1.5">
-          <div className="flex items-center justify-between gap-1">
-            <div className="flex items-center gap-1">
+          <div className="flex items-center justify-between gap-1 flex-wrap">
+            <div className="flex items-center gap-1 flex-wrap">
               {onUndo && (
                 <button
                   onClick={onUndo}
@@ -84,12 +528,35 @@ export const StepListEditor: React.FC<{
               {onValidateSequence && (
                 <button
                   onClick={onValidateSequence}
-                  disabled={validating || steps.length === 0}
+                  disabled={validating || autoFixing || steps.length === 0}
                   className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] text-[10px] font-semibold flex items-center gap-1 disabled:opacity-45"
                   title="Validate support dependencies & swept collisions without changing step order"
                 >
                   <ShieldCheck size={11} />
-                  {validating ? 'Checking...' : 'Validate Order'}
+                  Validate
+                </button>
+              )}
+              {onAutoFixSequence && (
+                <button
+                  type="button"
+                  onClick={onAutoFixSequence}
+                  disabled={autoFixing || validating || steps.length === 0}
+                  className="px-2 py-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[10px] font-semibold flex items-center gap-1 disabled:opacity-45"
+                  title="Diagnose blocked vectors & misordered unlocked steps and auto-fix cleanly"
+                >
+                  <Wrench size={10} />
+                  Auto-Fix
+                </button>
+              )}
+              {onResetToAuto && hasRecordedSteps && (
+                <button
+                  type="button"
+                  onClick={onResetToAuto}
+                  className="px-1.5 py-1 rounded border border-slate-300 bg-white hover:bg-amber-50 text-slate-700 text-[10px] font-semibold flex items-center gap-1"
+                  title="Restore baseline Auto sequence (undoable with Ctrl+Z)"
+                >
+                  <RotateCcw size={10} />
+                  Reset to Auto
                 </button>
               )}
             </div>
@@ -104,28 +571,83 @@ export const StepListEditor: React.FC<{
               </button>
             )}
           </div>
-          {validationNote && (
-            <div className="text-[10px] font-semibold text-[#0B2A4A] bg-white border border-slate-200 rounded px-2 py-1 flex items-center justify-between gap-1.5">
-              <div className="flex items-center gap-1 min-w-0">
-                <CheckCircle2 size={11} className="text-emerald-600 shrink-0" />
-                <span className="truncate">{validationNote}</span>
-              </div>
-              {reachableNextCount > 0 && onHighlightReachable && (
-                <button
-                  onClick={onHighlightReachable}
-                  className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-300 text-emerald-900 font-semibold shrink-0 hover:bg-emerald-100"
-                >
-                  Next ({reachableNextCount})
-                </button>
+          {onRerunSelectedSteps && unlockedSelectedStepNums.length > 0 && (
+            <div className="space-y-1 pt-0.5 border-t border-slate-200/80">
+              {onChangeStrategy && (
+                <div className="flex items-center gap-1 text-[10px]">
+                  <span className="text-slate-600 font-semibold shrink-0">Range strategy:</span>
+                  <select
+                    value={strategy}
+                    onChange={(e) => onChangeStrategy(e.target.value as SequenceStrategyChoice)}
+                    aria-label="Step range strategy"
+                    className="flex-1 px-1 py-0.5 rounded border border-slate-300 bg-white text-[10px] font-semibold text-[#0B2A4A]"
+                  >
+                    <option value="auto">Auto (Best)</option>
+                    <option value="bottom_up">Bottom-Up</option>
+                    <option value="inside_out">Inside-Out</option>
+                    <option value="outside_in">Reverse Disassembly</option>
+                    <option value="exposure_peel">Exposure Peel</option>
+                    <option value="line_sweep">Line Sweep</option>
+                    <option value="subassembly_first">Sub-assembly First</option>
+                    <option value="axial_stack">Axial Stack</option>
+                  </select>
+                </div>
               )}
+              <div className="flex items-center justify-between gap-1.5">
+                <button
+                  type="button"
+                  disabled={autoRecordRunning}
+                  onClick={() => {
+                    onRerunSelectedSteps(unlockedSelectedStepNums, strategy);
+                    setSelectedStepNums(new Set());
+                  }}
+                  className="flex-1 px-2 py-1 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white text-[10px] font-semibold flex items-center justify-center gap-1 disabled:opacity-50"
+                >
+                  <Sparkles size={11} />
+                  {autoRecordRunning
+                    ? 'Re-running...'
+                    : `Re-run Selected (${unlockedSelectedStepNums.length})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedStepNums(new Set())}
+                  className="px-1.5 py-1 rounded border border-slate-300 bg-white text-[10px] text-slate-600 hover:bg-slate-100"
+                >
+                  Clear
+                </button>
+              </div>
             </div>
           )}
+          <SequenceTriagePanel
+            validationNote={validationNote}
+            actionWarnings={actionWarnings}
+            diagnostics={diagnostics}
+            rungSummary={rungSummary}
+            rawWarningsCount={rawWarningsCount}
+            acceptedManualCount={acceptedManualCount}
+            reachableNextCount={reachableNextCount}
+            autoFixing={autoFixing}
+            onHighlightReachable={onHighlightReachable}
+            onAutoFixSequence={onAutoFixSequence}
+            onAcceptManual={onAcceptManual}
+            onJumpToDiagnostic={onJumpToDiagnostic}
+            onDismissWarnings={onDismissWarnings}
+            joints={joints}
+            onConfirmJointGroup={onConfirmJointGroup}
+            learnedRules={learnedRules}
+            onSaveLearnedRule={onSaveLearnedRule}
+            onRemoveLearnedRule={onRemoveLearnedRule}
+            forcedPrecedence={forcedPrecedence}
+            deadlockSccs={deadlockSccs}
+          />
         </div>
       )}
       {steps.map((s, idx) => {
         const isActive = activeStepIdx === idx;
         const hasLowConfidence = s.parts.some(
-          (p) => (p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6) || p.collision_free === false
+          (p) =>
+            (p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6) ||
+            (p.collision_free === false && !p.manual_insertion)
         );
         return (
           <div
@@ -154,11 +676,44 @@ export const StepListEditor: React.FC<{
           >
             <div className="flex items-center justify-between gap-1">
               <div className="flex items-center gap-1.5 min-w-0">
+                {onRerunSelectedSteps && (
+                  <input
+                    type="checkbox"
+                    disabled={!!s.locked}
+                    checked={!s.locked && selectedStepNums.has(s.step_number)}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setSelectedStepNums((prev) => {
+                        const next = new Set(prev);
+                        if (checked) next.add(s.step_number);
+                        else next.delete(s.step_number);
+                        return next;
+                      });
+                    }}
+                    aria-label={`Select step ${s.step_number} for Auto-Record`}
+                    title={s.locked ? 'Locked steps are kept untouched' : 'Select step to re-run Auto-Record'}
+                    className="shrink-0"
+                  />
+                )}
                 <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${isActive ? 'bg-[#3F7CCB] text-white' : 'bg-slate-100 text-[#0B2A4A]'}`}>
                   S{s.step_number}
                 </span>
                 <span className="text-xs font-semibold text-[#0B2A4A] truncate">{s.title.replace(/^Step\s+\d+\s*[-:]\s*/i, '')}</span>
                 <span className="text-[10px] text-slate-400 shrink-0">({s.parts.length})</span>
+                {s.operation && s.operation !== 'place' && (
+                  <span className="px-1 py-0.2 rounded bg-blue-100 text-[#0B2A4A] text-[8.5px] font-bold uppercase shrink-0">
+                    {s.operation.replace('_', ' ')}
+                  </span>
+                )}
+                {s.requires_loose_fit && (
+                  <span
+                    className="px-1 py-0.2 rounded bg-amber-100 text-amber-900 text-[8.5px] font-semibold shrink-0"
+                    title="Step relies on loose-fit frame clearance before final closure"
+                  >
+                    Loose-fit
+                  </span>
+                )}
                 {hasLowConfidence && (
                   <span title="Contains low-confidence role or clearance interlock warning" className="inline-flex shrink-0">
                     <AlertTriangle size={12} className="text-amber-600" />
@@ -268,6 +823,9 @@ export const ActiveStepInspector: React.FC<{
   onSelectGizmoUnit?: (unitId: string | null) => void;
   onCaptureCamera?: () => StepCamera | null;
   onUpdateStep: (updated: AssemblyStep) => void;
+  onApplyIdenticalAllSteps?: (
+    templates: Record<string, { remove_dir: [number, number, number]; explode_dist: number }>
+  ) => void;
 }> = ({
   step,
   modelDiagMm,
@@ -279,6 +837,7 @@ export const ActiveStepInspector: React.FC<{
   onSelectGizmoUnit,
   onCaptureCamera,
   onUpdateStep,
+  onApplyIdenticalAllSteps,
 }) => {
   const [showShopMeta, setShowShopMeta] = useState(
     Boolean(
@@ -300,11 +859,20 @@ export const ActiveStepInspector: React.FC<{
   }, [step.step_number]);
 
   const updatePart = (unitId: string, patch: Partial<StepPart>, overrideFlag = true) => {
+    const revokesManual = patch.remove_dir !== undefined;
     onUpdateStep({
       ...step,
       source: 'manual',
       parts: step.parts.map((p) =>
-        p.unit_id === unitId ? { ...p, ...patch, explode_override: overrideFlag, collision_checked: false } : p
+        p.unit_id === unitId
+          ? {
+              ...p,
+              ...patch,
+              explode_override: overrideFlag,
+              collision_checked: false,
+              ...(revokesManual ? { manual_insertion: false, manual_fingerprint: null } : {}),
+            }
+          : p
       ),
     });
   };
@@ -331,9 +899,16 @@ export const ActiveStepInspector: React.FC<{
           : includeIdentical
           ? selectedByPartNo.get(part.part_no)
           : undefined;
-        return source
-          ? { ...part, ...getPatch(source), explode_override: true, collision_checked: false }
-          : part;
+        if (!source) return part;
+        const patch = getPatch(source);
+        const revokesManual = patch.remove_dir !== undefined;
+        return {
+          ...part,
+          ...patch,
+          explode_override: true,
+          collision_checked: false,
+          ...(revokesManual ? { manual_insertion: false, manual_fingerprint: null } : {}),
+        };
       }),
     });
   };
@@ -532,6 +1107,32 @@ export const ActiveStepInspector: React.FC<{
               >
                 Apply to identical parts in this step
               </button>
+              {onApplyIdenticalAllSteps && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const templates: Record<
+                      string,
+                      { remove_dir: [number, number, number]; explode_dist: number }
+                    > = {};
+                    for (const part of selectedParts) {
+                      if (!templates[part.part_no]) {
+                        templates[part.part_no] = {
+                          remove_dir: part.remove_dir,
+                          explode_dist: part.explode_dist,
+                        };
+                      }
+                    }
+                    if (Object.keys(templates).length > 0) {
+                      onApplyIdenticalAllSteps(templates);
+                    }
+                  }}
+                  className="w-full px-1.5 py-0.5 rounded text-[9px] font-semibold border border-[#3F7CCB]/40 bg-white hover:bg-blue-100 text-[#0B2A4A]"
+                  title="Copy each selected part's direction and distance to matching part numbers across all unlocked steps"
+                >
+                  Apply to identical across all unlocked steps
+                </button>
+              )}
             </div>
           )}
           <div className="space-y-1">
@@ -548,9 +1149,17 @@ export const ActiveStepInspector: React.FC<{
                     isGizmoActive ? 'bg-blue-50 border-[#3F7CCB]' : 'bg-slate-50/70 border-slate-200'
                   }`}
                 >
-                  <button
+                  <div
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setExpandedPartId(isExpanded ? null : p.unit_id)}
-                    className="w-full px-2 py-1 flex items-center justify-between gap-1 text-left"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setExpandedPartId(isExpanded ? null : p.unit_id);
+                      }
+                    }}
+                    className="w-full px-2 py-1 flex items-center justify-between gap-1 text-left cursor-pointer"
                   >
                     <div className="flex items-center gap-1 min-w-0">
                       <input
@@ -571,14 +1180,28 @@ export const ActiveStepInspector: React.FC<{
                         className="shrink-0"
                       />
                       <span className="font-semibold text-[#0B2A4A] truncate">{p.part_no}</span>
-                      {p.collision_free === false && (
+                      {p.manual_insertion ? (
+                        <span
+                          className="px-1 py-0.2 rounded bg-emerald-100 text-emerald-800 text-[8.5px] font-semibold shrink-0"
+                          title={p.manual_reason || 'Accepted manual insertion'}
+                        >
+                          Manual
+                        </span>
+                      ) : p.collision_checked === false ? (
+                        <span
+                          className="px-1 py-0.2 rounded bg-slate-200 text-slate-600 text-[8.5px] font-semibold shrink-0"
+                          title="Edited since last validation — click Validate to re-check clearance"
+                        >
+                          Unchecked
+                        </span>
+                      ) : p.collision_free === false ? (
                         <AlertTriangle size={11} className="text-amber-600 shrink-0" />
-                      )}
+                      ) : null}
                     </div>
                     <span className="text-[10px] text-slate-500 shrink-0">
                       {activeAxisLabel} • {formatDim(p.explode_dist, units)}
                     </span>
-                  </button>
+                  </div>
                   {isExpanded && (
                     <div className="px-2 pb-1.5 pt-0.5 space-y-1 border-t border-slate-200/70">
                       <div className="flex items-center justify-between gap-1">
@@ -600,6 +1223,18 @@ export const ActiveStepInspector: React.FC<{
                           </button>
                         )}
                       </div>
+                      {p.manual_reason && (
+                        <div
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-medium border ${
+                            p.manual_insertion
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          {p.manual_insertion ? 'Accepted 2-segment / manual: ' : 'Suggested route: '}
+                          {p.manual_reason}
+                        </div>
+                      )}
                       {isGizmoActive && gizmoCollisionFree !== null && (
                         <div
                           className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${

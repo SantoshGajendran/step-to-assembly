@@ -143,9 +143,10 @@
       word-wrap: break-word;
       overflow-wrap: break-word;
     }
-    table.bom th.col-pn, table.bom td.col-pn { width: 34%; }
-    table.bom th.col-qty, table.bom td.col-qty { width: 12%; text-align: center; }
-    table.bom th.col-sn, table.bom td.col-sn { width: 54%; }
+    table.bom th.col-item, table.bom td.col-item { width: 9%; text-align: center; font-weight: 700; }
+    table.bom th.col-pn, table.bom td.col-pn { width: 32%; }
+    table.bom th.col-qty, table.bom td.col-qty { width: 10%; text-align: center; }
+    table.bom th.col-sn, table.bom td.col-sn { width: 49%; }
     .notes-box {
       flex-shrink: 0;
       margin-top: auto;
@@ -269,6 +270,7 @@
         <table id="bomTable" class="bom">
           <thead>
             <tr>
+              <th id="thItem" class="col-item" style="display:none;">Item</th>
               <th id="thPn" class="col-pn">Part No.</th>
               <th id="thQty" class="col-qty">Qty</th>
               <th id="thSn" class="col-sn">STEP name</th>
@@ -424,8 +426,11 @@
       // BOM Table
       const bomTable = document.getElementById('bomTable');
       const bomBody = document.getElementById('bomBody');
+      const thItem = document.getElementById('thItem');
       bomBody.innerHTML = '';
       if (spec.bom && spec.bom.length > 0) {
+        const hasItemNos = spec.bom.some((r) => r.item_no !== null && r.item_no !== undefined);
+        thItem.style.display = hasItemNos ? '' : 'none';
         bomTable.style.display = 'table';
         const rows = spec.bom.length;
         const fs = isA4
@@ -437,6 +442,13 @@
         bomTable.style.fontSize = fs;
         for (const row of spec.bom) {
           const tr = document.createElement('tr');
+          if (hasItemNos) {
+            const tdItem = document.createElement('td');
+            tdItem.className = 'col-item';
+            tdItem.textContent = row.item_no != null ? String(row.item_no) : '';
+            tdItem.style.padding = pad;
+            tr.appendChild(tdItem);
+          }
           const tdPn = document.createElement('td');
           tdPn.className = 'col-pn';
           tdPn.textContent = row.part_no ?? '';
@@ -541,9 +553,11 @@
         return true;
       }
 
-      // Measure actual .viewport-area rect so WebGL, ID-buffer & SVG overlay match 1:1
-      const vpRect = document.getElementById('viewportArea').getBoundingClientRect();
-      const aspect = Math.max(0.1, vpRect.width / Math.max(1, vpRect.height));
+      // Measure layout .viewport-area dimensions (ignoring preview CSS transform:scale) so WebGL, ID-buffer & SVG match 1:1
+      const vpEl = document.getElementById('viewportArea');
+      const vpW = Math.max(100, vpEl.offsetWidth || vpEl.clientWidth || 940);
+      const vpH = Math.max(100, vpEl.offsetHeight || vpEl.clientHeight || 640);
+      const aspect = Math.max(0.1, vpW / Math.max(1, vpH));
       const viewW = 1600;
       const viewH = Math.max(200, Math.round(viewW / aspect));
       renderer.setSize(viewW, viewH, false);
@@ -614,7 +628,7 @@
         let idVal = 0;
         if (inst.label_id && inst.label_id > 0) {
           idVal = inst.label_id;
-          labelTargets.push({ id: idVal, part_no: inst.part_no });
+          labelTargets.push({ id: idVal, part_no: inst.part_no, item_no: inst.item_no ?? null });
         }
         const idMat = new THREE.MeshBasicMaterial({ color: encodeIdColor(idVal) });
         const idMesh = new THREE.Mesh(asset.geometry, idMat);
@@ -666,8 +680,8 @@
       document.getElementById('viewImg').src = renderer.domElement.toDataURL('image/png');
 
       const svg = document.getElementById('overlaySvg');
-      const svgW = Math.max(100, vpRect.width);
-      const svgH = Math.max(100, vpRect.height);
+      const svgW = vpW;
+      const svgH = vpH;
       svg.setAttribute('viewBox', `0 0 ${svgW.toFixed(1)} ${svgH.toFixed(1)}`);
       const accentStroke = isMono ? '#000000' : '#E4572E';
       const labelStroke = isMono ? '#000000' : '#0B2A4A';
@@ -735,13 +749,17 @@
           const pts = pixelsById.get(t.id) || [];
           const prev = bestByPartNo.get(t.part_no);
           if (!prev || pts.length > prev.pts.length) {
-            bestByPartNo.set(t.part_no, { part_no: t.part_no, pts });
+            bestByPartNo.set(t.part_no, { part_no: t.part_no, item_no: t.item_no, pts });
           }
         }
 
+        const occludedParts = [];
         const anchors = [];
         for (const item of bestByPartNo.values()) {
-          if (item.pts.length === 0) continue;
+          if (item.pts.length === 0) {
+            occludedParts.push(item.part_no);
+            continue;
+          }
           const xs = item.pts.map(p => p[0]).sort((a, b) => a - b);
           const ys = item.pts.map(p => p[1]).sort((a, b) => a - b);
           const mx = xs[Math.floor(xs.length / 2)];
@@ -752,8 +770,11 @@
             const d = (p[0] - mx) ** 2 + (p[1] - my) ** 2;
             if (d < bestD) { bestD = d; bestPt = p; }
           }
+          const displayLabel = item.item_no != null ? String(item.item_no) : item.part_no;
           anchors.push({
             part_no: item.part_no,
+            item_no: item.item_no,
+            displayLabel,
             ax: (bestPt[0] / idW) * svgW,
             ay: (bestPt[1] / idH) * svgH,
           });
@@ -769,11 +790,14 @@
         function layoutColumn(col, isLeft) {
           let curY = marginY;
           const placed = col.map(a => {
-            const pillW = Math.max(isA4 ? 48 : 58, a.part_no.length * (isA4 ? 7.2 : 8.2) + 14);
+            const isNum = a.item_no != null;
+            const pillW = isNum
+              ? Math.max(pillH + 4, a.displayLabel.length * (isA4 ? 7 : 8) + 12)
+              : Math.max(isA4 ? 48 : 58, a.displayLabel.length * (isA4 ? 7.2 : 8.2) + 14);
             const y = Math.max(curY, Math.min(svgH - marginY - pillH, a.ay - pillH * 0.5));
             curY = y + pillH + minGap;
             const px = isLeft ? 12 : svgW - 12 - pillW;
-            return { ...a, px, py: y, pw: pillW, ph: pillH, isLeft };
+            return { ...a, px, py: y, pw: pillW, ph: pillH, isLeft, isNum };
           });
           for (let i = placed.length - 1; i >= 0; i--) {
             const maxY = i === placed.length - 1
@@ -803,7 +827,7 @@
           rect.setAttribute('y', p.py.toFixed(1));
           rect.setAttribute('width', p.pw.toFixed(1));
           rect.setAttribute('height', p.ph.toFixed(1));
-          rect.setAttribute('rx', '3');
+          rect.setAttribute('rx', p.isNum ? String((p.ph * 0.5).toFixed(1)) : '3');
           rect.setAttribute('fill', labelBg);
           rect.setAttribute('stroke', labelStroke);
           rect.setAttribute('stroke-width', '1.4');
@@ -816,12 +840,63 @@
           txt.setAttribute('fill', labelStroke);
           txt.setAttribute('font-size', isA4 ? '9.5' : '11');
           txt.setAttribute('font-weight', '700');
-          txt.textContent = p.part_no;
+          txt.textContent = p.displayLabel;
           svg.appendChild(txt);
         }
+        window.__lastSheetTelemetry = { occludedParts };
+      } else {
+        window.__lastSheetTelemetry = { occludedParts: [] };
       }
       return true;
     };
+
+    // Live interactive Sheet Preview postMessage handler (?preview=1)
+    if (new URLSearchParams(window.location.search).get('preview') === '1') {
+      const fitSheetToViewport = () => {
+        const root = document.getElementById('sheetRoot');
+        if (!root) return;
+        const rectW = root.offsetWidth || 1587;
+        const rectH = root.offsetHeight || 1123;
+        const scale = Math.min(window.innerWidth / rectW, window.innerHeight / rectH);
+        document.documentElement.style.overflow = 'hidden';
+        root.style.transformOrigin = 'top left';
+        root.style.transform = `scale(${scale.toFixed(4)})`;
+      };
+      let pendingRenderSpec = null;
+      let renderBusy = false;
+      const drainRenderQueue = async () => {
+        if (renderBusy) return;
+        renderBusy = true;
+        try {
+          while (pendingRenderSpec) {
+            const spec = pendingRenderSpec;
+            pendingRenderSpec = null;
+            await window.renderSheet(spec);
+            fitSheetToViewport();
+            window.parent?.postMessage({
+              type: 'sheet-rendered',
+              sheetNum: spec.sheet_num,
+              occludedParts: window.__lastSheetTelemetry?.occludedParts || [],
+            }, '*');
+          }
+        } finally {
+          renderBusy = false;
+        }
+      };
+      window.addEventListener('resize', fitSheetToViewport);
+      window.addEventListener('message', async (ev) => {
+        const msg = ev.data;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'preload' && msg.glbFiles) {
+          await window.preloadMeshes(msg.glbFiles);
+          window.parent?.postMessage({ type: 'preview-preloaded' }, '*');
+        } else if (msg.type === 'render' && msg.spec) {
+          pendingRenderSpec = msg.spec;
+          void drainRenderQueue();
+        }
+      });
+      window.parent?.postMessage({ type: 'preview-ready' }, '*');
+    }
   </script>
 </body>
 </html>

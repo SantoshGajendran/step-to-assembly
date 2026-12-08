@@ -42,17 +42,22 @@ def rotation_matrix_for_up_axis(up_axis: UpAxisChoice) -> np.ndarray:
 
 
 def suggest_up_axis(tree: AssemblyNode) -> UpAxisChoice:
-    """Non-binding heuristic suggestion for raw STEP up-axis (+Y vs +Z)."""
+    """Non-binding heuristic suggestion for raw STEP up-axis across 4 approved choices (+Y, +Z, -Y, -Z)."""
     if tree.bbox is None:
         return "+Y"
     bmin = np.array(tree.bbox.min, dtype=np.float64)
     bmax = np.array(tree.bbox.max, dtype=np.float64)
     span = np.maximum(1.0, bmax - bmin)
-    # Z-up CAD exports commonly sit at Z >= ~0 with symmetric X/Y around origin
-    z_grounded = abs(float(bmin[2])) <= 0.05 * float(span[2]) and abs(float(bmin[1]) + float(bmax[1])) < 0.25 * float(span[1])
-    y_grounded = abs(float(bmin[1])) <= 0.05 * float(span[1])
-    if z_grounded and not y_grounded:
+    y_bot_grounded = abs(float(bmin[1])) <= 0.05 * float(span[1]) and float(bmax[1]) > 0.25 * float(span[1])
+    y_top_grounded = abs(float(bmax[1])) <= 0.05 * float(span[1]) and float(bmin[1]) < -0.5 * float(span[1])
+    z_bot_grounded = abs(float(bmin[2])) <= 0.05 * float(span[2]) and float(bmax[2]) > 0.25 * float(span[2]) and abs(float(bmin[1]) + float(bmax[1])) < 0.25 * float(span[1])
+    z_top_grounded = abs(float(bmax[2])) <= 0.05 * float(span[2]) and float(bmin[2]) < -0.5 * float(span[2]) and abs(float(bmin[1]) + float(bmax[1])) < 0.25 * float(span[1])
+    if z_bot_grounded and not y_bot_grounded:
         return "+Z"
+    if z_top_grounded and not y_bot_grounded and not y_top_grounded:
+        return "-Z"
+    if y_top_grounded and not y_bot_grounded and not z_bot_grounded:
+        return "-Y"
     return "+Y"
 
 
@@ -134,6 +139,23 @@ def rotate_steps_by_matrix(steps: list[AssemblyStep], r3: np.ndarray) -> list[As
     return out
 
 
+def _rotate_line_axis_preset(line_axis: Optional[str], r3: np.ndarray) -> Optional[str]:
+    if line_axis is None:
+        return None
+    axis_vectors = {
+        "+X": np.array([1.0, 0.0, 0.0]),
+        "-X": np.array([-1.0, 0.0, 0.0]),
+        "+Y": np.array([0.0, 1.0, 0.0]),
+        "-Y": np.array([0.0, -1.0, 0.0]),
+        "+Z": np.array([0.0, 0.0, 1.0]),
+        "-Z": np.array([0.0, 0.0, -1.0]),
+    }
+    if line_axis not in axis_vectors:
+        return None
+    rotated = r3 @ axis_vectors[line_axis]
+    return max(axis_vectors, key=lambda name: float(np.dot(rotated, axis_vectors[name])))
+
+
 def apply_up_axis_to_result(
     raw_result: ImportResult,
     target_up_axis: UpAxisChoice,
@@ -169,7 +191,12 @@ def apply_up_axis_to_result(
 
     rot_steps = rotate_steps_by_matrix(raw_result.steps, r3) if rotate_auto_steps else raw_result.steps
     rot_sub_cams = rotate_cameras_dict(raw_result.settings.subassembly_cameras, r3)
-    rot_settings = raw_result.settings.model_copy(update={"subassembly_cameras": rot_sub_cams})
+    rot_settings = raw_result.settings.model_copy(
+        update={
+            "subassembly_cameras": rot_sub_cams,
+            "line_axis": _rotate_line_axis_preset(raw_result.settings.line_axis, r3),
+        }
+    )
     return raw_result.model_copy(
         update={
             "tree": rot_tree,

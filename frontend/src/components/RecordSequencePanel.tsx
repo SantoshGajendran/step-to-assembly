@@ -17,12 +17,19 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { SequenceTriagePanel } from './StepEditorPanel';
 import type {
   AssemblyNode,
   AssemblyStep,
+  CategoryProfileChoice,
   JobStatus,
+  JointSpec,
+  SequenceConstraint,
+  SequenceDiagnosticIssue,
   SequenceMatchReport,
+  SequenceStrategyChoice,
   StepPart,
+  StrategyScore,
   UnitChoice,
 } from '../types';
 import { formatDim, fromDisplayUnits, toDisplayUnits } from '../utils/units';
@@ -169,7 +176,9 @@ export const RecordSequencePanel: React.FC<{
   totalLeafCount: number;
   suppressedLeafIds?: Set<string>;
   validating?: boolean;
+  autoFixing?: boolean;
   onValidateSequence?: () => void;
+  onAutoFixSequence?: () => void;
   recordedSteps: AssemblyStep[];
   activeStepIdx: number;
   selectedSeqUnitId: string | null;
@@ -185,6 +194,33 @@ export const RecordSequencePanel: React.FC<{
   matchReport: SequenceMatchReport | null;
   autoRecordJob: JobStatus | null;
   autoRecordWarnings: string[];
+  validationNote?: string | null;
+  diagnostics?: SequenceDiagnosticIssue[];
+  rungSummary?: string[];
+  rawWarningsCount?: number;
+  acceptedManualCount?: number;
+  strategy?: SequenceStrategyChoice;
+  categoryProfile?: CategoryProfileChoice;
+  fastenerOrder?: 'after_host' | 'batch_end';
+  selectedStrategy?: Exclude<SequenceStrategyChoice, 'auto'> | null;
+  strategyScores?: StrategyScore[];
+  onChangeStrategy?: (s: SequenceStrategyChoice) => void;
+  onChangeCategoryProfile?: (p: CategoryProfileChoice) => void;
+  onChangeFastenerOrder?: (f: 'after_host' | 'batch_end') => void;
+  onJumpToDiagnostic?: (stepNumber: number, partNo?: string, blockedByIds?: string[]) => void;
+  onAcceptManual?: (stepNumber: number, unitId: string, reason?: string | null) => void;
+  onDismissWarnings?: () => void;
+  joints?: JointSpec[];
+  onConfirmJointGroup?: (groupKey: string, confirmed: boolean) => void;
+  learnedRules?: SequenceConstraint[];
+  onSaveLearnedRule?: (earlierPart: string, laterPart: string) => void;
+  onRemoveLearnedRule?: (idx: number) => void;
+  forcedPrecedence?: [string, string, string][];
+  deadlockSccs?: string[][];
+  lineAxis?: '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z' | null;
+  exposureBandMargin?: number;
+  onChangeLineAxis?: (ax: '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z' | null) => void;
+  onChangeExposureBandMargin?: (m: number) => void;
   hardwareClusters: Array<{ part_no: string; mesh_id: string; count: number; leaf_ids: string[] }>;
   onChangeSelectionLevel: (lvl: SelectionLevel) => void;
   onToggleMatchGeometry: () => void;
@@ -204,9 +240,8 @@ export const RecordSequencePanel: React.FC<{
   onMoveSeqPart: (fromStepIdx: number, unitId: string, toStepIdx: number, toIndex?: number) => void;
   onInsertNode: (node: AssemblyNode, stepIdx: number, insertAt?: number) => void;
   onUpdatePartDir: (stepIdx: number, unitId: string, dir: [number, number, number], dist?: number) => void;
-  onAutoRecord: (mode: 'full' | 'remaining', granularity: AutoRecordGranularity) => void;
+  onAutoRecord: (mode: 'full' | 'remaining', granularity: AutoRecordGranularity, strategyOverride?: SequenceStrategyChoice) => void;
   onGroupFastener: (partNo: string) => void;
-  onCancelAutoRecord: () => void;
   onWatchPlayback: () => void;
   onClearSequence: () => void;
   onHighlightIn3D: (node: AssemblyNode) => void;
@@ -215,7 +250,9 @@ export const RecordSequencePanel: React.FC<{
   totalLeafCount,
   suppressedLeafIds,
   validating = false,
+  autoFixing = false,
   onValidateSequence,
+  onAutoFixSequence,
   recordedSteps,
   activeStepIdx,
   selectedSeqUnitId,
@@ -231,6 +268,33 @@ export const RecordSequencePanel: React.FC<{
   matchReport,
   autoRecordJob,
   autoRecordWarnings,
+  validationNote,
+  diagnostics = [],
+  rungSummary = [],
+  rawWarningsCount = 0,
+  acceptedManualCount = 0,
+  strategy = 'auto',
+  categoryProfile = 'generic',
+  fastenerOrder = 'after_host',
+  selectedStrategy = null,
+  strategyScores = [],
+  onChangeStrategy,
+  onChangeCategoryProfile,
+  onChangeFastenerOrder,
+  onJumpToDiagnostic,
+  onAcceptManual,
+  onDismissWarnings,
+  joints = [],
+  onConfirmJointGroup,
+  learnedRules = [],
+  onSaveLearnedRule,
+  onRemoveLearnedRule,
+  forcedPrecedence = [],
+  deadlockSccs = [],
+  lineAxis = null,
+  exposureBandMargin = 0.25,
+  onChangeLineAxis,
+  onChangeExposureBandMargin,
   hardwareClusters,
   onChangeSelectionLevel,
   onToggleMatchGeometry,
@@ -252,7 +316,6 @@ export const RecordSequencePanel: React.FC<{
   onUpdatePartDir,
   onAutoRecord,
   onGroupFastener,
-  onCancelAutoRecord,
   onWatchPlayback,
   onClearSequence,
   onHighlightIn3D,
@@ -260,7 +323,6 @@ export const RecordSequencePanel: React.FC<{
   const [recSubTab, setRecSubTab] = useState<'sequence' | 'tree'>('sequence');
   const [treeSearch, setTreeSearch] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
-  const [showAllWarnings, setShowAllWarnings] = useState(false);
   const [editingDirUnitId, setEditingDirUnitId] = useState<string | null>(null);
   const [customAxisByUnit, setCustomAxisByUnit] = useState<Record<string, string>>({});
   const [insertTarget, setInsertTarget] = useState<{ stepIdx: number; index: number } | null>(null);
@@ -401,27 +463,143 @@ export const RecordSequencePanel: React.FC<{
 
         {/* Dynamic Auto-Recorder Controls */}
         <div className="p-1.5 rounded bg-white border border-slate-200 space-y-1.5">
+          <div className="grid grid-cols-2 gap-1">
+            {onChangeStrategy && (
+              <select
+                value={strategy}
+                onChange={(e) => onChangeStrategy(e.target.value as SequenceStrategyChoice)}
+                aria-label="Build strategy"
+                className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[10px] font-semibold text-[#0B2A4A]"
+              >
+                <option value="auto">Strategy: Auto (Best)</option>
+                <option value="bottom_up">Strategy: Bottom-Up</option>
+                <option value="inside_out">Strategy: Inside-Out</option>
+                <option value="outside_in">Strategy: Reverse Disassembly</option>
+                <option value="exposure_peel">Strategy: Exposure Peel</option>
+                <option value="line_sweep">Strategy: Line Sweep</option>
+                <option value="subassembly_first">Strategy: Sub-assembly</option>
+                <option value="axial_stack">Strategy: Axial Stack</option>
+              </select>
+            )}
+            {onChangeCategoryProfile && (
+              <select
+                value={categoryProfile}
+                onChange={(e) => onChangeCategoryProfile(e.target.value as CategoryProfileChoice)}
+                aria-label="Model profile"
+                className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[10px] font-semibold text-slate-700"
+              >
+                <option value="generic">Profile: Generic CAD</option>
+                <option value="enclosure">Profile: Cabinet / Enclosure</option>
+                <option value="mechanical_frame">Profile: Mechanical Frame</option>
+                <option value="electrical_panel">Profile: Electrical Panel</option>
+              </select>
+            )}
+          </div>
+          {(strategy === 'line_sweep' || strategy === 'exposure_peel') && (
+            <div className="flex items-center gap-1.5 pt-0.5">
+              {strategy === 'line_sweep' && onChangeLineAxis && (
+                <label className="flex items-center gap-1 text-[9.5px] text-slate-700 font-semibold">
+                  <span>Sweep:</span>
+                  <select
+                    value={lineAxis ?? ''}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      onChangeLineAxis(v ? (v as '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z') : null);
+                    }}
+                    aria-label="Line sweep axis"
+                    className="px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-[9.5px] font-semibold text-[#0B2A4A]"
+                  >
+                    <option value="">Auto</option>
+                    <option value="+X">+X</option>
+                    <option value="-X">-X</option>
+                    <option value="+Y">+Y</option>
+                    <option value="-Y">-Y</option>
+                    <option value="+Z">+Z</option>
+                    <option value="-Z">-Z</option>
+                  </select>
+                </label>
+              )}
+              {onChangeExposureBandMargin && (
+                <label className="flex items-center gap-1 text-[9.5px] text-slate-700 font-semibold">
+                  <span>Band:</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={exposureBandMargin ?? 0.25}
+                    onChange={(e) => {
+                      const num = Number(e.target.value);
+                      if (!Number.isNaN(num)) {
+                        onChangeExposureBandMargin(Math.max(0, Math.min(1, num)));
+                      }
+                    }}
+                    aria-label="Exposure band margin"
+                    className="w-14 px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-[9.5px] font-semibold text-[#0B2A4A]"
+                  />
+                </label>
+              )}
+            </div>
+          )}
           <div className="flex items-center justify-between gap-1">
             <select
               value={autoGranularity}
               onChange={(e) => setAutoGranularity(e.target.value as AutoRecordGranularity)}
               aria-label="Auto-record granularity"
-              className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[10px] font-semibold text-slate-700"
+              className="flex-1 min-w-0 px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[10px] font-semibold text-slate-700"
             >
-              <option value="units">Auto: Sub-asms + loose parts</option>
-              <option value="leaves">Auto: Individual parts</option>
+              <option value="units">Sub-asms + loose parts</option>
+              <option value="leaves">Individual parts</option>
             </select>
+            {onChangeFastenerOrder && (
+              <select
+                value={fastenerOrder}
+                onChange={(e) => onChangeFastenerOrder(e.target.value as 'after_host' | 'batch_end')}
+                aria-label="Fastener order preference"
+                className="px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-[10px] font-semibold text-slate-700"
+                title="Fastener scheduling preference"
+              >
+                <option value="after_host">Fasteners: After Host</option>
+                <option value="batch_end">Fasteners: Batch End</option>
+              </select>
+            )}
             <button
               onClick={() =>
                 onAutoRecord(sequencedCount > 0 && remainingLeafCount > 0 ? 'remaining' : 'full', autoGranularity)
               }
               disabled={!!isAutoRunning}
-              className="px-2 py-1 rounded bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[10px] font-semibold flex items-center gap-1 disabled:opacity-50"
+              className="px-2 py-1 rounded bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[10px] font-semibold flex items-center gap-1 disabled:opacity-50 shrink-0"
             >
               <Sparkles size={11} />
-              {sequencedCount > 0 && remainingLeafCount > 0 ? 'Auto-Record Rest' : 'Auto-Record'}
+              {sequencedCount > 0 && remainingLeafCount > 0 ? 'Auto Rest' : 'Auto-Record'}
             </button>
           </div>
+          {strategyScores.length > 0 && (
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {strategyScores.map((sc) => {
+                const isWinner = selectedStrategy === sc.id;
+                return (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    disabled={!!isAutoRunning}
+                    onClick={() => {
+                      onChangeStrategy?.(sc.id);
+                      onAutoRecord('full', autoGranularity, sc.id);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border transition-colors ${
+                      isWinner
+                        ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]'
+                        : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-blue-50'
+                    }`}
+                    title={`${sc.label}: ${sc.warnings} root issue(s), ${sc.steps} steps`}
+                  >
+                    {sc.label}: {sc.warnings === 0 ? '0 ✓' : `${sc.warnings}w`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {fastenerSuggestions.length > 0 && (
             <div className="p-1.5 rounded border border-amber-200 bg-amber-50/70 space-y-1">
               <div className="text-[10px] font-semibold text-amber-950">
@@ -456,25 +634,9 @@ export const RecordSequencePanel: React.FC<{
                   className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] text-[10px] font-semibold disabled:opacity-45"
                   title="Validate support & clearance without changing order"
                 >
-                  {validating ? 'Checking...' : 'Validate'}
+                  Validate
                 </button>
               )}
-            </div>
-          )}
-          {isAutoRunning && autoRecordJob && (
-            <div className="space-y-1">
-              <div className="w-full h-1.5 bg-slate-200 rounded overflow-hidden">
-                <div className="h-full bg-[#3F7CCB]" style={{ width: `${autoRecordJob.progress}%` }} />
-              </div>
-              <div className="flex items-center justify-between text-[10px] text-slate-600">
-                <span>{autoRecordJob.stage}</span>
-                <button
-                  onClick={onCancelAutoRecord}
-                  className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-semibold"
-                >
-                  Cancel
-                </button>
-              </div>
             </div>
           )}
         </div>
@@ -547,30 +709,29 @@ export const RecordSequencePanel: React.FC<{
         </div>
       )}
 
-      {/* Auto-Record Support / Interlock Warnings */}
-      {autoRecordWarnings.length > 0 && (
-        <div className="p-2 bg-amber-50 border-b border-amber-200 text-[11px] text-amber-900 space-y-0.5">
-          <div className="font-bold flex items-center justify-between gap-1">
-            <span className="flex items-center gap-1">
-              <AlertTriangle size={12} className="text-amber-600 shrink-0" />
-              Review Warnings ({autoRecordWarnings.length})
-            </span>
-            {autoRecordWarnings.length > 3 && (
-              <button
-                onClick={() => setShowAllWarnings((v) => !v)}
-                className="text-[10px] text-[#3F7CCB] hover:underline font-semibold"
-              >
-                {showAllWarnings ? 'Show fewer' : `Show all ${autoRecordWarnings.length}`}
-              </button>
-            )}
-          </div>
-          {(showAllWarnings ? autoRecordWarnings : autoRecordWarnings.slice(0, 3)).map((w, i) => (
-            <div key={i} className="text-[10px] leading-tight">
-              • {w}
-            </div>
-          ))}
-        </div>
-      )}
+      {/* Unified Sequence Warning Triage & Escalation Report */}
+      <div className="px-2 py-1 border-b border-slate-200">
+        <SequenceTriagePanel
+          validationNote={validationNote}
+          actionWarnings={autoRecordWarnings}
+          diagnostics={diagnostics}
+          rungSummary={rungSummary}
+          rawWarningsCount={rawWarningsCount}
+          acceptedManualCount={acceptedManualCount}
+          autoFixing={autoFixing}
+          onAutoFixSequence={onAutoFixSequence}
+          onAcceptManual={onAcceptManual}
+          onJumpToDiagnostic={onJumpToDiagnostic}
+          onDismissWarnings={onDismissWarnings}
+          joints={joints}
+          onConfirmJointGroup={onConfirmJointGroup}
+          learnedRules={learnedRules}
+          onSaveLearnedRule={onSaveLearnedRule}
+          onRemoveLearnedRule={onRemoveLearnedRule}
+          forcedPrecedence={forcedPrecedence}
+          deadlockSccs={deadlockSccs}
+        />
+      </div>
 
       {/* Re-import Match Review Banner */}
       {matchReport && (matchReport.missing_parts.length > 0 || matchReport.new_parts.length > 0) && (
@@ -639,7 +800,9 @@ export const RecordSequencePanel: React.FC<{
             {recordedSteps.map((st, sIdx) => {
           const isTarget = sIdx === activeStepIdx;
           const stepHasWarning = st.parts.some(
-            (p) => (p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6) || p.collision_free === false
+            (p) =>
+              (p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6) ||
+              (p.collision_free === false && !p.manual_insertion)
           );
           return (
             <div
@@ -715,7 +878,7 @@ export const RecordSequencePanel: React.FC<{
                       className={`p-1.5 rounded border text-[11px] cursor-pointer ${
                         isSel
                           ? 'bg-[#FBF3D5] border-[#0B2A4A]'
-                          : p.collision_free === false
+                          : p.collision_free === false && !p.manual_insertion
                           ? 'bg-amber-50 border-amber-300'
                           : 'bg-slate-50 border-slate-200 hover:border-slate-300'
                       }`}
@@ -736,11 +899,25 @@ export const RecordSequencePanel: React.FC<{
                               {p.role}
                             </span>
                           )}
-                          {p.collision_free === false && (
+                          {p.manual_insertion ? (
+                            <span
+                              title={p.manual_reason || 'Accepted manual insertion'}
+                              className="px-1 rounded bg-emerald-100 text-emerald-800 text-[8.5px] font-semibold shrink-0"
+                            >
+                              Manual
+                            </span>
+                          ) : p.collision_checked === false ? (
+                            <span
+                              title="Edited since last validation — click Validate to re-check clearance"
+                              className="px-1 rounded bg-slate-200 text-slate-600 text-[8.5px] font-semibold shrink-0"
+                            >
+                              Unchecked
+                            </span>
+                          ) : p.collision_free === false ? (
                             <span title="Clearance interlock warning" className="inline-flex shrink-0">
                               <AlertTriangle size={11} className="text-amber-600" />
                             </span>
-                          )}
+                          ) : null}
                         </div>
                         <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                           <button

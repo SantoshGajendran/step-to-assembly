@@ -91,6 +91,7 @@ class BomLine(BaseModel):
     step_name: str
     node_type: Literal["subassembly", "part"]
     volume_mm3: float = 0.0
+    item_no: Optional[int] = None
 
 
 class DuplicateWarning(BaseModel):
@@ -152,6 +153,12 @@ class StepPart(BaseModel):
     role: Optional[str] = None
     confidence: Optional[float] = None
     explode_override: bool = False
+    item_no: Optional[int] = None
+    manual_insertion: bool = False
+    manual_reason: Optional[str] = None
+    manual_fingerprint: Optional[str] = None
+    collision_free_with_loose_fit: Optional[bool] = None
+    requires_loose_fit: bool = False
 
 
 class StepCamera(BaseModel):
@@ -173,6 +180,24 @@ class CustomSubassemblyGroup(BaseModel):
     leaf_ids: list[str] = Field(default_factory=list)
 
 
+JointStateChoice = Literal["placed", "loose", "snug", "final"]
+StepOperationChoice = Literal["place", "fit_loose", "close", "fasten", "torque", "route", "inspect"]
+
+
+class JointSpec(BaseModel):
+    joint_id: str
+    kind: Literal["bolt", "clip", "weld", "press", "friction", "heuristic"] = "heuristic"
+    fastener_unit_id: str
+    part_no: str
+    host_unit_id: str
+    host_part_no: str = ""
+    mate_unit_ids: list[str] = Field(default_factory=list)
+    count: int = 1
+    tool_access_dir: Optional[list[float]] = None
+    confirmed: bool = False
+    group_key: str = ""
+
+
 class AssemblyStep(BaseModel):
     step_number: int
     title: str
@@ -181,6 +206,15 @@ class AssemblyStep(BaseModel):
     parts: list[StepPart]
     source: Literal["auto", "manual"] = "manual"
     locked: bool = False
+    operation: StepOperationChoice = "place"
+    sub_operations: list[str] = Field(default_factory=list)
+    station: Optional[str] = None
+    joint_state: Optional[JointStateChoice] = None
+    joint_ids: list[str] = Field(default_factory=list)
+    gate_check: Optional[str] = None
+    reason: Optional[str] = None
+    requires_loose_fit: bool = False
+    working_part_order: list[str] = Field(default_factory=list)
     tools_required: list[str] = Field(default_factory=list)
     torque_spec: Optional[str] = None
     safety_warning: Optional[str] = None
@@ -222,6 +256,16 @@ class SequenceConstraint(BaseModel):
         return self
 
 
+LineAxisChoice = Literal["+X", "-X", "+Y", "-Y", "+Z", "-Z"]
+
+
+class SequenceReferenceRow(BaseModel):
+    """A hand-made or marked ground-truth row. Instance paths take precedence."""
+    instance_path: Optional[str] = None
+    part_no: Optional[str] = None
+    step_number: int = Field(..., ge=1)
+
+
 class ProjectSettings(BaseModel):
     tolerance_mm: float = 2.0
     min_parts_per_step: int = 3
@@ -248,6 +292,18 @@ class ProjectSettings(BaseModel):
     flattened_subassembly_ids: list[str] = Field(default_factory=list)
     group_identical_fasteners: bool = False
     sequence_constraints: list[SequenceConstraint] = Field(default_factory=list)
+    item_numbers: dict[str, int] = Field(default_factory=dict)
+    part_no_overrides: dict[str, str] = Field(default_factory=dict)
+    sequence_strategy: Literal["auto", "outside_in", "bottom_up", "inside_out", "subassembly_first", "axial_stack", "exposure_peel", "line_sweep"] = "auto"
+    category_profile: Literal["generic", "enclosure", "mechanical_frame", "electrical_panel"] = "generic"
+    fastener_order: Literal["after_host", "batch_end"] = "after_host"
+    line_axis: Optional[LineAxisChoice] = None
+    exposure_band_margin: float = Field(default=0.25, ge=0.0, le=1.0)
+    role_overrides: dict[str, Literal["base", "upright", "deck", "inner", "panel", "door"]] = Field(default_factory=dict)
+    reference_sequence: list[SequenceReferenceRow] = Field(default_factory=list)
+    joints: list[JointSpec] = Field(default_factory=list)
+    learned_rules: list[SequenceConstraint] = Field(default_factory=list)
+    solver_rule_version: int = 2
 
     @field_validator("units", mode="before")
     @classmethod

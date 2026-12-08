@@ -38,7 +38,7 @@ export const WorkflowProgressRail: React.FC<WorkflowProgressRailProps> = ({
     { id: 'sequence', label: 'Sequence', complete: hasSequence, onClick: onSequence },
     {
       id: 'review',
-      label: isValidating ? 'Validating' : 'Review',
+      label: isValidating ? 'Validating...' : 'Review',
       complete: sequenceReviewed,
       disabled: !hasSequence || isValidating,
       onClick: onReview,
@@ -47,10 +47,10 @@ export const WorkflowProgressRail: React.FC<WorkflowProgressRailProps> = ({
   ];
 
   const guidance: Record<WorkflowStage, string> = {
-    orient: 'Choose the model up-axis before reviewing the sequence.',
-    sequence: 'Automatic derives an order; Record Sequence captures your selections.',
-    review: 'Validate the order and inspect any warnings before exporting.',
-    export: 'Instruction PDFs are 2D; interactive 3D PDFs require Acrobat Reader. 3D HTML runs in a browser.',
+    orient: 'Set 4-way model Up-Axis (+Y/+Z/-Y/-Z) cleanly in 3D before authoring sequence.',
+    sequence: 'Single sequence workbench: Edit steps, lock anchors, Pick 3D, or Auto-Record.',
+    review: 'Validate physical support and swept clearance warnings before export.',
+    export: '2D Vector PDF for print; U3D 3D PDF needs Acrobat Reader; 3D HTML works in any browser.',
   };
 
   return (

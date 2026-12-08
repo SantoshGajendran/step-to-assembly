@@ -13,8 +13,6 @@ import {
   Settings,
   CircleDot,
   Clapperboard,
-  RotateCw,
-  Sparkles,
   ChevronDown,
   ChevronRight,
   FolderClock,
@@ -24,6 +22,8 @@ import {
   Search,
   Pencil,
   Box,
+  Eye,
+  GitCompare,
 } from 'lucide-react';
 import { CadViewer, BuildPlaybackState, RecordViewState } from './components/CadViewer';
 import { AssemblyTree } from './components/AssemblyTree';
@@ -31,7 +31,10 @@ import { SubassemblyPanel } from './components/SubassemblyPanel';
 import { StepTimeline } from './components/StepTimeline';
 import { ActiveStepInspector, StepListEditor } from './components/StepEditorPanel';
 import { ExportPdfModal } from './components/ExportPdfModal';
-import { WorkflowProgressRail, type WorkflowStage } from './components/WorkflowProgressRail';
+import { GlobalLoadingIndicator } from './components/GlobalLoadingIndicator';
+import type { GlobalLoadingTask } from './components/GlobalLoadingIndicator';
+import { LiveSheetPreview } from './components/LiveSheetPreview';
+import { RevisionDiffModal } from './components/RevisionDiffModal';
 import {
   AutoRecordGranularity,
   BaseSuggestion,
@@ -42,17 +45,22 @@ import { BuildPlaybackBar, PlaybackOverlays } from './components/BuildPlaybackBa
 import type {
   AssemblyNode,
   AssemblyStep,
+  CategoryProfileChoice,
   ExportLanguage,
   HealthInfo,
   ImportResult,
   JobStatus,
+  JointSpec,
   PartMeta,
   ProjectDraft,
   ProjectSettings,
   ProjectSummary,
   SequenceConstraint,
+  SequenceDiagnosticIssue,
+  SequenceStrategyChoice,
   StepCamera,
   StepPart,
+  StrategyScore,
   SubassemblySpec,
   UnitChoice,
   UpAxisChoice,
@@ -72,6 +80,11 @@ function gatherLeafNodes(node: AssemblyNode): AssemblyNode[] {
 
 export function App() {
   const [job, setJob] = useState<JobStatus | null>(null);
+  const [exportJob, setExportJob] = useState<JobStatus | null>(null);
+  const [meshLoading, setMeshLoading] = useState<{ loaded: number; total: number } | null>(null);
+  const [sheetPreviewLoading, setSheetPreviewLoading] = useState<string | null>(null);
+  const [revisionDiffLoading, setRevisionDiffLoading] = useState<string | null>(null);
+  const [exportReadinessLoading, setExportReadinessLoading] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
   const [tab, setTab] = useState<'steps' | 'subs' | 'tree'>('steps');
   const [activeSub, setActiveSub] = useState<SubassemblySpec | null>(null);
@@ -98,7 +111,6 @@ export function App() {
   const [healthData, setHealthData] = useState<HealthInfo | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [showAllChecks, setShowAllChecks] = useState(false);
-  const [dismissUpPrompt, setDismissUpPrompt] = useState(false);
   const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>([]);
   const [dragOverUpload, setDragOverUpload] = useState(false);
   const [pendingDraft, setPendingDraft] = useState<{
@@ -110,8 +122,22 @@ export function App() {
   const [fitSelectedSeq, setFitSelectedSeq] = useState(0);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [showBomMetaModal, setShowBomMetaModal] = useState(false);
+  const [showSheetPreview, setShowSheetPreview] = useState(false);
+  const [showRevDiffModal, setShowRevDiffModal] = useState(false);
+  const [unnamedRenameId, setUnnamedRenameId] = useState<string | null>(null);
+  const [unnamedRenameText, setUnnamedRenameText] = useState('');
   const [validatingSeq, setValidatingSeq] = useState(false);
+  const [autoFixing, setAutoFixing] = useState(false);
   const [validationNote, setValidationNote] = useState<string | null>(null);
+  const [sequenceDiagnostics, setSequenceDiagnostics] = useState<SequenceDiagnosticIssue[]>([]);
+  const [strategyScores, setStrategyScores] = useState<StrategyScore[]>([]);
+  const [selectedStrategy, setSelectedStrategy] = useState<Exclude<SequenceStrategyChoice, 'auto'> | null>(null);
+  const [rungSummary, setRungSummary] = useState<string[]>([]);
+  const [rawWarningsCount, setRawWarningsCount] = useState(0);
+  const [acceptedManualCount, setAcceptedManualCount] = useState(0);
+  const [detectedJoints, setDetectedJoints] = useState<JointSpec[]>([]);
+  const [forcedPrecedence, setForcedPrecedence] = useState<[string, string, string][]>([]);
+  const [deadlockSccs, setDeadlockSccs] = useState<string[][]>([]);
   const [validatedSequenceFingerprint, setValidatedSequenceFingerprint] = useState<string | null>(null);
   const [reachableNextUnitIds, setReachableNextUnitIds] = useState<string[]>([]);
   const [selectedGizmoUnitId, setSelectedGizmoUnitId] = useState<string | null>(null);
@@ -199,7 +225,15 @@ export function App() {
     setConstraintMembers([]);
     setSaveMsg(null);
     setImportError(null);
-    setDismissUpPrompt(false);
+    setSequenceDiagnostics([]);
+    setStrategyScores([]);
+    setSelectedStrategy(null);
+    setRungSummary([]);
+    setRawWarningsCount(0);
+    setAcceptedManualCount(0);
+    setDetectedJoints(hydrated.settings.joints ?? []);
+    setValidationNote(null);
+    setAutoRecordWarnings([]);
 
     const recSteps = hydrated.recorded_sequence?.steps ?? [];
     setRecordedSteps(recSteps);
@@ -314,6 +348,15 @@ export function App() {
     const token = ++uploadTokenRef.current;
     autoRecordTokenRef.current += 1;
     setImportError(null);
+    setSequenceDiagnostics([]);
+    setStrategyScores([]);
+    setSelectedStrategy(null);
+    setRungSummary([]);
+    setRawWarningsCount(0);
+    setAcceptedManualCount(0);
+    setDetectedJoints([]);
+    setValidationNote(null);
+    setAutoRecordWarnings([]);
     const res = await fetch('/api/import-sample', { method: 'POST' });
     const data: JobStatus = await res.json();
     if (!res.ok) {
@@ -345,6 +388,15 @@ export function App() {
     const token = ++uploadTokenRef.current;
     autoRecordTokenRef.current += 1;
     setImportError(null);
+    setSequenceDiagnostics([]);
+    setStrategyScores([]);
+    setSelectedStrategy(null);
+    setRungSummary([]);
+    setRawWarningsCount(0);
+    setAcceptedManualCount(0);
+    setDetectedJoints([]);
+    setValidationNote(null);
+    setAutoRecordWarnings([]);
     const fd = new FormData();
     fd.append('file', file);
     const endpoint = ext === 'stepasm' ? '/api/project/import-bundle' : '/api/upload';
@@ -383,6 +435,15 @@ export function App() {
       return;
     }
     setImportError(null);
+    setSequenceDiagnostics([]);
+    setStrategyScores([]);
+    setSelectedStrategy(null);
+    setRungSummary([]);
+    setRawWarningsCount(0);
+    setAcceptedManualCount(0);
+    setDetectedJoints([]);
+    setValidationNote(null);
+    setAutoRecordWarnings([]);
     const res = await fetch(`/api/projects/${fileHash}/open`, { method: 'POST' });
     if (!res.ok) {
       setImportError('Failed to open cached project.');
@@ -407,7 +468,7 @@ export function App() {
   ): Promise<ImportResult | null> => {
     const baseUnit = nextRecorded[0]?.parts[0];
     const recPayload =
-      nextRecorded.length > 0 || nextResult.recorded_sequence
+      nextRecorded.length > 0
         ? {
             steps: nextRecorded.map((s, i) => ({ ...s, step_number: i + 1 })),
             base_unit_id: baseUnit?.unit_id ?? null,
@@ -491,10 +552,45 @@ export function App() {
     }
   };
 
-  const handleQuickRotateUpAxis = (nextAxis: UpAxisChoice) => {
+  const handleQuickRotateUpAxis = async (nextAxis: UpAxisChoice) => {
     if (!result) return;
     const prevAxis = result.settings.up_axis;
     if (nextAxis === prevAxis) return;
+    try {
+      const recPayload =
+        recordedSteps.length > 0 || result.recorded_sequence
+          ? {
+              steps: recordedSteps.map((s, i) => ({ ...s, step_number: i + 1 })),
+              base_unit_id: recordedSteps[0]?.parts[0]?.unit_id ?? null,
+              base_instance_path: recordedSteps[0]?.parts[0]?.instance_path ?? null,
+              updated_at: new Date().toISOString(),
+            }
+          : null;
+      const res = await fetch(`/api/project/${result.file_hash}/orient`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prev_up_axis: prevAxis,
+          next_up_axis: nextAxis,
+          steps: result.steps,
+          recorded_sequence: recPayload,
+          settings: result.settings,
+        }),
+      });
+      if (res.ok) {
+        const rotated: ImportResult = await res.json();
+        setResult(rotated);
+        if (rotated.recorded_sequence?.steps) {
+          setRecordedSteps(rotated.recorded_sequence.steps);
+        }
+        setPendingUpAxisFrom(null);
+        setDirty(true);
+        setSaveMsg(`Rotated to ${nextAxis} (Save to persist)`);
+        return;
+      }
+    } catch {
+      // fall through to local fallback
+    }
     const patched: ImportResult = {
       ...result,
       settings: { ...result.settings, up_axis: nextAxis },
@@ -503,7 +599,6 @@ export function App() {
     setResult(patched);
     setDirty(true);
     setSaveMsg('Orientation changed. Save to apply.');
-    setDismissUpPrompt(true);
   };
 
   const handleRecomputeDirections = async () => {
@@ -822,16 +917,52 @@ export function App() {
     }
   };
 
+  const getObstacleIdsForPart = (stepsList: AssemblyStep[], stepIdx: number, unitId: string): string[] => {
+    const prior = stepsList.slice(0, stepIdx).flatMap((s) => s.parts.map((pp) => pp.unit_id));
+    const curParts = stepsList[stepIdx]?.parts ?? [];
+    const pIdx = curParts.findIndex((p) => p.unit_id === unitId);
+    const sameStepPrior = pIdx > 0 ? curParts.slice(0, pIdx).map((pp) => pp.unit_id) : [];
+    return [...prior, ...sameStepPrior];
+  };
+
+  const runLivePathCheck = (
+    fileHash: string,
+    stepsList: AssemblyStep[],
+    stepIdx: number,
+    unitId: string,
+    removeDir: [number, number, number]
+  ) => {
+    const obs = getObstacleIdsForPart(stepsList, stepIdx, unitId);
+    fetch(`/api/project/${fileHash}/check-path`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        unit_id: unitId,
+        remove_dir: removeDir,
+        obstacle_unit_ids: obs,
+        settings: result?.settings ?? null,
+        allow_empty_obstacles: true,
+      }),
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        setGizmoCollisionFree(!!d.collision_free);
+        setGizmoBlockingParts(Array.isArray(d.blocking_part_nos) ? d.blocking_part_nos : []);
+      })
+      .catch(() => {});
+  };
+
   const handleValidateSequence = async () => {
     if (!result || activeSteps.length === 0) return;
     setValidatingSeq(true);
     setValidationNote(null);
     setValidatedSequenceFingerprint(null);
+    setRungSummary([]);
     try {
       const res = await fetch(`/api/project/${result.file_hash}/validate-sequence`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ steps: activeSteps }),
+        body: JSON.stringify({ steps: activeSteps, settings: result.settings }),
       });
       if (!res.ok) {
         let detail = `Sequence validation failed (HTTP ${res.status}).`;
@@ -853,17 +984,25 @@ export function App() {
       const sup = data.support_warnings ?? [];
       const ilk = data.interlock_warnings ?? [];
       const reachIds: string[] = Array.isArray(data.reachable_next_unit_ids) ? data.reachable_next_unit_ids : [];
+      const diags: SequenceDiagnosticIssue[] = Array.isArray(data.diagnostics) ? data.diagnostics : [];
       setReachableNextUnitIds(reachIds);
-      setAutoRecordWarnings([...sup, ...ilk]);
-      if (sup.length === 0 && ilk.length === 0) {
+      setAutoRecordWarnings([]);
+      setSequenceDiagnostics(diags);
+      setRawWarningsCount(Number(data.raw_warnings_count ?? sup.length + ilk.length));
+      setAcceptedManualCount(Number(data.accepted_manual_count ?? 0));
+      if (Array.isArray(data.joints)) setDetectedJoints(data.joints);
+      setForcedPrecedence(Array.isArray(data.forced_precedence) ? data.forced_precedence : []);
+      setDeadlockSccs(Array.isArray(data.deadlock_sccs) ? data.deadlock_sccs : []);
+      const unres = Number(data.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
+      if (unres === 0) {
         setValidationNote(
           reachIds.length > 0
-            ? `Validated ${normalizedSteps.length} steps (${reachIds.length} next part(s) reachable).`
-            : `Validated ${normalizedSteps.length} steps: all collision & support checks clear.`
+            ? `Validated ${normalizedSteps.length} steps: 0 unresolved issues (${reachIds.length} next part(s) reachable).`
+            : `Validated ${normalizedSteps.length} steps: all checks clear.`
         );
       } else {
         setValidationNote(
-          `Validated: ${sup.length} support warning(s), ${ilk.length} collision warning(s).`
+          `Validated: ${unres} root issue(s) (${sup.length} support, ${ilk.length} clearance).`
         );
       }
     } catch (error) {
@@ -873,6 +1012,151 @@ export function App() {
     } finally {
       setValidatingSeq(false);
     }
+  };
+
+  const handleAutoFixSequence = async () => {
+    if (!result || activeSteps.length === 0) return;
+    setAutoFixing(true);
+    try {
+      const res = await fetch(`/api/project/${result.file_hash}/auto-fix`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ steps: activeSteps, settings: result.settings }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.detail || `Auto-Fix failed (HTTP ${res.status}).`);
+      }
+      const data = await res.json();
+      const normalizedSteps = (data.steps ?? []).map((step: AssemblyStep, index: number) => ({
+        ...step,
+        step_number: index + 1,
+      }));
+      updateActiveSteps(normalizedSteps);
+      setValidatedSequenceFingerprint(JSON.stringify(normalizedSteps));
+      const sup = data.support_warnings ?? [];
+      const ilk = data.interlock_warnings ?? [];
+      const reachIds: string[] = Array.isArray(data.reachable_next_unit_ids) ? data.reachable_next_unit_ids : [];
+      const diags: SequenceDiagnosticIssue[] = Array.isArray(data.diagnostics) ? data.diagnostics : [];
+      setReachableNextUnitIds(reachIds);
+      setAutoRecordWarnings([]);
+      setSequenceDiagnostics(diags);
+      setRungSummary(Array.isArray(data.rung_summary) ? data.rung_summary : []);
+      setRawWarningsCount(Number(data.raw_warnings_count ?? sup.length + ilk.length));
+      setAcceptedManualCount(Number(data.accepted_manual_count ?? 0));
+      if (Array.isArray(data.joints)) setDetectedJoints(data.joints);
+      setForcedPrecedence(Array.isArray(data.forced_precedence) ? data.forced_precedence : []);
+      setDeadlockSccs(Array.isArray(data.deadlock_sccs) ? data.deadlock_sccs : []);
+      const fixedDirs = Number(data.fixed_directions ?? 0);
+      const movedParts = Number(data.reordered_parts ?? 0);
+      const unres = Number(data.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
+      setValidationNote(
+        `Auto-Fix: updated ${fixedDirs} vector(s), reordered ${movedParts} part(s) — ${unres} unresolved root issue(s).`
+      );
+      setSaveMsg(`Auto-Fix complete (${unres} root issue(s) remaining)`);
+    } catch (error) {
+      setValidationNote(
+        error instanceof Error ? error.message : 'Auto-Fix failed. Please retry.'
+      );
+    } finally {
+      setAutoFixing(false);
+    }
+  };
+
+  const handleAcceptManualInsertion = (stepNumber: number, unitId: string, reason?: string | null) => {
+    if (!result) return;
+    const targetReason = (reason && reason.trim()) || 'Accepted angled / 2-segment manual installation';
+    const matchedDiag = sequenceDiagnostics.find(
+      (d) => d.step_number === stepNumber && d.unit_id === unitId && d.kind !== 'support'
+    );
+    const blockerIdStr =
+      (matchedDiag?.blocked_by_ids ?? matchedDiag?.blocked_by ?? [])
+        .slice(0, 3)
+        .sort()
+        .join(',');
+    const targetStep = activeSteps.find((s) => s.step_number === stepNumber);
+    const targetPartNo =
+      matchedDiag?.part_no || targetStep?.parts.find((p) => p.unit_id === unitId)?.part_no || '';
+    const acceptUnitIds = new Set<string>([unitId]);
+    if (matchedDiag && targetPartNo) {
+      for (const st of activeSteps) {
+        if (st.step_number !== stepNumber) continue;
+        for (const p of st.parts) {
+          if (p.part_no === targetPartNo && !p.manual_insertion) {
+            acceptUnitIds.add(p.unit_id);
+          }
+        }
+      }
+    }
+    let acceptedPartNo = '';
+    const nextSteps = activeSteps.map((st) => {
+      if (st.step_number !== stepNumber) return st;
+      let changed = false;
+      const parts = st.parts.map((p) => {
+        if (!acceptUnitIds.has(p.unit_id)) return p;
+        changed = true;
+        acceptedPartNo = p.part_no;
+        const rd = p.remove_dir.map((v) => Math.round(v * 1000) / 1000);
+        const fp = `${p.unit_id}|${rd[0]},${rd[1]},${rd[2]}|${blockerIdStr}`;
+        return {
+          ...p,
+          manual_insertion: true,
+          manual_reason: p.manual_reason || targetReason,
+          manual_fingerprint: fp,
+        };
+      });
+      if (!changed) return st;
+      const noteLine = `Manual insertion: ${acceptedPartNo} — ${targetReason}`;
+      const nextNotes = st.notes?.includes(noteLine)
+        ? st.notes
+        : st.notes
+        ? `${st.notes} [${noteLine}]`
+        : noteLine;
+      return { ...st, source: 'manual' as const, notes: nextNotes, parts };
+    });
+    updateActiveSteps(nextSteps);
+    setSequenceDiagnostics((prev) =>
+      prev.filter((d) => !(d.step_number === stepNumber && d.unit_id === unitId && d.kind !== 'support'))
+    );
+    setAcceptedManualCount((c) => c + 1);
+    setSaveMsg(`Accepted manual insertion for ${acceptedPartNo || 'part'} (documented in SOP notes)`);
+  };
+
+  const handleConfirmJointGroup = (groupKey: string, confirmed: boolean) => {
+    if (!result) return;
+    const baseJoints = detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? [];
+    const nextJoints = baseJoints.map((j) => (j.group_key === groupKey ? { ...j, confirmed } : j));
+    setDetectedJoints(nextJoints);
+    updateSettings({ joints: nextJoints, solver_rule_version: 3 });
+    setSaveMsg(`${confirmed ? 'Confirmed' : 'Unconfirmed'} joint group ${groupKey.replace('::', ' → ')}`);
+  };
+
+  const handleSaveLearnedRule = (earlierPart: string, laterPart: string) => {
+    if (!result || !earlierPart || !laterPart || earlierPart === laterPart) return;
+    const prev = result.settings.learned_rules ?? [];
+    const seqRules = result.settings.sequence_constraints ?? [];
+    const allRules = [...prev, ...seqRules];
+    const exists = prev.some(
+      (r) => r.kind === 'before' && r.a_part_or_unit === earlierPart && r.b_part_or_unit === laterPart
+    );
+    if (exists) return;
+    const conflicts = allRules.some(
+      (r) => r.kind === 'before' && r.a_part_or_unit === laterPart && r.b_part_or_unit === earlierPart
+    );
+    if (conflicts) {
+      setSaveMsg(`Cannot save rule: conflicts with existing "${laterPart} before ${earlierPart}" rule.`);
+      return;
+    }
+    updateSettings({
+      learned_rules: [...prev, { kind: 'before', a_part_or_unit: earlierPart, b_part_or_unit: laterPart }],
+    });
+    setSaveMsg(`Saved learned rule: ${earlierPart} before ${laterPart}`);
+  };
+
+  const handleRemoveLearnedRule = (idx: number) => {
+    if (!result) return;
+    const prev = result.settings.learned_rules ?? [];
+    updateSettings({ learned_rules: prev.filter((_, i) => i !== idx) });
   };
 
   const updateSettings = (patch: Partial<ProjectSettings>) => {
@@ -983,15 +1267,68 @@ export function App() {
     setSequenceSource('recorded');
   };
 
-  const handleAutoRecord = async (mode: 'full' | 'remaining', granularity: AutoRecordGranularity) => {
+  const handleResetToAutoBaseline = async () => {
     if (!result) return;
-    if (mode === 'full' && recordedSteps.some((step) => step.locked)) {
+    pushGlobalSnap();
+    try {
+      const res = await fetch(`/api/project/${result.file_hash}/auto-baseline`);
+      if (res.ok) {
+        const data = await res.json();
+        const baselineSteps = Array.isArray(data.steps) ? data.steps : result.steps;
+        setResult((prev) =>
+          prev ? { ...prev, steps: baselineSteps, recorded_sequence: undefined } : prev
+        );
+      } else {
+        setResult((prev) => (prev ? { ...prev, recorded_sequence: undefined } : prev));
+      }
+    } catch {
+      setResult((prev) => (prev ? { ...prev, recorded_sequence: undefined } : prev));
+    }
+    setRecordedSteps([]);
+    setSequenceSource('automatic');
+    setActiveStepIdx(null);
+    setRecStepIdx(0);
+    setJustAddedUnitIds(new Set());
+    setHighlightedLeafIds(new Set());
+    setAutoRecordWarnings([]);
+    setSequenceDiagnostics([]);
+    setStrategyScores([]);
+    setSelectedStrategy(null);
+    setRungSummary([]);
+    setRawWarningsCount(0);
+    setAcceptedManualCount(0);
+    setDetectedJoints([]);
+    setValidationNote(null);
+    setDirty(true);
+    setSaveMsg('Reset to auto baseline (Undo with Ctrl+Z)');
+  };
+
+  const handleAutoRecord = async (
+    mode: 'full' | 'remaining' | 'selection',
+    granularity: AutoRecordGranularity,
+    selectedStepNumbers?: number[],
+    overrideResult?: ImportResult,
+    overrideStrategy?: SequenceStrategyChoice,
+    overrideProfile?: CategoryProfileChoice,
+    overrideFastenerOrder?: 'after_host' | 'batch_end'
+  ) => {
+    const targetResult = overrideResult ?? result;
+    if (!targetResult) return;
+    const baseSteps = overrideResult
+      ? overrideResult.recorded_sequence?.steps ?? []
+      : mode === 'selection'
+      ? activeSteps
+      : recordedSteps;
+    if (mode === 'full' && baseSteps.some((step) => step.locked)) {
       setAutoRecordWarnings(['Full Auto-Record would overwrite locked steps. Unlock them or choose Auto-Record Remaining.']);
       return;
     }
+    const effStrategy = overrideStrategy ?? targetResult.settings.sequence_strategy ?? 'auto';
+    const effProfile = overrideProfile ?? targetResult.settings.category_profile ?? 'generic';
+    const effFastenerOrder = overrideFastenerOrder ?? targetResult.settings.fastener_order ?? 'after_host';
     const uploadTok = uploadTokenRef.current;
     const recTok = ++autoRecordTokenRef.current;
-    const targetHash = result.file_hash;
+    const targetHash = targetResult.file_hash;
     let res: Response;
     try {
       res = await fetch(`/api/project/${targetHash}/auto-record`, {
@@ -1000,8 +1337,12 @@ export function App() {
         body: JSON.stringify({
           mode,
           granularity,
-          existing_steps: recordedSteps,
-          settings: result.settings,
+          existing_steps: baseSteps,
+          selected_step_numbers: selectedStepNumbers ?? [],
+          strategy: effStrategy,
+          category_profile: effProfile,
+          fastener_order: effFastenerOrder,
+          settings: targetResult.settings,
         }),
       });
     } catch (error) {
@@ -1034,7 +1375,28 @@ export function App() {
         if (uploadTokenRef.current !== uploadTok || autoRecordTokenRef.current !== recTok) break;
         if (metaResp.ok) {
           const meta = await metaResp.json();
-          setAutoRecordWarnings([...(meta.support_warnings ?? []), ...(meta.interlock_warnings ?? [])]);
+          const diags: SequenceDiagnosticIssue[] = Array.isArray(meta.diagnostics) ? meta.diagnostics : [];
+          setSequenceDiagnostics(diags);
+          setAutoRecordWarnings([]);
+          setRungSummary(Array.isArray(meta.rung_summary) ? meta.rung_summary : []);
+          setSelectedStrategy((meta.selected_strategy as Exclude<SequenceStrategyChoice, 'auto'>) ?? null);
+          setStrategyScores(Array.isArray(meta.strategy_scores) ? meta.strategy_scores : []);
+          setRawWarningsCount(
+            Number(
+              meta.raw_warnings_count ??
+                ((meta.support_warnings?.length ?? 0) + (meta.interlock_warnings?.length ?? 0))
+            )
+          );
+          setAcceptedManualCount(Number(meta.accepted_manual_count ?? 0));
+          if (Array.isArray(meta.joints)) setDetectedJoints(meta.joints);
+          setForcedPrecedence(Array.isArray(meta.forced_precedence) ? meta.forced_precedence : []);
+          setDeadlockSccs(Array.isArray(meta.deadlock_sccs) ? meta.deadlock_sccs : []);
+          const unres = Number(meta.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
+          setValidationNote(
+            unres === 0
+              ? `Auto-Recorded (${meta.selected_strategy || effStrategy}): 0 unresolved issues.`
+              : `Auto-Recorded (${meta.selected_strategy || effStrategy}): ${unres} unresolved root issue(s).`
+          );
         }
         pushRecordedSteps(jd.result.recorded_sequence.steps);
         setSequenceSource('recorded');
@@ -1047,6 +1409,38 @@ export function App() {
       }
       if (jd.status === 'cancelled') break;
       await new Promise((r) => setTimeout(r, 250));
+    }
+  };
+
+  const jumpToWarningTarget = (stepNumber: number, partNo?: string, blockedByIds?: string[]) => {
+    if (!result) return;
+    const stepIdx = activeSteps.findIndex((s) => s.step_number === stepNumber);
+    if (stepIdx < 0) return;
+    const step = activeSteps[stepIdx];
+    const targetPart =
+      (partNo ? step.parts.find((p) => p.part_no === partNo) : undefined) ??
+      step.parts.find((p) => p.collision_free === false && !p.manual_insertion) ??
+      step.parts[0] ??
+      null;
+    setRecordMode(false);
+    setBuildPlaybackMode(false);
+    setBuildPlaying(false);
+    setTab('steps');
+    setActiveSub(null);
+    setActiveStepIdx(stepIdx);
+    if (targetPart) {
+      const blockerLeaves: string[] = [];
+      for (const bid of blockedByIds ?? []) {
+        const bPart = activeSteps.flatMap((s) => s.parts).find((pp) => pp.unit_id === bid);
+        if (bPart) blockerLeaves.push(...bPart.leaf_ids);
+      }
+      setHighlightedLeafIds(new Set([...targetPart.leaf_ids, ...blockerLeaves]));
+      setSelectedId(targetPart.leaf_ids[0] ?? null);
+      setFitSelectedSeq((s) => s + 1);
+      setSelectedGizmoUnitId(targetPart.unit_id);
+      setGizmoCollisionFree(null);
+      setGizmoBlockingParts([]);
+      runLivePathCheck(result.file_hash, activeSteps, stepIdx, targetPart.unit_id, targetPart.remove_dir);
     }
   };
 
@@ -1084,8 +1478,9 @@ export function App() {
     }
 
     const groupedUnitIds = new Set(groupedParts.map((part) => part.unit_id));
+    const baseSteps = recordedSteps.length > 0 ? recordedSteps : result.steps;
     if (
-      recordedSteps.some(
+      baseSteps.some(
         (step) => step.locked && step.parts.some((part) => groupedUnitIds.has(part.unit_id))
       )
     ) {
@@ -1093,20 +1488,20 @@ export function App() {
       return;
     }
 
-    const firstOwnerIdx = recordedSteps.findIndex((step) =>
+    const firstOwnerIdx = baseSteps.findIndex((step) =>
       step.parts.some((part) => groupedUnitIds.has(part.unit_id))
     );
     if (
       firstOwnerIdx >= 0 &&
-      recordedSteps[firstOwnerIdx].parts
+      baseSteps[firstOwnerIdx].parts
         .filter((part) => groupedUnitIds.has(part.unit_id)).length === groupedParts.length &&
-      recordedSteps.filter((step) => step.parts.some((part) => groupedUnitIds.has(part.unit_id))).length === 1
+      baseSteps.filter((step) => step.parts.some((part) => groupedUnitIds.has(part.unit_id))).length === 1
     ) {
       setAutoRecordWarnings([`${partNo} fasteners are already together in one step.`]);
       return;
     }
 
-    const next = recordedSteps
+    const next = baseSteps
       .map((step) => ({
         ...step,
         parts: step.parts.filter((part) => !groupedUnitIds.has(part.unit_id)),
@@ -1116,7 +1511,7 @@ export function App() {
     const insertAt =
       firstOwnerIdx < 0
         ? next.length
-        : recordedSteps
+        : baseSteps
             .slice(0, firstOwner)
             .filter((step) => step.parts.some((part) => !groupedUnitIds.has(part.unit_id))).length;
     const totalVolume = cluster.leaf_ids.reduce(
@@ -1353,6 +1748,82 @@ export function App() {
       ((result.settings.ignored_qa_keys ?? []).includes('no_contact') ? 0 : result.checks.no_contact_parts.length)
     : 0;
 
+  const isJobActive = (candidate: JobStatus | null): candidate is JobStatus =>
+    !!candidate &&
+    candidate.status !== 'done' &&
+    candidate.status !== 'error' &&
+    candidate.status !== 'cancelled';
+  const globalLoadingTasks: GlobalLoadingTask[] = [];
+  if (isJobActive(job)) {
+    globalLoadingTasks.push({
+      id: `import-${job.job_id}`,
+      label: 'Importing assembly',
+      detail: job.stage,
+      progress: job.progress,
+      cancelJobId: job.job_id,
+    });
+  }
+  if (isJobActive(autoRecordJob)) {
+    globalLoadingTasks.push({
+      id: `auto-record-${autoRecordJob.job_id}`,
+      label: 'Auto-Recording sequence',
+      detail: autoRecordJob.stage,
+      progress: autoRecordJob.progress,
+      cancelJobId: autoRecordJob.job_id,
+    });
+  }
+  if (isJobActive(exportJob)) {
+    globalLoadingTasks.push({
+      id: `export-${exportJob.job_id}`,
+      label: 'Exporting PDF',
+      detail: exportJob.stage,
+      progress: exportJob.progress,
+      cancelJobId: exportJob.job_id,
+    });
+  }
+  if (meshLoading) {
+    globalLoadingTasks.push({
+      id: 'viewer-meshes',
+      label: 'Loading 3D model',
+      detail: `${meshLoading.loaded} of ${meshLoading.total} meshes ready`,
+      progress: (meshLoading.loaded / meshLoading.total) * 100,
+    });
+  }
+  if (sheetPreviewLoading) {
+    globalLoadingTasks.push({
+      id: 'sheet-preview',
+      label: 'Preparing sheet preview',
+      detail: sheetPreviewLoading,
+    });
+  }
+  if (revisionDiffLoading) {
+    globalLoadingTasks.push({
+      id: 'revision-diff',
+      label: revisionDiffLoading,
+    });
+  }
+  if (exportReadinessLoading) {
+    globalLoadingTasks.push({
+      id: 'export-readiness',
+      label: 'Checking export readiness',
+    });
+  }
+  if (validatingSeq) {
+    globalLoadingTasks.push({ id: 'sequence-validation', label: 'Validating sequence' });
+  }
+  if (autoFixing) {
+    globalLoadingTasks.push({ id: 'sequence-auto-fix', label: 'Auto-fixing sequence' });
+  }
+
+  const cancelGlobalJob = async (jobId: string) => {
+    try {
+      const response = await fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
+      if (!response.ok) throw new Error(`Cancel request failed (HTTP ${response.status}).`);
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : 'Could not cancel the background task.');
+    }
+  };
+
   return (
     <div
       className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 relative"
@@ -1374,6 +1845,13 @@ export function App() {
         }
       }}
     >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".step,.stp,.stepasm"
+        onChange={handleUpload}
+        className="hidden"
+      />
       {dragOverUpload && (
         <div className="absolute inset-0 z-50 bg-[#0B2A4A]/70 border-4 border-dashed border-white flex items-center justify-center pointer-events-none">
           <div className="bg-white rounded-xl px-6 py-4 shadow-xl text-center">
@@ -1430,6 +1908,8 @@ export function App() {
                     setRecordMode(false);
                     setBuildPlaybackMode(false);
                     setBuildPlaying(false);
+                    setIsPlaying(false);
+                    setActiveSub(null);
                     setHighlightedLeafIds(new Set());
                   }}
                   className={`px-2 py-1 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
@@ -1450,6 +1930,8 @@ export function App() {
                     });
                     setBuildPlaybackMode(false);
                     setBuildPlaying(false);
+                    setIsPlaying(false);
+                    setActiveSub(null);
                   }}
                   className={`px-2 py-1 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
                     recordMode
@@ -1463,6 +1945,8 @@ export function App() {
                 <button
                   onClick={() => {
                     setRecordMode(false);
+                    setIsPlaying(false);
+                    setActiveSub(null);
                     setBuildPlaybackMode((b) => {
                       const nxt = !b;
                       if (nxt) {
@@ -1506,6 +1990,30 @@ export function App() {
               >
                 <Settings size={13} />
               </button>
+              <button
+                type="button"
+                onClick={() => setShowSheetPreview((v) => !v)}
+                className={`px-2 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                  showSheetPreview
+                    ? 'bg-[#3F7CCB] text-white'
+                    : 'bg-white/10 hover:bg-white/20'
+                }`}
+                title="Toggle Live 2D PDF Sheet Preview beside 3D viewport"
+              >
+                <Eye size={13} />
+                Sheet Preview
+              </button>
+              {recentProjects.filter((rp) => rp.file_hash !== result.file_hash).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowRevDiffModal(true)}
+                  className="px-2 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                  title="Compare & carry over sequence from another revision"
+                >
+                  <GitCompare size={13} />
+                  Rev Diff
+                </button>
+              )}
               <div className="w-px h-5 bg-white/20 mx-0.5" />
               <button
                 onClick={() => setShowExportModal(true)}
@@ -1520,10 +2028,12 @@ export function App() {
                   const idsParam = result.settings.included_subassembly_ids
                     ? `&included_subassembly_ids=${encodeURIComponent(result.settings.included_subassembly_ids.join(','))}`
                     : '';
-                  window.open(
-                    `/api/export/${result.file_hash}/pngs?sequence_source=${sequenceSource}&include_subassemblies=${result.settings.include_subassemblies}${idsParam}`,
-                    '_blank'
-                  );
+                  const a = document.createElement('a');
+                  a.href = `/api/export/${result.file_hash}/pngs?sequence_source=${sequenceSource}&include_subassemblies=${result.settings.include_subassemblies}${idsParam}`;
+                  a.download = `${result.assembly_name}_Sheets_PNG.zip`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
                 }}
                 className="px-2 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
                 title="Export step PNG snapshots"
@@ -1534,7 +2044,12 @@ export function App() {
               <button
                 onClick={async () => {
                   if (dirty && !(await saveProject())) return;
-                  window.open(`/api/export/${result.file_hash}/bom.xlsx`, '_blank');
+                  const a = document.createElement('a');
+                  a.href = `/api/export/${result.file_hash}/bom.xlsx`;
+                  a.download = `${result.assembly_name}_BOM.xlsx`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
                 }}
                 className="px-2 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
                 title="Download Excel BOM"
@@ -1545,53 +2060,8 @@ export function App() {
               <div className="w-px h-5 bg-white/20 mx-0.5" />
             </>
           )}
-          <button
-            onClick={loadSample}
-            className="px-2.5 py-1.5 rounded-md bg-[#3F7CCB] hover:bg-[#356bb3] text-xs font-semibold cursor-pointer transition-colors"
-          >
-            Load Sample
-          </button>
-          <label className="px-2.5 py-1.5 rounded-md bg-white/15 hover:bg-white/25 text-xs font-semibold cursor-pointer flex items-center gap-1.5 transition-colors">
-            <Upload size={13} />
-            Upload
-            <input ref={fileInputRef} type="file" accept=".step,.stp,.stepasm" onChange={handleUpload} className="hidden" />
-          </label>
         </div>
       </header>
-
-      {result && (
-        <WorkflowProgressRail
-          activeStage={
-            showSettings
-              ? 'orient'
-              : showExportModal
-              ? 'export'
-              : validatingSeq || sequenceReviewed
-              ? 'review'
-              : 'sequence'
-          }
-          upAxisNeedsReview={
-            !!result.settings.up_axis_suggested &&
-            result.settings.up_axis_suggested !== result.settings.up_axis
-          }
-          hasSequence={activeSteps.length > 0}
-          sequenceReviewed={sequenceReviewed}
-          isValidating={validatingSeq}
-          onOrient={() => setShowSettings(true)}
-          onSequence={() => {
-            setTab('steps');
-            setRecordMode(false);
-            setBuildPlaybackMode(false);
-            setBuildPlaying(false);
-          }}
-          onReview={() => {
-            setTab('steps');
-            setRecordMode(false);
-            void handleValidateSequence();
-          }}
-          onExport={() => setShowExportModal(true)}
-        />
-      )}
 
       {healthHints.length > 0 && (
         <div className="bg-amber-50 border-b border-amber-200 px-4 py-1.5 flex items-center justify-between gap-3 text-xs text-amber-900">
@@ -1639,6 +2109,17 @@ export function App() {
             <span>
               <strong>{pendingDraft.isBackup ? 'Recoverable draft backup found' : 'Unsaved draft found'}</strong> (autosaved{' '}
               {new Date(pendingDraft.draft.saved_at).toLocaleString()}).
+              {(() => {
+                const d = pendingDraft.draft;
+                const dSteps = d.sequence_source === 'recorded' && d.recorded_steps.length > 0 ? d.recorded_steps : d.steps;
+                const dParts = new Set(dSteps.flatMap((s) => s.parts.flatMap((p) => p.leaf_ids))).size;
+                const cParts = new Set(activeSteps.flatMap((s) => s.parts.flatMap((p) => p.leaf_ids))).size;
+                return (
+                  <span className="ml-1.5 px-1.5 py-0.5 rounded bg-white/80 border border-amber-300 text-[11px] font-medium">
+                    Draft: {dSteps.length} steps ({dParts} parts) vs Saved: {activeSteps.length} steps ({cParts} parts)
+                  </span>
+                );
+              })()}
               {pendingDraft.savedUpdatedAt &&
                 (pendingDraft.savedIsNewer || new Date(pendingDraft.savedUpdatedAt) > new Date(pendingDraft.draft.saved_at)) && (
                   <span className="ml-1 font-semibold text-red-700">
@@ -1699,68 +2180,6 @@ export function App() {
         </div>
       )}
 
-      {job && job.status !== 'done' && job.status !== 'error' && job.status !== 'cancelled' && (
-        <div className="bg-blue-50 border-b border-blue-200 px-4 py-1.5 flex items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-3">
-            <div className="w-48 h-2 bg-slate-200 rounded overflow-hidden">
-              <div className="h-full bg-[#3F7CCB]" style={{ width: `${job.progress}%` }} />
-            </div>
-            <span className="font-semibold text-[#0B2A4A]">
-              {job.stage} ({job.progress}%)
-            </span>
-          </div>
-          <button
-            onClick={() => fetch(`/api/jobs/${job.job_id}/cancel`, { method: 'POST' })}
-            className="px-2 py-0.5 rounded bg-red-100 text-red-700 font-semibold"
-          >
-            Cancel
-          </button>
-        </div>
-      )}
-
-      {/* One-Click Up-Axis Suggestion Strip (only shown when orientation differs from suggestion) */}
-      {result &&
-        !dismissUpPrompt &&
-        result.settings.up_axis_suggested &&
-        result.settings.up_axis_suggested !== result.settings.up_axis && (
-          <div className="bg-amber-50/90 border-b border-amber-200 px-4 py-1.5 flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-3 flex-wrap">
-              <span className="font-semibold text-amber-950">
-                Orientation hint: current Up-Axis is <strong>{result.settings.up_axis}</strong>, model looks{' '}
-                <strong>{result.settings.up_axis_suggested}</strong>-up.
-              </span>
-              <button
-                onClick={() =>
-                  handleQuickRotateUpAxis(result.settings.up_axis_suggested ?? (result.settings.up_axis === '+Y' ? '+Z' : '+Y'))
-                }
-                className="px-2.5 py-0.5 rounded bg-white border border-amber-300 hover:bg-amber-100 text-[#0B2A4A] font-semibold flex items-center gap-1 cursor-pointer"
-              >
-                <RotateCw size={11} />
-                Rotate to {result.settings.up_axis_suggested}
-              </button>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                onClick={() => {
-                  setRecordMode(true);
-                  handleAutoRecord('full', 'units');
-                  setDismissUpPrompt(true);
-                }}
-                className="px-2.5 py-0.5 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white font-semibold flex items-center gap-1 cursor-pointer"
-              >
-                <Sparkles size={11} />
-                Auto-Record Sequence
-              </button>
-              <button
-                onClick={() => setDismissUpPrompt(true)}
-                className="text-amber-800 hover:text-amber-950 font-semibold px-1.5 cursor-pointer"
-              >
-                Hide
-              </button>
-            </div>
-          </div>
-        )}
-
       <div className="flex-1 flex min-h-0">
         {result && (
         <aside className="w-80 bg-white border-r border-slate-200 flex flex-col shrink-0">
@@ -1800,33 +2219,30 @@ export function App() {
             </button>
           </div>
 
-          {result && !recordMode && tab === 'steps' && recordedSteps.length > 0 && (
+          {result && !recordMode && tab === 'steps' && (
             <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-slate-600">Viewing:</span>
-              <div className="flex rounded border border-slate-300 overflow-hidden font-semibold">
-                <button
-                  onClick={() => {
-                    setSequenceSource('automatic');
-                    setActiveStepIdx(null);
-                  }}
-                  className={`px-2 py-0.5 ${
-                    sequenceSource === 'automatic' ? 'bg-[#0B2A4A] text-white' : 'bg-white text-slate-700'
+              <span className="font-semibold text-slate-600 flex items-center gap-1.5">
+                Active Sequence
+                <span
+                  className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase ${
+                    sequenceSource === 'recorded' && recordedSteps.length > 0
+                      ? 'bg-[#3F7CCB] text-white'
+                      : 'bg-[#0B2A4A] text-white'
                   }`}
                 >
-                  Auto ({result.steps.length})
-                </button>
+                  {sequenceSource === 'recorded' && recordedSteps.length > 0 ? 'Edited' : 'Auto'}
+                </span>
+              </span>
+              {sequenceSource === 'recorded' && recordedSteps.length > 0 && (
                 <button
-                  onClick={() => {
-                    setSequenceSource('recorded');
-                    setActiveStepIdx(null);
-                  }}
-                  className={`px-2 py-0.5 ${
-                    sequenceSource === 'recorded' ? 'bg-[#3F7CCB] text-white' : 'bg-white text-slate-700'
-                  }`}
+                  type="button"
+                  onClick={handleResetToAutoBaseline}
+                  className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-amber-50 text-slate-700 font-semibold text-[10px]"
+                  title="Restore baseline Auto sequence (undoable)"
                 >
-                  Recorded ({recordedSteps.length})
+                  Reset to Auto
                 </button>
-              </div>
+              )}
             </div>
           )}
 
@@ -1837,7 +2253,9 @@ export function App() {
                 totalLeafCount={allLeaves.length}
                 suppressedLeafIds={suppressedLeafSet}
                 validating={validatingSeq}
+                autoFixing={autoFixing}
                 onValidateSequence={handleValidateSequence}
+                onAutoFixSequence={handleAutoFixSequence}
                 recordedSteps={recordedSteps}
                 activeStepIdx={recStepIdx}
                 selectedSeqUnitId={selectedSeqUnitId}
@@ -1853,6 +2271,36 @@ export function App() {
                 matchReport={result.sequence_match_report ?? null}
                 autoRecordJob={autoRecordJob}
                 autoRecordWarnings={autoRecordWarnings}
+                validationNote={validationNote}
+                diagnostics={sequenceDiagnostics}
+                rungSummary={rungSummary}
+                rawWarningsCount={rawWarningsCount}
+                acceptedManualCount={acceptedManualCount}
+                strategy={result.settings.sequence_strategy ?? 'auto'}
+                categoryProfile={result.settings.category_profile ?? 'generic'}
+                fastenerOrder={result.settings.fastener_order ?? 'after_host'}
+                selectedStrategy={selectedStrategy}
+                strategyScores={strategyScores}
+                onChangeStrategy={(s) => updateSettings({ sequence_strategy: s })}
+                onChangeCategoryProfile={(p) => updateSettings({ category_profile: p })}
+                onChangeFastenerOrder={(f) => updateSettings({ fastener_order: f })}
+                onJumpToDiagnostic={jumpToWarningTarget}
+                onAcceptManual={handleAcceptManualInsertion}
+                joints={detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? []}
+                onConfirmJointGroup={handleConfirmJointGroup}
+                learnedRules={result.settings.learned_rules ?? []}
+                onSaveLearnedRule={handleSaveLearnedRule}
+                onRemoveLearnedRule={handleRemoveLearnedRule}
+                forcedPrecedence={forcedPrecedence}
+                deadlockSccs={deadlockSccs}
+                lineAxis={result.settings.line_axis ?? null}
+                exposureBandMargin={result.settings.exposure_band_margin ?? 0.25}
+                onChangeLineAxis={(ax) => updateSettings({ line_axis: ax })}
+                onChangeExposureBandMargin={(m) => updateSettings({ exposure_band_margin: m })}
+                onDismissWarnings={() => {
+                  setAutoRecordWarnings([]);
+                  setRungSummary([]);
+                }}
                 hardwareClusters={hardwareClusters}
                 onChangeSelectionLevel={setSelectionLevel}
                 onToggleMatchGeometry={() => setMatchIdenticalByGeometry((v) => !v)}
@@ -1929,11 +2377,14 @@ export function App() {
                   if (pIdx < 0) return;
                   const targetStepRef = next[toIdx];
                   const [moved] = next[fromIdx].parts.splice(pIdx, 1);
+                  const resetMoved = fromIdx !== toIdx
+                    ? { ...moved, manual_insertion: false, manual_fingerprint: null }
+                    : moved;
                   if (toIndex !== undefined) {
                     const adjIdx = fromIdx === toIdx && pIdx < toIndex ? toIndex - 1 : toIndex;
-                    next[toIdx].parts.splice(Math.max(0, adjIdx), 0, moved);
+                    next[toIdx].parts.splice(Math.max(0, adjIdx), 0, resetMoved);
                   } else {
-                    next[toIdx].parts.push(moved);
+                    next[toIdx].parts.push(resetMoved);
                   }
                   const filtered = next.filter((s) => s.parts.length > 0);
                   pushRecordedSteps(filtered);
@@ -1950,7 +2401,14 @@ export function App() {
                           source: 'manual' as const,
                           parts: s.parts.map((p) =>
                             p.unit_id === unitId
-                              ? { ...p, remove_dir: dir, explode_dist: dist ?? p.explode_dist, explode_override: true }
+                              ? {
+                                  ...p,
+                                  remove_dir: dir,
+                                  explode_dist: dist ?? p.explode_dist,
+                                  explode_override: true,
+                                  manual_insertion: false,
+                                  manual_fingerprint: null,
+                                }
                               : p
                           ),
                         }
@@ -1958,11 +2416,10 @@ export function App() {
                   );
                   pushRecordedSteps(next);
                 }}
-                onAutoRecord={handleAutoRecord}
+                onAutoRecord={(mode, granularity, strat) =>
+                  handleAutoRecord(mode, granularity, undefined, undefined, strat)
+                }
                 onGroupFastener={handleGroupFastener}
-                onCancelAutoRecord={() => {
-                  if (autoRecordJob) fetch(`/api/jobs/${autoRecordJob.job_id}/cancel`, { method: 'POST' });
-                }}
                 onWatchPlayback={() => {
                   setRecordMode(false);
                   setSequenceSource('recorded');
@@ -1976,6 +2433,13 @@ export function App() {
                   setJustAddedUnitIds(new Set());
                   setHighlightedLeafIds(new Set());
                   setAutoRecordWarnings([]);
+                  setSequenceDiagnostics([]);
+                  setStrategyScores([]);
+                  setSelectedStrategy(null);
+                  setRungSummary([]);
+                  setRawWarningsCount(0);
+                  setAcceptedManualCount(0);
+                  setValidationNote(null);
                 }}
                 onHighlightIn3D={(node) => {
                   const lids = gatherLeafNodes(node).map((l) => l.id);
@@ -1990,8 +2454,41 @@ export function App() {
                 canUndo={undoStack.length > 0}
                 canRedo={redoStack.length > 0}
                 validating={validatingSeq}
+                autoFixing={autoFixing}
                 validationNote={validationNote}
+                actionWarnings={autoRecordWarnings}
+                onDismissWarnings={() => {
+                  setAutoRecordWarnings([]);
+                  setRungSummary([]);
+                }}
+                diagnostics={sequenceDiagnostics}
+                rungSummary={rungSummary}
+                rawWarningsCount={rawWarningsCount}
+                acceptedManualCount={acceptedManualCount}
+                onAcceptManual={handleAcceptManualInsertion}
+                joints={detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? []}
+                onConfirmJointGroup={handleConfirmJointGroup}
+                learnedRules={result.settings.learned_rules ?? []}
+                onSaveLearnedRule={handleSaveLearnedRule}
+                onRemoveLearnedRule={handleRemoveLearnedRule}
+                forcedPrecedence={forcedPrecedence}
+                deadlockSccs={deadlockSccs}
+                strategy={result.settings.sequence_strategy ?? 'auto'}
+                onChangeStrategy={(s) => updateSettings({ sequence_strategy: s })}
+                onJumpToDiagnostic={jumpToWarningTarget}
                 reachableNextCount={reachableNextUnitIds.length}
+                hasRecordedSteps={sequenceSource === 'recorded' && recordedSteps.length > 0}
+                autoRecordRunning={
+                  !!autoRecordJob && (autoRecordJob.status === 'queued' || autoRecordJob.status === 'checking')
+                }
+                onResetToAuto={handleResetToAutoBaseline}
+                onRerunSelectedSteps={(stepNums, stratOverride) => {
+                  const topIds = new Set(result.tree.children.map((c) => c.id));
+                  const usesLeaves = activeSteps.some((st) =>
+                    st.parts.some((p) => p.node_type === 'part' && !topIds.has(p.unit_id))
+                  );
+                  void handleAutoRecord('selection', usesLeaves ? 'leaves' : 'units', stepNums, undefined, stratOverride);
+                }}
                 onHighlightReachable={() => {
                   setHighlightedLeafIds(new Set(reachableLeafSet));
                   const first = reachableLeafSet.values().next().value as string | undefined;
@@ -2003,7 +2500,14 @@ export function App() {
                 onUndo={performUndo}
                 onRedo={performRedo}
                 onValidateSequence={handleValidateSequence}
-                onEnterRecordMode={() => setRecordMode(true)}
+                onAutoFixSequence={handleAutoFixSequence}
+                onEnterRecordMode={() => {
+                  setBuildPlaybackMode(false);
+                  setBuildPlaying(false);
+                  setIsPlaying(false);
+                  setActiveSub(null);
+                  setRecordMode(true);
+                }}
                 onSelectStep={(idx) => {
                   if (buildPlaybackMode) {
                     setBuildPlaying(false);
@@ -2023,7 +2527,7 @@ export function App() {
                   const targetStepRef = next[toIdx];
                   const activeStepRef = activeStepIdx !== null ? next[activeStepIdx] : null;
                   const [moved] = next[fromIdx].parts.splice(pIdx, 1);
-                  next[toIdx].parts.push(moved);
+                  next[toIdx].parts.push({ ...moved, manual_insertion: false, manual_fingerprint: null });
                   const filtered = next.filter((s) => s.parts.length > 0);
                   updateActiveSteps(filtered);
                   if (activeStepRef) {
@@ -2224,19 +2728,104 @@ export function App() {
                     ))}
                   {result.checks.unnamed_parts.length > 0 &&
                     !(result.settings.ignored_qa_keys ?? []).includes('unnamed') && (
-                      <div className="flex items-center justify-between gap-1">
+                      <div className="bg-white/70 rounded p-1 border border-amber-200 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <button
+                            className="text-left hover:underline font-medium"
+                            onClick={() => {
+                              const targetId = result.checks.unnamed_parts[0];
+                              setSelectedId(targetId);
+                              setFitSelectedSeq((s) => s + 1);
+                            }}
+                          >
+                            • Unnamed parts ({result.checks.unnamed_parts.length})
+                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const targetId = result.checks.unnamed_parts[0];
+                                setSelectedId(targetId);
+                                setFitSelectedSeq((s) => s + 1);
+                                setUnnamedRenameId(targetId);
+                                setUnnamedRenameText(
+                                  result.settings.part_no_overrides?.[targetId] ?? ''
+                                );
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-[#0B2A4A] text-white font-semibold"
+                            >
+                              Rename
+                            </button>
+                            <button
+                              onClick={() =>
+                                updateSettings({ ignored_qa_keys: [...(result.settings.ignored_qa_keys ?? []), 'unnamed'] })
+                              }
+                              className="text-slate-500 hover:underline shrink-0"
+                            >
+                              Ignore
+                            </button>
+                          </div>
+                        </div>
+                        {unnamedRenameId && result.checks.unnamed_parts.includes(unnamedRenameId) && (
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              value={unnamedRenameText}
+                              onChange={(e) => setUnnamedRenameText(e.target.value)}
+                              placeholder="Enter part number override…"
+                              className="flex-1 px-1.5 py-0.5 border border-slate-300 rounded bg-white text-[10px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const trimmed = unnamedRenameText.trim();
+                                if (!trimmed) return;
+                                updateSettings({
+                                  part_no_overrides: {
+                                    ...(result.settings.part_no_overrides ?? {}),
+                                    [unnamedRenameId]: trimmed,
+                                  },
+                                });
+                                setUnnamedRenameId(null);
+                                setUnnamedRenameText('');
+                                setSaveMsg(`Renamed part to ${trimmed}`);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-[#3F7CCB] text-white font-semibold"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  {result.checks.zero_volume_parts.length > 0 &&
+                    !(result.settings.ignored_qa_keys ?? []).includes('zero_vol') && (
+                      <div className="flex items-center justify-between gap-1 bg-white/70 rounded p-1 border border-amber-200">
                         <button
-                          className="text-left hover:underline"
+                          type="button"
                           onClick={() => {
-                            setSelectedId(result.checks.unnamed_parts[0]);
-                            setFitSelectedSeq((s) => s + 1);
+                            const firstName = result.checks.zero_volume_parts[0];
+                            const idMatch = firstName.match(/\(([^)]+)\)\s*$/)?.[1];
+                            const bareName = firstName.replace(/\s*\([^)]+\)\s*$/, '').trim();
+                            const leaf = allLeaves.find(
+                              (l) =>
+                                (idMatch && l.id === idMatch) ||
+                                l.part_no === bareName ||
+                                l.step_name === bareName
+                            );
+                            if (leaf) {
+                              setSelectedId(leaf.id);
+                              setFitSelectedSeq((s) => s + 1);
+                            }
                           }}
+                          className="text-left hover:underline"
+                          title="Click to focus zero-volume part in 3D"
                         >
-                          • Unnamed parts ({result.checks.unnamed_parts.length})
+                          • Zero-volume: {result.checks.zero_volume_parts.slice(0, 6).join(', ')}
                         </button>
                         <button
                           onClick={() =>
-                            updateSettings({ ignored_qa_keys: [...(result.settings.ignored_qa_keys ?? []), 'unnamed'] })
+                            updateSettings({ ignored_qa_keys: [...(result.settings.ignored_qa_keys ?? []), 'zero_vol'] })
                           }
                           className="text-slate-500 hover:underline shrink-0"
                         >
@@ -2244,13 +2833,40 @@ export function App() {
                         </button>
                       </div>
                     )}
-                  {result.checks.zero_volume_parts.length > 0 &&
-                    !(result.settings.ignored_qa_keys ?? []).includes('zero_vol') && (
-                      <div>• Zero-volume: {result.checks.zero_volume_parts.slice(0, 6).join(', ')}</div>
-                    )}
                   {result.checks.no_contact_parts.length > 0 &&
                     !(result.settings.ignored_qa_keys ?? []).includes('no_contact') && (
-                      <div>• Isolated (no contact): {result.checks.no_contact_parts.slice(0, 6).join(', ')}</div>
+                      <div className="flex items-center justify-between gap-1 bg-white/70 rounded p-1 border border-amber-200">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const firstName = result.checks.no_contact_parts[0];
+                            const idMatch = firstName.match(/\(([^)]+)\)\s*$/)?.[1];
+                            const bareName = firstName.replace(/\s*\([^)]+\)\s*$/, '').trim();
+                            const leaf = allLeaves.find(
+                              (l) =>
+                                (idMatch && l.id === idMatch) ||
+                                l.part_no === bareName ||
+                                l.step_name === bareName
+                            );
+                            if (leaf) {
+                              setSelectedId(leaf.id);
+                              setFitSelectedSeq((s) => s + 1);
+                            }
+                          }}
+                          className="text-left hover:underline"
+                          title="Click to focus isolated part in 3D"
+                        >
+                          • Isolated (no contact): {result.checks.no_contact_parts.slice(0, 6).join(', ')}
+                        </button>
+                        <button
+                          onClick={() =>
+                            updateSettings({ ignored_qa_keys: [...(result.settings.ignored_qa_keys ?? []), 'no_contact'] })
+                          }
+                          className="text-slate-500 hover:underline shrink-0"
+                        >
+                          Ignore
+                        </button>
+                      </div>
                     )}
                 </div>
               )}
@@ -2260,7 +2876,8 @@ export function App() {
         )}
 
         <div className="flex-1 flex flex-col min-w-0">
-          <main className="flex-1 relative min-h-0">
+          <div className="flex-1 flex min-h-0 min-w-0">
+          <main className="flex-1 relative min-h-0 min-w-0">
             {result ? (
               <>
                 <CadViewer
@@ -2281,11 +2898,20 @@ export function App() {
                   reachableLeafIds={reachableLeafSet}
                   fitSelectedSeq={fitSelectedSeq}
                   gizmoSpec={activeGizmoSpec}
+                  onMeshLoadingChange={setMeshLoading}
                   onGizmoChange={(uid, dir, dist) => {
                     if (!activeStep || activeStepIdx === null) return;
                     const patched = activeStep.parts.map((p) =>
                       p.unit_id === uid
-                        ? { ...p, remove_dir: dir, explode_dist: dist, explode_override: true, collision_checked: false }
+                        ? {
+                            ...p,
+                            remove_dir: dir,
+                            explode_dist: dist,
+                            explode_override: true,
+                            collision_checked: false,
+                            manual_insertion: false,
+                            manual_fingerprint: null,
+                          }
                         : p
                     );
                     const nextSteps = [...activeSteps];
@@ -2293,26 +2919,22 @@ export function App() {
                     updateActiveSteps(nextSteps, false);
                     if (gizmoCheckTimerRef.current) clearTimeout(gizmoCheckTimerRef.current);
                     gizmoCheckTimerRef.current = setTimeout(() => {
-                      const obs = activeSteps
-                        .slice(0, activeStepIdx)
-                        .flatMap((s) => s.parts.map((pp) => pp.unit_id));
-                      fetch(`/api/project/${result.file_hash}/check-path`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ unit_id: uid, remove_dir: dir, obstacle_unit_ids: obs }),
-                      })
-                        .then((r) => r.json())
-                        .then((d) => {
-                          setGizmoCollisionFree(!!d.collision_free);
-                          setGizmoBlockingParts(Array.isArray(d.blocking_part_nos) ? d.blocking_part_nos : []);
-                        })
-                        .catch(() => {});
+                      runLivePathCheck(result.file_hash, nextSteps, activeStepIdx, uid, dir);
                     }, 120);
                   }}
                   onGizmoCommit={(uid, dir, dist) => {
                     if (!activeStep || activeStepIdx === null) return;
                     const patched = activeStep.parts.map((p) =>
-                      p.unit_id === uid ? { ...p, remove_dir: dir, explode_dist: dist, explode_override: true } : p
+                      p.unit_id === uid
+                        ? {
+                            ...p,
+                            remove_dir: dir,
+                            explode_dist: dist,
+                            explode_override: true,
+                            manual_insertion: false,
+                            manual_fingerprint: null,
+                          }
+                        : p
                     );
                     const nextSteps = [...activeSteps];
                     nextSteps[activeStepIdx] = { ...activeStep, source: 'manual', parts: patched };
@@ -2395,12 +3017,41 @@ export function App() {
                       setSelectedGizmoUnitId(uid);
                       setGizmoCollisionFree(null);
                       setGizmoBlockingParts([]);
+                      if (uid && result && activeStep && activeStepIdx !== null) {
+                        const part = activeStep.parts.find((pp) => pp.unit_id === uid);
+                        if (part) {
+                          runLivePathCheck(result.file_hash, activeSteps, activeStepIdx, uid, part.remove_dir);
+                        }
+                      }
                     }}
                     onCaptureCamera={() => captureCameraRef.current?.() ?? null}
                     onUpdateStep={(updated) => {
                       const next = [...activeSteps];
                       next[activeStepIdx] = updated;
                       updateActiveSteps(next);
+                    }}
+                    onApplyIdenticalAllSteps={(templates) => {
+                      let touched = 0;
+                      const next = activeSteps.map((st, idx) => {
+                        if (st.locked && idx !== activeStepIdx) return st;
+                        let stepChanged = false;
+                        const patchedParts = st.parts.map((pt) => {
+                          const tpl = templates[pt.part_no];
+                          if (!tpl) return pt;
+                          stepChanged = true;
+                          touched += 1;
+                          return {
+                            ...pt,
+                            remove_dir: tpl.remove_dir,
+                            explode_dist: tpl.explode_dist,
+                            explode_override: true,
+                            collision_checked: false,
+                          };
+                        });
+                        return stepChanged ? { ...st, source: 'manual' as const, parts: patchedParts } : st;
+                      });
+                      updateActiveSteps(next);
+                      setSaveMsg(`Applied explode vectors to ${touched} identical part(s) across unlocked steps`);
                     }}
                   />
                 )}
@@ -2590,6 +3241,37 @@ export function App() {
               </div>
             )}
           </main>
+          {showSheetPreview && result && (
+            <LiveSheetPreview
+              fileHash={result.file_hash}
+              glbFiles={result.glb_files}
+              sequenceSource={sequenceSource}
+              steps={result.steps}
+              recordedSteps={recordedSteps}
+              settings={result.settings}
+              activeStepNumber={activeStep?.step_number ?? null}
+              activeSubassemblyId={
+                activeSub ? (activeSub.subassembly_id ?? activeSub.representative_id) : null
+              }
+              onLoadingChange={setSheetPreviewLoading}
+              onFocusPartNo={(partNo) => {
+                const matchPart = activeStep?.parts.find((p) => p.part_no === partNo);
+                if (matchPart) {
+                  setSelectedId(matchPart.leaf_ids[0] ?? null);
+                  setFitSelectedSeq((s) => s + 1);
+                  setSelectedGizmoUnitId(matchPart.unit_id);
+                } else {
+                  const leaf = allLeaves.find((l) => l.part_no === partNo);
+                  if (leaf) {
+                    setSelectedId(leaf.id);
+                    setFitSelectedSeq((s) => s + 1);
+                  }
+                }
+              }}
+              onClose={() => setShowSheetPreview(false)}
+            />
+          )}
+          </div>
 
           {result && buildPlaybackMode ? (
             <BuildPlaybackBar
@@ -2688,7 +3370,30 @@ export function App() {
           onUpdateSettings={updateSettings}
           onBeforeExport={saveProject}
           onCapturePng={() => (capturePngRef.current ? capturePngRef.current() : null)}
+          onJumpToStep={jumpToWarningTarget}
+          onJobChange={setExportJob}
+          onReadinessLoadingChange={setExportReadinessLoading}
           onClose={() => setShowExportModal(false)}
+        />
+      )}
+
+      {showRevDiffModal && result && (
+        <RevisionDiffModal
+          targetHash={result.file_hash}
+          targetAssemblyName={result.assembly_name}
+          recentProjects={recentProjects}
+          initialSourceHash={carryoverSourceHash}
+          onLoadingChange={setRevisionDiffLoading}
+          onApplied={(hydrated, { autoPlaceNew, summary }) => {
+            applyImportedResult(hydrated);
+            setShowRevDiffModal(false);
+            setSaveMsg(summary);
+            if (autoPlaceNew) {
+              setRecordMode(true);
+              void handleAutoRecord('remaining', 'units', undefined, hydrated);
+            }
+          }}
+          onClose={() => setShowRevDiffModal(false)}
         />
       )}
 
@@ -2891,6 +3596,9 @@ export function App() {
                         applyImportedResult(data.result);
                         setShowSettings(false);
                         setSaveMsg(`Carried over ${data.report?.matched_count ?? 0} matches`);
+                      } else {
+                        const err = await r.json().catch(() => ({}));
+                        setImportError(err?.detail || `Revision carry-over failed (HTTP ${r.status}).`);
                       }
                     }}
                     className="px-2 py-1 rounded bg-[#3F7CCB] text-white font-semibold text-[10px] disabled:opacity-40"
@@ -3108,6 +3816,8 @@ export function App() {
           </div>
         </div>
       )}
+
+      <GlobalLoadingIndicator tasks={globalLoadingTasks} onCancelJob={(jobId) => void cancelGlobalJob(jobId)} />
     </div>
   );
 }

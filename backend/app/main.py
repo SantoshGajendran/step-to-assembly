@@ -45,6 +45,7 @@ from .models import (
     SequenceMatchReport,
     StepPart,
     SubassemblySpec,
+    UpAxisChoice,
     WorkerParseOutput,
     atomic_write_text,
 )
@@ -64,6 +65,7 @@ from .u3d_writer import QualityTier, estimate_3d_pdf_metrics
 from .sequence_engine import (
     SEQUENCER_VERSION,
     check_single_part_path,
+    diagnose_and_fix_sequence,
     generate_assembly_sequence,
     generate_auto_recorded_sequence,
     validate_manual_sequence,
@@ -433,6 +435,9 @@ def process_step_sync(
                 if not cached.raw_assembly_name:
                     cached.raw_assembly_name = cached.assembly_name
                     updated = True
+                if cached.project_file_path != str(proj_path):
+                    cached.project_file_path = str(proj_path)
+                    updated = True
                 if cached.settings.up_axis_suggested is None:
                     cached.settings.up_axis_suggested = suggest_up_axis(cached.tree)
                     updated = True
@@ -487,7 +492,7 @@ def process_step_sync(
             raise RuntimeError("STEP import cancelled by user.")
 
         suggested_up = suggest_up_axis(worker_out.tree)
-        default_settings = ProjectSettings(up_axis="+Y", up_axis_suggested=suggested_up)
+        default_settings = ProjectSettings(up_axis="+Y", up_axis_suggested=suggested_up, solver_rule_version=3)
         subassemblies = [SubassemblySpec(**s) for s in detect_subassemblies(worker_out.tree)]
         steps = [
             AssemblyStep(**s)
@@ -497,7 +502,7 @@ def process_step_sync(
                 worker_out.file_hash,
                 worker_out.glb_files,
                 settings=default_settings,
-                up_axis="+Y",
+                up_axis=suggested_up or "+Y",
                 cancel_check=cancel_check,
             )
         ]
@@ -881,7 +886,11 @@ def _compute_export_readiness(
         title = (st.title or "").strip()
         if not title:
             blank_title_steps.append({"step_number": step_no, "title": f"Step {step_no}"})
-        bad_parts = [sp.part_no for sp in st.parts if not sp.collision_free]
+        bad_parts = [
+            sp.part_no
+            for sp in st.parts
+            if not sp.collision_free and not getattr(sp, "manual_insertion", False) and not getattr(sp, "requires_loose_fit", False)
+        ]
         if bad_parts:
             collision_warning_steps.append({"step_number": step_no, "title": title or f"Step {step_no}", "parts": bad_parts})
         unck_parts = [sp.part_no for sp in st.parts if not sp.collision_checked]
@@ -962,6 +971,60 @@ def _load_cached_result(file_hash: str) -> ImportResult:
     return _hydrate_project_result(raw, proj_path)
 
 
+class OrientRequest(BaseModel):
+    prev_up_axis: UpAxisChoice = "+Y"
+    next_up_axis: UpAxisChoice = "+Y"
+    steps: list[AssemblyStep] = []
+    recorded_sequence: Optional[RecordedSequence] = None
+    settings: Optional[ProjectSettings] = None
+
+
+@app.post("/api/project/{file_hash}/orient", response_model=ImportResult)
+def preview_orient_project(file_hash: str, req: OrientRequest):
+    """Rotate workspace state cleanly in memory (`R_delta`) without modifying saved project.json on disk."""
+    raw_result = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    old_up = req.prev_up_axis
+    new_up = req.next_up_axis
+    base_settings = req.settings or raw_result.settings
+    r_delta = rotation_matrix_for_up_axis(new_up) @ rotation_matrix_for_up_axis(old_up).T
+
+    hydrated = apply_up_axis_to_result(raw_result.model_copy(update={"project_file_path": str(proj_path)}), new_up)
+    steps_in = rotate_steps_by_matrix(req.steps, r_delta) if (req.steps and new_up != old_up) else (req.steps or hydrated.steps)
+    hydrated.steps = recompute_step_boms(steps_in, hydrated.tree)
+
+    if req.recorded_sequence is not None:
+        rec_steps = (
+            rotate_steps_by_matrix(req.recorded_sequence.steps, r_delta)
+            if new_up != old_up
+            else req.recorded_sequence.steps
+        )
+        hydrated.recorded_sequence = RecordedSequence(
+            steps=recompute_step_boms(rec_steps, hydrated.tree),
+            base_unit_id=req.recorded_sequence.base_unit_id,
+            base_instance_path=req.recorded_sequence.base_instance_path,
+            updated_at=req.recorded_sequence.updated_at,
+        )
+    else:
+        hydrated.recorded_sequence = None
+
+    next_cams = (
+        rotate_cameras_dict(base_settings.subassembly_cameras, r_delta)
+        if new_up != old_up and base_settings.subassembly_cameras
+        else base_settings.subassembly_cameras
+    )
+    hydrated.settings = base_settings.model_copy(
+        update={
+            "up_axis": new_up,
+            "up_axis_suggested": raw_result.settings.up_axis_suggested or suggest_up_axis(raw_result.tree),
+            "subassembly_cameras": next_cams,
+        }
+    )
+    hydrated.units = hydrated.settings.units
+    hydrated.assembly_name = hydrated.settings.assembly_name_override or raw_result.raw_assembly_name or raw_result.assembly_name
+    return hydrated
+
+
 @app.put("/api/project/{file_hash}", response_model=ImportResult)
 def save_project(file_hash: str, payload: ProjectFile):
     with _get_hash_lock(_validate_file_hash(file_hash)):
@@ -1014,12 +1077,15 @@ def save_project(file_hash: str, payload: ProjectFile):
 
 class ValidateSequenceRequest(BaseModel):
     steps: list[AssemblyStep]
+    settings: Optional[ProjectSettings] = None
 
 
 class CheckPathRequest(BaseModel):
     unit_id: str
     remove_dir: list[float]
     obstacle_unit_ids: list[str] = []
+    allow_empty_obstacles: bool = False
+    settings: Optional[ProjectSettings] = None
 
 
 class LogoPayload(BaseModel):
@@ -1035,18 +1101,46 @@ class SubassemblyStructureRequest(BaseModel):
     flattened_subassembly_ids: list[str] = []
 
 
+def _effective_solver_up_axis(settings: Optional[ProjectSettings]) -> str:
+    """Resolve the physical gravity axis in the current tree (unrotated trees use up_axis_suggested)."""
+    if settings is None:
+        return "+Y"
+    if settings.up_axis == "+Y" and settings.up_axis_suggested:
+        return settings.up_axis_suggested
+    return "+Y"
+
+
 @app.post("/api/project/{file_hash}/validate-sequence")
 def api_validate_sequence(file_hash: str, req: ValidateSequenceRequest):
     """Validate manual steps against support DAG & cached BVH without reordering steps (C1)."""
     result = _load_cached_result(file_hash)
+    eff_settings = req.settings or result.settings
     out = validate_manual_sequence(
         result.tree,
         CACHE_DIR,
         result.file_hash,
         result.glb_files,
         req.steps,
-        settings=result.settings,
-        up_axis="+Y",
+        settings=eff_settings,
+        up_axis=_effective_solver_up_axis(eff_settings),
+    )
+    out["steps"] = [s.model_dump() for s in recompute_step_boms([AssemblyStep(**st) for st in out["steps"]], result.tree)]
+    return out
+
+
+@app.post("/api/project/{file_hash}/auto-fix")
+def api_auto_fix_sequence(file_hash: str, req: ValidateSequenceRequest):
+    """Dynamically diagnose & auto-fix collision/support warnings across unlocked steps."""
+    result = _load_cached_result(file_hash)
+    eff_settings = req.settings or result.settings
+    out = diagnose_and_fix_sequence(
+        result.tree,
+        CACHE_DIR,
+        result.file_hash,
+        result.glb_files,
+        req.steps,
+        settings=eff_settings,
+        up_axis=_effective_solver_up_axis(eff_settings),
     )
     out["steps"] = [s.model_dump() for s in recompute_step_boms([AssemblyStep(**st) for st in out["steps"]], result.tree)]
     return out
@@ -1056,6 +1150,7 @@ def api_validate_sequence(file_hash: str, req: ValidateSequenceRequest):
 def api_check_single_path(file_hash: str, req: CheckPathRequest):
     """Real-time clearance check for a single unit vector used by the 3D Explode Arrow Gizmo (C2)."""
     result = _load_cached_result(file_hash)
+    eff_settings = req.settings or result.settings
     return check_single_part_path(
         result.tree,
         CACHE_DIR,
@@ -1064,8 +1159,9 @@ def api_check_single_path(file_hash: str, req: CheckPathRequest):
         req.unit_id,
         req.remove_dir,
         req.obstacle_unit_ids,
-        settings=result.settings,
-        up_axis="+Y",
+        settings=eff_settings,
+        up_axis=None,
+        allow_empty_obstacles=req.allow_empty_obstacles,
     )
 
 
@@ -1145,19 +1241,64 @@ def update_subassembly_structure(file_hash: str, req: SubassemblyStructureReques
         return _hydrate_project_result(updated_raw, proj_path)
 
 
-@app.post("/api/project/{file_hash}/revision-carryover")
-def carryover_from_revision(file_hash: str, req: RevisionCarryoverRequest):
-    """Carry over sequence, notes, cameras & metadata from another cached Rev A project onto Rev B (`file_hash`) (E2)."""
+def _prepare_revision_carryover(file_hash: str, source_hash: str):
     target_raw = _load_raw_cached_result(file_hash)
-    source = _load_cached_result(req.source_hash)
+    source = _load_cached_result(source_hash)
     src_rec = source.recorded_sequence or RecordedSequence(steps=source.steps)
     target_for_src_axis = apply_up_axis_to_result(target_raw, source.settings.up_axis)
     matched_rec, report = match_recorded_sequence(target_for_src_axis.tree, src_rec)
+
+    valid_keys: set[str] = set()
+    for leaf in _collect_leaves(target_for_src_axis.tree):
+        valid_keys.add(leaf.id)
+        if leaf.instance_path:
+            valid_keys.add(leaf.instance_path)
+    for st in matched_rec.steps:
+        for sp in st.parts:
+            valid_keys.add(sp.unit_id)
+            if sp.instance_path:
+                valid_keys.add(sp.instance_path)
+            valid_keys.update(sp.leaf_ids)
+            if sp.part_no or sp.step_name:
+                valid_keys.add(f"{sp.part_no}::{sp.step_name}")
+
+    carried_item_numbers = {
+        k: int(v)
+        for k, v in (source.settings.item_numbers or {}).items()
+        if k in valid_keys
+    }
+    affected_steps = [st.step_number for st in matched_rec.steps]
+    return target_raw, source, matched_rec, report, carried_item_numbers, affected_steps
+
+
+@app.post("/api/project/{file_hash}/revision-diff")
+def diff_revision(file_hash: str, req: RevisionCarryoverRequest):
+    """Preview revision carry-over match counts, missing parts, and new parts without modifying disk."""
+    _, source, matched_rec, report, carried_item_numbers, affected_steps = _prepare_revision_carryover(
+        file_hash, req.source_hash
+    )
+    return {
+        "report": report.model_dump(),
+        "affected_steps": affected_steps,
+        "source_assembly_name": source.assembly_name,
+        "source_step_count": len((source.recorded_sequence.steps if source.recorded_sequence else source.steps)),
+        "matched_step_count": len(matched_rec.steps),
+        "carried_item_count": len(carried_item_numbers),
+    }
+
+
+@app.post("/api/project/{file_hash}/revision-carryover")
+def carryover_from_revision(file_hash: str, req: RevisionCarryoverRequest):
+    """Carry over sequence, notes, cameras, stable item numbers & metadata from another cached Rev A project onto Rev B (`file_hash`) (E2)."""
+    target_raw, source, matched_rec, report, carried_item_numbers, affected_steps = _prepare_revision_carryover(
+        file_hash, req.source_hash
+    )
     proj_path = Path(target_raw.project_file_path) if target_raw.project_file_path else (CACHE_DIR / file_hash / "project.json")
     carried_settings = source.settings.model_copy(
         update={
             "up_axis": source.settings.up_axis,
             "up_axis_suggested": target_raw.settings.up_axis_suggested,
+            "item_numbers": carried_item_numbers,
         }
     )
     pf = ProjectFile(
@@ -1176,6 +1317,7 @@ def carryover_from_revision(file_hash: str, req: RevisionCarryoverRequest):
     return {
         "result": hydrated.model_dump(),
         "report": report.model_dump(),
+        "affected_steps": affected_steps,
     }
 
 
@@ -1285,7 +1427,8 @@ async def import_stepasm_bundle(file: UploadFile = File(...)):
         if not dest_step.exists():
             dest_step.write_bytes(step_data)
         if proj_bytes is not None:
-            proj_target = dest_step.with_suffix(".project.json")
+            proj_target = _project_json_path(dest_step, file_hash)
+            proj_target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 pf = ProjectFile.model_validate_json(proj_bytes.decode("utf-8"))
                 atomic_write_text(proj_target, pf.model_dump_json(indent=2))
@@ -1421,18 +1564,47 @@ def get_base_suggestion(file_hash: str):
     }
 
 
+@app.get("/api/project/{file_hash}/auto-baseline")
+def get_auto_baseline_steps(file_hash: str, up_axis: Optional[UpAxisChoice] = None):
+    """Return immutable baseline auto-solved steps rotated to current up-axis without erasing settings."""
+    raw_result = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    current = _hydrate_project_result(raw_result, proj_path)
+    target_up = up_axis or current.settings.up_axis
+    rotated = apply_up_axis_to_result(raw_result, target_up)
+    return {
+        "up_axis": target_up,
+        "steps": [s.model_dump() for s in recompute_step_boms(rotated.steps, rotated.tree)],
+    }
+
+
 class AutoRecordRequest(BaseModel):
-    mode: Literal["full", "remaining"] = "remaining"
+    mode: Literal["full", "remaining", "selection"] = "remaining"
     granularity: Literal["units", "leaves"] = "units"
     existing_steps: list[AssemblyStep] = []
+    selected_step_numbers: list[int] = []
+    strategy: Optional[Literal["auto", "outside_in", "bottom_up", "inside_out", "subassembly_first", "axial_stack", "exposure_peel", "line_sweep"]] = None
+    category_profile: Optional[Literal["generic", "enclosure", "mechanical_frame", "electrical_panel"]] = None
+    fastener_order: Optional[Literal["after_host", "batch_end"]] = None
     settings: Optional[ProjectSettings] = None
 
 
 @app.post("/api/project/{file_hash}/auto-record", response_model=JobStatus)
 def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
     """Run dynamic collision+contact Auto-Recorder as a cancellable background job."""
-    result = _load_cached_result(file_hash)
+    raw_result = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    result = _hydrate_project_result(raw_result, proj_path)
     effective_settings = req.settings or result.settings
+    if effective_settings.up_axis != result.settings.up_axis:
+        rotated_for_req = apply_up_axis_to_result(raw_result, effective_settings.up_axis)
+        result = rotated_for_req.model_copy(
+            update={
+                "project_file_path": str(proj_path),
+                "settings": effective_settings,
+                "recorded_sequence": result.recorded_sequence,
+            }
+        )
     persisted_steps = result.recorded_sequence.steps if result.recorded_sequence else []
     if req.mode == "full" and any(step.locked for step in [*persisted_steps, *req.existing_steps]):
         raise HTTPException(
@@ -1446,8 +1618,8 @@ def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
         def cb(pct: float, stage: str):
             _update_job(
                 job_id,
-                status="checking" if pct < 100 else "done",
-                progress=round(pct, 1),
+                status="checking",
+                progress=min(99.0, round(pct, 1)),
                 stage=stage,
             )
 
@@ -1463,7 +1635,11 @@ def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
                 max_parts_per_step=effective_settings.max_parts_per_step,
                 contact_tol_mm=effective_settings.tolerance_mm,
                 settings=effective_settings,
-                up_axis=effective_settings.up_axis,
+                up_axis=_effective_solver_up_axis(effective_settings),
+                selected_step_numbers=req.selected_step_numbers,
+                strategy=req.strategy,
+                category_profile=req.category_profile,
+                fastener_order=req.fastener_order,
                 progress_cb=cb,
                 cancel_check=lambda: _is_job_cancelled(job_id),
             )
@@ -1477,6 +1653,18 @@ def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
                 _auto_record_meta[job_id] = {
                     "support_warnings": out["support_warnings"],
                     "interlock_warnings": out["interlock_warnings"],
+                    "diagnostics": out.get("diagnostics", []),
+                    "raw_warnings_count": out.get("raw_warnings_count", 0),
+                    "accepted_manual_count": out.get("accepted_manual_count", 0),
+                    "unresolved_count": out.get("unresolved_count", 0),
+                    "selected_strategy": out.get("selected_strategy"),
+                    "strategy_scores": out.get("strategy_scores", []),
+                    "rung_summary": out.get("rung_summary", []),
+                    "joints": out.get("joints", []),
+                    "joints_confirmed_count": out.get("joints_confirmed_count", 0),
+                    "joints_total_count": out.get("joints_total_count", 0),
+                    "forced_precedence": out.get("forced_precedence", []),
+                    "deadlock_sccs": out.get("deadlock_sccs", []),
                 }
             _update_job(
                 job_id,
@@ -1583,6 +1771,85 @@ def get_sheet_plan_preview(
     )
 
 
+class LiveExportStateRequest(BaseModel):
+    sequence_source: Literal["automatic", "recorded"] = "automatic"
+    step_number: Optional[int] = None
+    subassembly_id: Optional[str] = None
+    include_subassemblies: Optional[bool] = None
+    included_subassembly_ids: Optional[list[str]] = None
+    steps: Optional[list[AssemblyStep]] = None
+    recorded_sequence: Optional[RecordedSequence] = None
+    clear_recorded_sequence: bool = False
+    settings: Optional[ProjectSettings] = None
+
+
+def _build_live_export_result(file_hash: str, req: LiveExportStateRequest) -> ImportResult:
+    raw_result = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    base = _hydrate_project_result(raw_result, proj_path)
+    if req.settings is not None and req.settings.up_axis != base.settings.up_axis:
+        base = apply_up_axis_to_result(raw_result, req.settings.up_axis).model_copy(
+            update={
+                "project_file_path": str(proj_path),
+                "settings": req.settings,
+                "recorded_sequence": base.recorded_sequence,
+            }
+        )
+    updates: dict = {}
+    if req.steps is not None:
+        updates["steps"] = req.steps
+    if req.clear_recorded_sequence:
+        updates["recorded_sequence"] = None
+    elif req.recorded_sequence is not None:
+        updates["recorded_sequence"] = req.recorded_sequence
+    if req.settings is not None:
+        updates["settings"] = req.settings
+    return base.model_copy(update=updates) if updates else base
+
+
+@app.post("/api/export/{file_hash}/sheet-plan")
+def post_sheet_plan_preview(file_hash: str, req: LiveExportStateRequest):
+    live_result = _build_live_export_result(file_hash, req)
+    return summarize_sheet_plan(
+        live_result,
+        sequence_source=req.sequence_source,
+        include_subassemblies=req.include_subassemblies,
+        included_subassembly_ids=req.included_subassembly_ids,
+    )
+
+
+@app.post("/api/export/{file_hash}/sheet-spec")
+def get_live_sheet_spec(file_hash: str, req: LiveExportStateRequest):
+    """Return single sheet spec (with true total sheet numbers) for live in-editor sheet preview."""
+    live_result = _build_live_export_result(file_hash, req)
+    eff_settings = live_result.settings
+    specs = plan_sheets(
+        live_result,
+        sequence_source=req.sequence_source,
+        include_subassemblies=True if req.subassembly_id else eff_settings.include_subassemblies,
+        included_subassembly_ids=(
+            eff_settings.included_subassembly_ids if not req.subassembly_id else None
+        ),
+    )
+    matched = None
+    if req.subassembly_id:
+        matched = next(
+            (s for s in specs if s.get("kind") == "subassembly" and s.get("subassembly_id") == req.subassembly_id),
+            None,
+        )
+    elif req.step_number is not None:
+        matched = next(
+            (s for s in specs if s.get("kind") == "step" and s.get("step_number") == req.step_number),
+            None,
+        )
+    if matched is None and specs:
+        matched = specs[0]
+    return {
+        "spec": matched,
+        "total_sheets": len(specs),
+    }
+
+
 @app.post("/api/export/{file_hash}/pdf-job", response_model=JobStatus)
 def start_pdf_export_job(file_hash: str, req: PdfExportRequest, request: Request):
     result = _load_cached_result(file_hash)
@@ -1610,8 +1877,8 @@ def start_pdf_export_job(file_hash: str, req: PdfExportRequest, request: Request
         def cb(pct: float, stage: str):
             _update_job(
                 job_id,
-                status="checking" if pct < 100 else "done",
-                progress=round(pct, 1),
+                status="checking",
+                progress=min(99.0, round(pct, 1)),
                 stage=stage,
             )
 
@@ -1693,8 +1960,8 @@ def start_pdf3d_export_job(file_hash: str, req: Pdf3dExportRequest, request: Req
         def cb(pct: float, stage: str):
             _update_job(
                 job_id,
-                status="checking" if pct < 100 else "done",
-                progress=round(pct, 1),
+                status="checking",
+                progress=min(99.0, round(pct, 1)),
                 stage=stage,
             )
 

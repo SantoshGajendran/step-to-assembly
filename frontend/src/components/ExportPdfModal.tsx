@@ -44,6 +44,9 @@ export const ExportPdfModal: React.FC<{
   onUpdateSettings: (patch: Partial<ProjectSettings>) => void;
   onBeforeExport: () => Promise<boolean>;
   onCapturePng?: () => string | null;
+  onJumpToStep?: (stepNumber: number, partNo?: string) => void;
+  onJobChange?: (job: JobStatus | null) => void;
+  onReadinessLoadingChange?: (loading: boolean) => void;
   onClose: () => void;
 }> = ({
   result,
@@ -54,6 +57,9 @@ export const ExportPdfModal: React.FC<{
   onUpdateSettings,
   onBeforeExport,
   onCapturePng,
+  onJumpToStep,
+  onJobChange,
+  onReadinessLoadingChange,
   onClose,
 }) => {
   const [mode, setMode] = useState<'static' | '3d'>('static');
@@ -119,6 +125,18 @@ export const ExportPdfModal: React.FC<{
   }, []);
 
   useEffect(() => {
+    onJobChange?.(exportJob);
+  }, [exportJob, onJobChange]);
+
+  useEffect(() => () => onJobChange?.(null), [onJobChange]);
+
+  useEffect(() => {
+    onReadinessLoadingChange?.(!readiness && !readinessError);
+  }, [onReadinessLoadingChange, readiness, readinessError]);
+
+  useEffect(() => () => onReadinessLoadingChange?.(false), [onReadinessLoadingChange]);
+
+  useEffect(() => {
     fetch('/api/health')
       .then((r) => r.json())
       .then((d) => {
@@ -138,19 +156,30 @@ export const ExportPdfModal: React.FC<{
 
   useEffect(() => {
     const ctrl = new AbortController();
-    const qs = new URLSearchParams({
-      sequence_source: sequenceSource,
-      include_subassemblies: String(includeSubassemblies),
-      included_subassembly_ids: selectedSubIds.join(','),
-    });
-    fetch(`/api/export/${result.file_hash}/sheet-plan?${qs.toString()}`, { signal: ctrl.signal })
-      .then((r) => r.json())
+    fetch(`/api/export/${result.file_hash}/sheet-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sequence_source: sequenceSource,
+        include_subassemblies: includeSubassemblies,
+        included_subassembly_ids: selectedSubIds,
+        steps: result.steps,
+        recorded_sequence:
+          recordedSteps && recordedSteps.length > 0
+            ? { steps: recordedSteps }
+            : null,
+        clear_recorded_sequence: (recordedSteps?.length ?? 0) === 0,
+        settings: result.settings,
+      }),
+      signal: ctrl.signal,
+    })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: SheetPlanPreview) => {
         if (mountedRef.current) setSheetPreview(d);
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [result.file_hash, sequenceSource, includeSubassemblies, selectedSubIds, result.steps, result.recorded_sequence]);
+  }, [result.file_hash, sequenceSource, includeSubassemblies, selectedSubIds, result.steps, result.recorded_sequence, result.settings, recordedSteps]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -337,11 +366,6 @@ export const ExportPdfModal: React.FC<{
         error: msg,
       });
     }
-  };
-
-  const cancelCurrentJob = async () => {
-    if (!exportJob) return;
-    await fetch(`/api/jobs/${exportJob.job_id}/cancel`, { method: 'POST' });
   };
 
   const openPath = async (revealFolder: boolean) => {
@@ -682,11 +706,6 @@ export const ExportPdfModal: React.FC<{
                   </button>
                 </div>
               )}
-              {!readiness && !readinessError && (
-                <div className="px-3 py-2 rounded border border-slate-200 bg-slate-50 text-[11px] text-slate-700">
-                  Checking export readiness…
-                </div>
-              )}
               {readiness && (
                 <div
                   className={`px-3 py-2 rounded border text-[11px] space-y-1 ${
@@ -731,24 +750,74 @@ export const ExportPdfModal: React.FC<{
                       {readiness.collision_warning_steps.length > 0 && (
                         <li>
                           Path/clearance warning(s):{' '}
-                          {readiness.collision_warning_steps
-                            .map((s) => `S${s.step_number} (${s.parts.slice(0, 3).join(', ')}${s.parts.length > 3 ? '…' : ''})`)
-                            .join('; ')}
+                          {readiness.collision_warning_steps.map((s, idx) => (
+                            <React.Fragment key={`col-${s.step_number}-${idx}`}>
+                              {idx > 0 ? '; ' : ''}
+                              {onJumpToStep ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onJumpToStep(s.step_number, s.parts?.[0]);
+                                    onClose();
+                                  }}
+                                  className="underline font-semibold hover:text-[#3F7CCB]"
+                                >
+                                  S{s.step_number} ({s.parts.slice(0, 3).join(', ')}{s.parts.length > 3 ? '…' : ''})
+                                </button>
+                              ) : (
+                                `S${s.step_number} (${s.parts.slice(0, 3).join(', ')}${s.parts.length > 3 ? '…' : ''})`
+                              )}
+                            </React.Fragment>
+                          ))}
                         </li>
                       )}
                       {readiness.unchecked_steps.length > 0 && (
                         <li>
                           Unchecked manual path(s):{' '}
-                          {readiness.unchecked_steps
-                            .slice(0, 5)
-                            .map((s) => `S${s.step_number} (${s.parts.slice(0, 2).join(', ')})`)
-                            .join('; ')}
+                          {readiness.unchecked_steps.slice(0, 5).map((s, idx) => (
+                            <React.Fragment key={`unchk-${s.step_number}-${idx}`}>
+                              {idx > 0 ? '; ' : ''}
+                              {onJumpToStep ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onJumpToStep(s.step_number, s.parts?.[0]);
+                                    onClose();
+                                  }}
+                                  className="underline font-semibold hover:text-[#3F7CCB]"
+                                >
+                                  S{s.step_number} ({s.parts.slice(0, 2).join(', ')})
+                                </button>
+                              ) : (
+                                `S${s.step_number} (${s.parts.slice(0, 2).join(', ')})`
+                              )}
+                            </React.Fragment>
+                          ))}
                         </li>
                       )}
                       {readiness.blank_title_steps.length > 0 && (
                         <li>
                           Blank step title in{' '}
-                          {readiness.blank_title_steps.map((s) => `S${s.step_number}`).join(', ')} (auto-named on export)
+                          {readiness.blank_title_steps.map((s, idx) => (
+                            <React.Fragment key={`blktitle-${s.step_number}-${idx}`}>
+                              {idx > 0 ? ', ' : ''}
+                              {onJumpToStep ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onJumpToStep(s.step_number);
+                                    onClose();
+                                  }}
+                                  className="underline font-semibold hover:text-[#3F7CCB]"
+                                >
+                                  S{s.step_number}
+                                </button>
+                              ) : (
+                                `S${s.step_number}`
+                              )}
+                            </React.Fragment>
+                          ))}{' '}
+                          (auto-named on export)
                         </li>
                       )}
                     </ul>
@@ -810,8 +879,8 @@ export const ExportPdfModal: React.FC<{
                 </div>
               </div>
 
-              {/* Progress Bar */}
-              {exportJob && (
+              {/* Terminal export errors stay in the modal; active progress is shown globally. */}
+              {exportJob && !isRunning && exportJob.status !== 'done' && (
                 <div
                   className={`p-2.5 rounded border space-y-1.5 ${
                     exportJob.status === 'cancelled'
@@ -821,34 +890,14 @@ export const ExportPdfModal: React.FC<{
                       : 'bg-slate-50 border-slate-200'
                   }`}
                 >
-                  <div className="w-full h-2 bg-slate-200 rounded overflow-hidden">
-                    <div
-                      className={`h-full transition-all ${
-                        exportJob.status === 'cancelled'
-                          ? 'bg-amber-500'
-                          : exportJob.status === 'error'
-                          ? 'bg-red-500'
-                          : 'bg-[#3F7CCB]'
-                      }`}
-                      style={{ width: `${exportJob.progress}%` }}
-                    />
-                  </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-[#0B2A4A] break-all">
                       {exportJob.status === 'error'
                         ? `Error: ${exportJob.error}`
                         : exportJob.status === 'cancelled'
                         ? `Export cancelled at ${exportJob.progress}% — adjust options and retry.`
-                        : `${exportJob.stage} (${exportJob.progress}%)`}
+                        : exportJob.stage}
                     </span>
-                    {isRunning && (
-                      <button
-                        onClick={cancelCurrentJob}
-                        className="px-2 py-0.5 rounded bg-red-100 text-red-700 font-semibold shrink-0"
-                      >
-                        Cancel
-                      </button>
-                    )}
                   </div>
                 </div>
               )}

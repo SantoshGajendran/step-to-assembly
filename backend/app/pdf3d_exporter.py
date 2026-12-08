@@ -12,7 +12,7 @@ import numpy as np
 
 from .browser_utils import launch_chromium_browser
 from .models import AssemblyNode, ImportResult
-from .pdf_exporter import _resolve_steps_for_export, export_interactive_html, export_pdf_and_pngs
+from .pdf_exporter import _build_part_no_resolver, _resolve_steps_for_export, export_interactive_html, export_pdf_and_pngs
 from .u3d_writer import QualityTier, build_u3d_bytes
 
 
@@ -145,6 +145,7 @@ def _build_cover_pdf_bytes(
     result: ImportResult,
     poster_png: Optional[bytes],
     include_step_list: bool,
+    sequence_source: Literal["automatic", "recorded"] = "automatic",
 ) -> bytes:
     """Build A3 landscape Page 1 with title, BOM table, optional step list, and poster fallback."""
     from reportlab.lib import colors
@@ -188,9 +189,11 @@ def _build_cover_pdf_bytes(
     c.drawString(rx, h - 52, "Click 3D model to activate rotation, model tree & step views")
 
     # BOM table
+    resolve_part_no = _build_part_no_resolver(result)
     bom_rows = [["Part No.", "Qty", "STEP name"]]
     for b in result.top_level_bom[:36]:
-        bom_rows.append([b.part_no[:22], str(b.qty), b.step_name[:32]])
+        pno = resolve_part_no(b.part_no, b.step_name)
+        bom_rows.append([pno[:22], str(b.qty), b.step_name[:32]])
     if len(result.top_level_bom) > 36:
         bom_rows.append(["...", f"+{len(result.top_level_bom) - 36}", "See full BOM export"])
 
@@ -213,12 +216,13 @@ def _build_cover_pdf_bytes(
     tw, th = tbl.wrapOn(c, rw, h - 180)
     tbl.drawOn(c, rx, h - 64 - th)
 
-    if include_step_list and result.steps:
+    cover_steps, _ = _resolve_steps_for_export(result, sequence_source)
+    if include_step_list and cover_steps:
         sy = max(86, h - 82 - th)
         c.setFont("Helvetica-Bold", 9)
-        c.drawString(rx, sy, f"3D Preset Step Views ({len(result.steps)} steps):")
+        c.drawString(rx, sy, f"3D Preset Step Views ({len(cover_steps)} steps):")
         c.setFont("Helvetica", 7.5)
-        for idx, s in enumerate(result.steps[:10]):
+        for idx, s in enumerate(cover_steps[:10]):
             if sy - 12 - idx * 10 < 68:
                 break
             c.drawString(rx, sy - 12 - idx * 10, s.title[:58])
@@ -333,7 +337,12 @@ def export_3d_pdf(
         NumberObject,
     )
 
-    cover_bytes = _build_cover_pdf_bytes(result, poster_png, include_step_list=(scope != "whole"))
+    cover_bytes = _build_cover_pdf_bytes(
+        result,
+        poster_png,
+        include_step_list=(scope != "whole"),
+        sequence_source=sequence_source,
+    )
     reader = PdfReader(io.BytesIO(cover_bytes))
     writer = PdfWriter()
     writer.append_pages_from_reader(reader)
