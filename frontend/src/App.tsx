@@ -24,6 +24,7 @@ import {
   Box,
   Eye,
   GitCompare,
+  ShieldCheck,
 } from 'lucide-react';
 import { CadViewer, BuildPlaybackState, RecordViewState } from './components/CadViewer';
 import { AssemblyTree } from './components/AssemblyTree';
@@ -56,8 +57,12 @@ import type {
   ProjectSettings,
   ProjectSummary,
   SequenceConstraint,
+  PrecedenceDAG,
   SequenceDiagnosticIssue,
   SequenceStrategyChoice,
+  SimulationBadge,
+  SimulationPathSegment,
+  SimulationReport,
   StepCamera,
   StepPart,
   StrategyScore,
@@ -94,6 +99,14 @@ export function App() {
   const [explodeFactor, setExplodeFactor] = useState(1.0);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Bidirectional locate state: single source of truth for "highlight this part everywhere".
+  // Fill color stays owned by selection/verdict; locate renders as an outline/ring only
+  // (see --color-locate token) so a located red collision part is still readable.
+  const [locateUnitId, setLocateUnitId] = useState<string | null>(null);
+  const [locatedLeafIds, setLocatedLeafIds] = useState<Set<string>>(new Set());
+  const [locateStepIdx, setLocateStepIdx] = useState<number | null>(null);
+  const [locateStepTitle, setLocateStepTitle] = useState<string | null>(null);
+  const [locateSource, setLocateSource] = useState<'3d' | 'card' | 'search' | null>(null);
   const [dirty, setDirty] = useState(false);
   const [pendingUpAxisFrom, setPendingUpAxisFrom] = useState<UpAxisChoice | null>(null);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
@@ -138,6 +151,7 @@ export function App() {
   const [detectedJoints, setDetectedJoints] = useState<JointSpec[]>([]);
   const [forcedPrecedence, setForcedPrecedence] = useState<[string, string, string][]>([]);
   const [deadlockSccs, setDeadlockSccs] = useState<string[][]>([]);
+  const [precedenceDag, setPrecedenceDag] = useState<PrecedenceDAG | null>(null);
   const [validatedSequenceFingerprint, setValidatedSequenceFingerprint] = useState<string | null>(null);
   const [reachableNextUnitIds, setReachableNextUnitIds] = useState<string[]>([]);
   const [selectedGizmoUnitId, setSelectedGizmoUnitId] = useState<string | null>(null);
@@ -192,6 +206,17 @@ export function App() {
     counter: true,
     autoFrame: false,
   });
+
+  // Phases 3-5: Independent Kinematic/Static Simulation state
+  const [simReport, setSimReport] = useState<SimulationReport | null>(null);
+  const [simBadge, setSimBadge] = useState<SimulationBadge | null>(null);
+  const [simJob, setSimJob] = useState<JobStatus | null>(null);
+  const [pauseOnViolation, setPauseOnViolation] = useState(true);
+  const [colorByVerdict, setColorByVerdict] = useState(true);
+  const [showToleranceAmbers, setShowToleranceAmbers] = useState(false);
+  const [showSimPanel, setShowSimPanel] = useState(false);
+  const simTokenRef = useRef(0);
+  const activeSimulationJobRef = useRef<string | null>(null);
 
   const uploadTokenRef = useRef(0);
   const autoRecordTokenRef = useRef(0);
@@ -527,6 +552,20 @@ export function App() {
     return updated !== null;
   };
 
+  const handleUpgradeValidationRules = async () => {
+    if (!result) return;
+    const upgraded = {
+      ...result,
+      settings: { ...result.settings, solver_rule_version: 3 },
+    };
+    setResult(upgraded);
+    setDirty(true);
+    const saved = await saveProjectPayload(upgraded, recordedSteps);
+    if (saved) {
+      setValidationNote('Current validation rules enabled. No joints were guessed or added.');
+    }
+  };
+
   const resetProject = async () => {
     if (!result) return;
     const res = await fetch(`/api/project/${result.file_hash}/reset`, { method: 'POST' });
@@ -800,6 +839,25 @@ export function App() {
     return result.steps;
   }, [result, sequenceSource, recordedSteps]);
   const activeStepsFingerprint = useMemo(() => JSON.stringify(activeSteps), [activeSteps]);
+
+  useEffect(() => {
+    simTokenRef.current += 1;
+    if (activeSimulationJobRef.current) {
+      fetch(`/api/jobs/${activeSimulationJobRef.current}/cancel`, { method: 'POST' }).catch(() => {});
+      activeSimulationJobRef.current = null;
+    }
+    setSimReport(null);
+    setSimBadge({
+      status: 'not_simulated',
+      label: 'Not simulated for the current project state',
+      step_state_hash: '',
+      saved_state_hash: '',
+      simulator_version: '',
+      assumptions: [],
+    });
+    setSimJob(null);
+  }, [result?.file_hash, result?.tree, result?.settings, activeSteps, sequenceSource]);
+
   const sequenceReviewed =
     activeSteps.length > 0 && validatedSequenceFingerprint === activeStepsFingerprint;
 
@@ -952,6 +1010,59 @@ export function App() {
       .catch(() => {});
   };
 
+  // Bidirectional locate: highlight a part across 3D viewport + step cards + rows.
+  // Single click = highlight only (no camera move). fitCamera=true is used by
+  // double-click / 'F' / search result / locate icon to fly the camera.
+  const handleLocatePart = (
+    unitId: string | null,
+    fitCamera = false,
+    source: '3d' | 'card' | 'search' = 'card'
+  ) => {
+    if (!result) return;
+    setLocateUnitId(unitId);
+    setSelectedId(unitId);
+    setLocateSource(source);
+    if (!unitId) {
+      setLocatedLeafIds(new Set());
+      setLocateStepIdx(null);
+      setLocateStepTitle(null);
+      setHighlightedLeafIds(new Set());
+      setSelectedSeqUnitId(null);
+      return;
+    }
+    const node = nodeById.get(unitId);
+    const leafIds: string[] = node ? gatherLeafNodes(node).map((n) => n.id) : [unitId];
+    const lidSet = new Set(leafIds);
+    setLocatedLeafIds(lidSet);
+    setHighlightedLeafIds(lidSet);
+    setSelectedSeqUnitId(null);
+    // Find which step (if any) this part belongs to in the active sequence.
+    let foundStep: number | null = null;
+    let foundTitle: string | null = null;
+    for (let s = 0; s < activeSteps.length; s++) {
+      for (const p of activeSteps[s].parts) {
+        if (p.leaf_ids.some((lid) => lidSet.has(lid))) {
+          foundStep = s;
+          foundTitle = activeSteps[s].title;
+          break;
+        }
+      }
+      if (foundStep !== null) break;
+    }
+    setLocateStepIdx(foundStep);
+    setLocateStepTitle(foundStep === null ? null : foundTitle);
+    if (fitCamera) setFitSelectedSeq((s) => s + 1);
+  };
+
+  const handleFitSelected = () => {
+    if (!locateUnitId) return;
+    setFitSelectedSeq((s) => s + 1);
+  };
+
+  const handleClearLocate = () => {
+    handleLocatePart(null, false, 'card');
+  };
+
   const handleValidateSequence = async () => {
     if (!result || activeSteps.length === 0) return;
     setValidatingSeq(true);
@@ -993,6 +1104,7 @@ export function App() {
       if (Array.isArray(data.joints)) setDetectedJoints(data.joints);
       setForcedPrecedence(Array.isArray(data.forced_precedence) ? data.forced_precedence : []);
       setDeadlockSccs(Array.isArray(data.deadlock_sccs) ? data.deadlock_sccs : []);
+      setPrecedenceDag(data.precedence_dag ?? null);
       const unres = Number(data.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
       if (unres === 0) {
         setValidationNote(
@@ -1047,6 +1159,7 @@ export function App() {
       if (Array.isArray(data.joints)) setDetectedJoints(data.joints);
       setForcedPrecedence(Array.isArray(data.forced_precedence) ? data.forced_precedence : []);
       setDeadlockSccs(Array.isArray(data.deadlock_sccs) ? data.deadlock_sccs : []);
+      setPrecedenceDag(data.precedence_dag ?? null);
       const fixedDirs = Number(data.fixed_directions ?? 0);
       const movedParts = Number(data.reordered_parts ?? 0);
       const unres = Number(data.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
@@ -1391,6 +1504,7 @@ export function App() {
           if (Array.isArray(meta.joints)) setDetectedJoints(meta.joints);
           setForcedPrecedence(Array.isArray(meta.forced_precedence) ? meta.forced_precedence : []);
           setDeadlockSccs(Array.isArray(meta.deadlock_sccs) ? meta.deadlock_sccs : []);
+          setPrecedenceDag(meta.precedence_dag ?? null);
           const unres = Number(meta.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
           setValidationNote(
             unres === 0
@@ -1548,8 +1662,13 @@ export function App() {
 
   const unsequencedWarningCount = useMemo(() => {
     if (!result || sequenceSource !== 'recorded' || recordedSteps.length === 0) return 0;
-    const seqLeafIds = new Set(recordedSteps.flatMap((s) => s.parts.flatMap((p) => p.leaf_ids)));
-    return Math.max(0, allLeaves.length - seqLeafIds.size);
+    const activeLeafIds = new Set(allLeaves.map((leaf) => leaf.id));
+    const seqLeafIds = new Set(
+      recordedSteps
+        .flatMap((s) => s.parts.flatMap((p) => p.leaf_ids))
+        .filter((leafId) => activeLeafIds.has(leafId))
+    );
+    return [...activeLeafIds].filter((leafId) => !seqLeafIds.has(leafId)).length;
   }, [result, sequenceSource, recordedSteps, allLeaves]);
 
   const { totalPlaybackParts, stepBoundaries } = useMemo(() => {
@@ -1562,6 +1681,98 @@ export function App() {
     return { totalPlaybackParts: acc, stepBoundaries: bounds };
   }, [playbackSteps]);
 
+  const handleCancelSimulation = async () => {
+    simTokenRef.current += 1;
+    if (simJob?.job_id) {
+      await fetch(`/api/jobs/${simJob.job_id}/cancel`, { method: 'POST' }).catch(() => {});
+    }
+    activeSimulationJobRef.current = null;
+    setSimJob(null);
+  };
+
+  const handleRunSimulation = async () => {
+    if (!result || activeSteps.length === 0) return;
+    const token = ++simTokenRef.current;
+    setSimReport(null);
+    setSimBadge(null);
+    setShowSimPanel(true);
+    setSimJob({ job_id: '', status: 'queued', progress: 0, stage: 'Starting simulation...' });
+    try {
+      const initRes = await fetch(`/api/project/${result.file_hash}/simulate-job`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          steps: activeSteps,
+          settings: result.settings,
+          use_saved: !dirty,
+          sequence_source: sequenceSource,
+        }),
+      });
+      if (!initRes.ok) throw new Error(`Simulation start failed (HTTP ${initRes.status})`);
+      let job: JobStatus = await initRes.json();
+      if (simTokenRef.current !== token) {
+        fetch(`/api/jobs/${job.job_id}/cancel`, { method: 'POST' }).catch(() => {});
+        return;
+      }
+      activeSimulationJobRef.current = job.job_id;
+      setSimJob(job);
+
+      while (job.status === 'queued' || job.status === 'checking' || job.status === 'parsing') {
+        await new Promise((r) => setTimeout(r, 450));
+        if (simTokenRef.current !== token) return;
+        const pollRes = await fetch(`/api/jobs/${job.job_id}`);
+        if (!pollRes.ok) break;
+        job = await pollRes.json();
+        setSimJob(job);
+      }
+      if (simTokenRef.current !== token) return;
+      if (job.status === 'done') {
+        const repRes = await fetch(`/api/jobs/${job.job_id}/simulate-report`);
+        if (repRes.ok) {
+          const rep: SimulationReport = await repRes.json();
+          setSimReport(rep);
+        }
+        const badgeRes = await fetch(`/api/project/${result.file_hash}/simulation-badge`);
+        if (badgeRes.ok) {
+          setSimBadge(await badgeRes.json());
+        }
+        activeSimulationJobRef.current = null;
+        setSimJob(null);
+      }
+    } catch (err) {
+      if (simTokenRef.current === token) {
+        activeSimulationJobRef.current = null;
+        setSimJob({
+          job_id: '',
+          status: 'error',
+          progress: 0,
+          stage: 'Simulation failed',
+          error: err instanceof Error ? err.message : 'Simulation failed',
+        });
+      }
+    }
+  };
+
+  const simVerdictByUnitId = useMemo(() => {
+    const map: Record<string, 'green' | 'amber' | 'red'> = {};
+    if (!simReport) return map;
+    for (const sr of simReport.steps) {
+      for (const pr of sr.parts) map[pr.unit_id] = pr.verdict;
+    }
+    return map;
+  }, [simReport]);
+
+  const toolConeByUnitId = useMemo(() => {
+    const map: Record<string, SimulationPathSegment> = {};
+    if (!simReport) return map;
+    for (const sr of simReport.steps) {
+      for (const pr of sr.parts) {
+        if (pr.tool_cone_segment) map[pr.unit_id] = pr.tool_cone_segment;
+      }
+    }
+    return map;
+  }, [simReport]);
+
   const maxBuildCursor = buildModeType === 'part' ? totalPlaybackParts : playbackSteps.length;
 
   useEffect(() => {
@@ -1573,6 +1784,26 @@ export function App() {
       lastTs = now;
       setBuildCursor((prev) => {
         const next = prev + dt * buildSpeed * (buildModeType === 'part' ? 1.15 : 0.65);
+        if (pauseOnViolation && simReport) {
+          const prevSlot = Math.floor(prev);
+          const nextSlot = Math.floor(next);
+          if (nextSlot > prevSlot) {
+            if (buildModeType === 'step') {
+              const sr = simReport.steps[prevSlot];
+              if (sr && (sr.verdict === 'red' || sr.verdict === 'amber')) {
+                setBuildPlaying(false);
+                return prevSlot + 0.99;
+              }
+            } else {
+              const flatParts = simReport.steps.flatMap((sr) => sr.parts);
+              const pr = flatParts[prevSlot];
+              if (pr && (pr.verdict === 'red' || pr.verdict === 'amber')) {
+                setBuildPlaying(false);
+                return prevSlot + 0.99;
+              }
+            }
+          }
+        }
         if (next >= maxBuildCursor) {
           if (buildLoop) return 0;
           setBuildPlaying(false);
@@ -1584,7 +1815,7 @@ export function App() {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [buildPlaybackMode, buildPlaying, buildSpeed, buildLoop, buildModeType, maxBuildCursor]);
+  }, [buildPlaybackMode, buildPlaying, buildSpeed, buildLoop, buildModeType, maxBuildCursor, pauseOnViolation, simReport]);
 
   const buildPlaybackState: BuildPlaybackState = useMemo(
     () => ({
@@ -1596,8 +1827,22 @@ export function App() {
       showArrows: buildOverlays.arrows,
       showLabels: buildOverlays.labels,
       autoFrame: buildOverlays.autoFrame,
+      colorByVerdict: colorByVerdict && !!simReport,
+      simVerdictByUnitId,
+      toolConeByUnitId,
     }),
-    [buildPlaybackMode, buildModeType, buildCursor, playbackSteps, buildPlaying, buildOverlays]
+    [
+      buildPlaybackMode,
+      buildModeType,
+      buildCursor,
+      playbackSteps,
+      buildPlaying,
+      buildOverlays,
+      colorByVerdict,
+      simReport,
+      simVerdictByUnitId,
+      toolConeByUnitId,
+    ]
   );
 
   const playbackCounterInfo = useMemo(() => {
@@ -1965,6 +2210,23 @@ export function App() {
                   <Clapperboard size={12} />
                   {buildPlaybackMode ? 'Exit Playback' : 'Build Playback'}
                 </button>
+                <button
+                  onClick={handleRunSimulation}
+                  disabled={!result || activeSteps.length === 0 || (simJob !== null && simJob.status !== 'error')}
+                  className={`px-2 py-1 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                    simReport?.verdict === 'red'
+                      ? 'bg-red-600 text-white'
+                      : simReport?.verdict === 'amber'
+                        ? 'bg-amber-600 text-white'
+                        : simReport?.verdict === 'green'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-200 hover:text-white'
+                  } disabled:opacity-50`}
+                  title="Run independent full-resolution kinematic & static build simulation"
+                >
+                  <ShieldCheck size={12} />
+                  {simJob && simJob.status !== 'error' ? `Sim ${Math.round(simJob.progress)}%` : 'Simulate'}
+                </button>
               </div>
               <div className="w-px h-5 bg-white/20 mx-0.5" />
               <button
@@ -2246,6 +2508,24 @@ export function App() {
             </div>
           )}
 
+          {result &&
+            tab === 'steps' &&
+            (result.settings.solver_rule_version ?? 2) < 3 &&
+            (result.settings.joints?.length ?? 0) === 0 && (
+              <div className="px-3 py-2 border-b border-amber-200 bg-amber-50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-900">
+                <span>
+                  Legacy validation rules skip joint and tool-access checks. Enabling current rules will not guess or add joints.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleUpgradeValidationRules}
+                  className="px-2 py-1 rounded border border-amber-400 bg-white font-semibold hover:bg-amber-100"
+                >
+                  Enable v3 validation
+                </button>
+              </div>
+            )}
+
           <div className="flex-1 min-h-0 overflow-auto">
             {recordMode ? (
               <RecordSequencePanel
@@ -2446,6 +2726,10 @@ export function App() {
                   setHighlightedLeafIds(new Set(lids));
                   setSelectedId(lids[0] ?? null);
                 }}
+                locateUnitId={locateUnitId}
+                locatedLeafIds={locatedLeafIds}
+                onLocatePart={(id) => handleLocatePart(id, false, 'card')}
+                onFitSelected={handleFitSelected}
               />
             ) : tab === 'steps' ? (
               <StepListEditor
@@ -2518,7 +2802,10 @@ export function App() {
                   }
                 }}
                 onHoverPart={setHoveredId}
-                onSelectPart={setSelectedId}
+                onSelectPart={(id) => handleLocatePart(id, false, 'card')}
+                onFitSelected={handleFitSelected}
+                locateUnitId={locateUnitId}
+                locatedLeafIds={locatedLeafIds}
                 onMovePart={(fromIdx, unitId, toIdx) => {
                   if (activeSteps[fromIdx]?.locked || activeSteps[toIdx]?.locked) return;
                   const next = activeSteps.map((s) => ({ ...s, parts: [...s.parts] }));
@@ -2870,6 +3157,20 @@ export function App() {
                     )}
                 </div>
               )}
+              {simReport && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5 max-h-16 overflow-y-auto">
+                    {simReport.disagreements
+                      .filter((d) => d.kind === 'defect' || showToleranceAmbers)
+                      .map((d) => (
+                        <span
+                          key={`${d.step_number}_${d.unit_id}_${d.kind}`}
+                          className="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800"
+                        >
+                          {d.kind === 'defect' ? 'Defect' : 'Tolerance amber'}: Step {d.step_number} {d.part_no}
+                        </span>
+                      ))}
+                </div>
+              )}
             </div>
           )}
         </aside>
@@ -2941,6 +3242,12 @@ export function App() {
                     updateActiveSteps(nextSteps, true);
                   }}
                   onFitSelected={() => setFitSelectedSeq((s) => s + 1)}
+                  onDoubleClick={handleFitSelected}
+                  locateUnitId={locateUnitId}
+                  locatedLeafIds={locatedLeafIds}
+                  locateStepIdx={locateStepIdx}
+                  locateStepTitle={locateStepTitle}
+                  onGoToStep={(idx) => setActiveStepIdx(idx)}
                   onHideLeaf={(id) => setHiddenLeafIds((prev) => new Set([...prev, id]))}
                   onIsolateLeaf={(id) => setIsolatedLeafIds(new Set([id]))}
                   onShowAllLeaves={() => {
@@ -2968,11 +3275,7 @@ export function App() {
                   }}
                   onHover={setHoveredId}
                   onSelect={(id) => {
-                    setSelectedId(id);
-                    if (id === null) {
-                      setHighlightedLeafIds(new Set());
-                      setSelectedSeqUnitId(null);
-                    }
+                    handleLocatePart(id, false, '3d');
                   }}
                   recordState={recordViewState}
                   playbackState={buildPlaybackState}
@@ -3053,6 +3356,8 @@ export function App() {
                       updateActiveSteps(next);
                       setSaveMsg(`Applied explode vectors to ${touched} identical part(s) across unlocked steps`);
                     }}
+                    locateUnitId={locateUnitId}
+                    locatedLeafIds={locatedLeafIds}
                   />
                 )}
                 {!recordMode && !buildPlaybackMode && activeSub && (
@@ -3272,6 +3577,122 @@ export function App() {
             />
           )}
           </div>
+
+          {result && showSimPanel && (simJob || simReport || simBadge) && (
+            <div className="mx-3 mb-2 rounded-lg border border-slate-300 bg-white/95 p-2.5 text-xs shadow-md">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck size={14} className="text-[#0B2A4A]" />
+                  <strong className="text-[#0B2A4A]">Build Simulation</strong>
+                  {simBadge && (
+                    <span
+                      className={`px-2 py-0.5 rounded font-semibold ${
+                        simBadge.status === 'passed'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : simBadge.status === 'stale'
+                            ? 'bg-amber-100 text-amber-800'
+                            : simBadge.status === 'not_simulated'
+                              ? 'bg-slate-100 text-slate-700'
+                              : 'bg-red-100 text-red-800'
+                      }`}
+                      title={simBadge.assumptions.join(' | ')}
+                    >
+                      {simBadge.label} ({simBadge.step_state_hash || simBadge.saved_state_hash})
+                    </span>
+                  )}
+                  {simReport && (
+                    <span className="text-slate-600">
+                      Sequence: {simReport.sequence_complete === false ? 'Incomplete' : 'Complete'} • Physical: {simReport.physical_verification_complete ? 'Verified' : 'Not verified'} •{' '}
+                      {simReport.green_count}G / {simReport.amber_count}A / {simReport.red_count}R •{' '}
+                      {simReport.total_elapsed_s}s • Held est. (info): {simReport.max_parts_held_estimate ?? 0}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {simJob && simJob.status !== 'error' && (
+                    <>
+                      <span className="text-slate-600">{simJob.stage}</span>
+                      <button
+                        onClick={handleCancelSimulation}
+                        className="px-2 py-0.5 rounded bg-red-100 text-red-700 font-semibold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
+                  {simJob?.status === 'error' && (
+                    <span className="text-red-700 font-semibold">{simJob.error || simJob.stage}</span>
+                  )}
+                  {simReport && (
+                    <>
+                      <label className="flex items-center gap-1 cursor-pointer text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={colorByVerdict}
+                          onChange={(e) => setColorByVerdict(e.target.checked)}
+                        />
+                        Verdict Colors
+                      </label>
+                      <label className="flex items-center gap-1 cursor-pointer text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={pauseOnViolation}
+                          onChange={(e) => setPauseOnViolation(e.target.checked)}
+                        />
+                        Pause on Violation
+                      </label>
+                      <label className="flex items-center gap-1 cursor-pointer text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={showToleranceAmbers}
+                          onChange={(e) => setShowToleranceAmbers(e.target.checked)}
+                        />
+                        Show tolerance ambers
+                      </label>
+                    </>
+                  )}
+                  <button
+                    onClick={() => setShowSimPanel(false)}
+                    className="p-0.5 text-slate-500 hover:text-slate-800 cursor-pointer"
+                    title="Hide simulation panel"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+              {simReport && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
+                  {simReport.steps.flatMap((sr, sIdx) =>
+                    sr.parts
+                      .filter((pr) => pr.verdict !== 'green')
+                      .map((pr) => (
+                        <button
+                          key={`${sr.step_number}_${pr.unit_id}`}
+                          onClick={() => {
+                            setRecordMode(false);
+                            setBuildPlaybackMode(true);
+                            setBuildModeType('step');
+                            setBuildPlaying(false);
+                            setBuildCursor(sIdx);
+                            setActiveStepIdx(sIdx);
+                            const sp = playbackSteps[sIdx]?.parts.find((p) => p.unit_id === pr.unit_id);
+                            if (sp) setHighlightedLeafIds(new Set(sp.leaf_ids));
+                          }}
+                          className={`px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                            pr.verdict === 'red'
+                              ? 'border-red-300 bg-red-50 text-red-800'
+                              : 'border-amber-300 bg-amber-50 text-amber-800'
+                          }`}
+                          title={pr.reason}
+                        >
+                          Show 3D: Step {sr.step_number} {pr.part_no} ({pr.verdict.toUpperCase()} • {pr.confidence ?? 'heuristic'})
+                        </button>
+                      ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {result && buildPlaybackMode ? (
             <BuildPlaybackBar

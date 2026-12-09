@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -43,6 +44,8 @@ from .models import (
     ProjectSummary,
     RecordedSequence,
     SequenceMatchReport,
+    SimulationBadge,
+    SimulationReport,
     StepPart,
     SubassemblySpec,
     UpAxisChoice,
@@ -70,6 +73,13 @@ from .sequence_engine import (
     generate_auto_recorded_sequence,
     validate_manual_sequence,
 )
+from .simulator import (
+    compute_simulation_badge,
+    compute_step_state_hash,
+    load_simulation_report,
+    simulate_sequence,
+)
+from .sequence_scorer import reset_weights, update_pairwise
 import numpy as np
 
 from .project_migration import (
@@ -877,9 +887,12 @@ def _compute_export_readiness(
         raw_steps = result.steps
 
     sequenced_leaf_ids: set[str] = set()
+    leaf_occurrences: dict[str, int] = {}
+    unresolved_unit_ids: set[str] = set()
     collision_warning_steps: list[dict] = []
     unchecked_steps: list[dict] = []
     blank_title_steps: list[dict] = []
+    known_leaf_ids = {leaf.id for leaf in all_leaves}
 
     for idx, st in enumerate(raw_steps, start=1):
         step_no = st.step_number or idx
@@ -897,24 +910,43 @@ def _compute_export_readiness(
         if unck_parts:
             unchecked_steps.append({"step_number": step_no, "title": title or f"Step {step_no}", "parts": unck_parts})
         for sp in st.parts:
-            for lid in sp.leaf_ids:
-                if lid not in suppressed_set:
-                    sequenced_leaf_ids.add(lid)
+            part_leaf_ids = list(sp.leaf_ids)
+            if sp.unit_id in known_leaf_ids:
+                part_leaf_ids.append(sp.unit_id)
+            if not part_leaf_ids and sp.unit_id not in suppressed_set:
+                unresolved_unit_ids.add(sp.unit_id)
+            for lid in set(part_leaf_ids):
+                if lid in suppressed_set:
+                    continue
+                if lid not in known_leaf_ids:
+                    unresolved_unit_ids.add(lid)
+                    continue
+                sequenced_leaf_ids.add(lid)
+                leaf_occurrences[lid] = leaf_occurrences.get(lid, 0) + 1
 
     unseq_leaves = [l for l in all_leaves if l.id not in sequenced_leaf_ids]
     unseq_ids = [l.id for l in unseq_leaves]
     unseq_pns = sorted({l.part_no or l.step_name for l in unseq_leaves})
+    duplicate_leaf_ids = sorted(leaf_id for leaf_id, count in leaf_occurrences.items() if count > 1)
     blockers: list[str] = []
     if len(raw_steps) == 0:
         blockers.append("No assembly steps available to export.")
     elif len(all_leaves) == 0:
         blockers.append("No active parts remaining after suppression.")
+    if unchecked_steps:
+        blockers.append("Fresh sequence validation is required for unchecked manual paths.")
+    if duplicate_leaf_ids:
+        blockers.append(f"{len(duplicate_leaf_ids)} assembly unit(s) appear more than once in the sequence.")
+    if unresolved_unit_ids:
+        blockers.append(f"{len(unresolved_unit_ids)} sequence reference(s) do not resolve to active assembly units.")
     can_export = len(blockers) == 0
     ready = (
         can_export
         and len(unseq_ids) == 0
         and len(collision_warning_steps) == 0
         and len(unchecked_steps) == 0
+        and len(duplicate_leaf_ids) == 0
+        and len(unresolved_unit_ids) == 0
         and len(blank_title_steps) == 0
     )
     return ExportReadinessReport(
@@ -926,6 +958,8 @@ def _compute_export_readiness(
         unsequenced_part_nos=unseq_pns,
         collision_warning_steps=collision_warning_steps,
         unchecked_steps=unchecked_steps,
+        duplicate_leaf_ids=duplicate_leaf_ids,
+        unresolved_unit_ids=sorted(unresolved_unit_ids),
         blank_title_steps=blank_title_steps,
         blockers=blockers,
         can_export=can_export,
@@ -1128,11 +1162,187 @@ def api_validate_sequence(file_hash: str, req: ValidateSequenceRequest):
     return out
 
 
+_SIMULATION_REPORT_CACHE_LIMIT = 128
+_simulate_reports: OrderedDict[str, SimulationReport] = OrderedDict()
+
+
+def _cache_simulation_report(job_id: str, report: SimulationReport) -> None:
+    with _jobs_lock:
+        _simulate_reports[job_id] = report
+        _simulate_reports.move_to_end(job_id)
+        while len(_simulate_reports) > _SIMULATION_REPORT_CACHE_LIMIT:
+            _simulate_reports.popitem(last=False)
+
+
+class SimulateJobRequest(BaseModel):
+    steps: list[AssemblyStep] = []
+    settings: Optional[ProjectSettings] = None
+    use_saved: bool = False
+    sequence_source: Literal["automatic", "recorded"] = "automatic"
+
+
+@app.post("/api/project/{file_hash}/simulate", response_model=SimulationReport)
+def api_simulate_sequence(file_hash: str, req: ValidateSequenceRequest):
+    """Run independent full-resolution kinematic simulation & validator disagreement audit."""
+    result = _load_cached_result(file_hash)
+    eff_settings = req.settings or result.settings
+    val_out = validate_manual_sequence(
+        result.tree,
+        CACHE_DIR,
+        result.file_hash,
+        result.glb_files,
+        req.steps,
+        settings=eff_settings,
+        up_axis=_effective_solver_up_axis(eff_settings),
+    )
+    return simulate_sequence(
+        result.tree,
+        CACHE_DIR,
+        result.file_hash,
+        result.glb_files,
+        req.steps,
+        settings=eff_settings,
+        state_source="live_request",
+        validator_out=val_out,
+    )
+
+
+@app.post("/api/project/{file_hash}/simulate-job", response_model=JobStatus)
+def start_simulate_job(file_hash: str, req: SimulateJobRequest):
+    """Run independent full-resolution kinematic simulation as a cancellable background job."""
+    raw_result = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    saved_res = _hydrate_project_result(raw_result, proj_path)
+
+    if req.use_saved:
+        eff_settings = saved_res.settings
+        eff_steps = (
+            saved_res.recorded_sequence.steps
+            if (req.sequence_source == "recorded" and saved_res.recorded_sequence and saved_res.recorded_sequence.steps)
+            else saved_res.steps
+        )
+        state_src: Literal["live_request", "saved_project"] = "saved_project"
+    else:
+        eff_settings = req.settings or saved_res.settings
+        eff_steps = req.steps
+        state_src = "live_request"
+
+    job_id = f"sim_{str(uuid.uuid4())[:8]}"
+    snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued simulation"))
+
+    def _run():
+        def cb(pct: float, stage: str):
+            _update_job(job_id, status="checking", progress=min(99.0, round(pct, 1)), stage=stage)
+
+        try:
+            val_out = validate_manual_sequence(
+                saved_res.tree,
+                CACHE_DIR,
+                saved_res.file_hash,
+                saved_res.glb_files,
+                eff_steps,
+                settings=eff_settings,
+                up_axis=_effective_solver_up_axis(eff_settings),
+            )
+            rep = simulate_sequence(
+                saved_res.tree,
+                CACHE_DIR,
+                saved_res.file_hash,
+                saved_res.glb_files,
+                eff_steps,
+                settings=eff_settings,
+                state_source=state_src,
+                validator_out=val_out,
+                progress_cb=cb,
+                cancel_check=lambda: _is_job_cancelled(job_id),
+            )
+            _cache_simulation_report(job_id, rep)
+            _update_job(job_id, status="done", progress=100.0, stage=f"Simulated {len(rep.steps)} steps ({rep.verdict})")
+        except Exception as exc:
+            is_cancel = _is_job_cancelled(job_id)
+            _update_job(
+                job_id,
+                status="cancelled" if is_cancel else "error",
+                error=str(exc),
+                stage="Cancelled" if is_cancel else "Simulation failed",
+            )
+        finally:
+            _discard_cancelled(job_id)
+
+    _executor.submit(_run)
+    return snap
+
+
+@app.get("/api/jobs/{job_id}/simulate-report", response_model=SimulationReport)
+def get_simulate_report(job_id: str):
+    with _jobs_lock:
+        rep = _simulate_reports.get(job_id)
+        if rep is not None:
+            _simulate_reports.move_to_end(job_id)
+    if rep is None:
+        raise HTTPException(status_code=404, detail="Simulation report not found")
+    return rep
+
+
+@app.get("/api/project/{file_hash}/simulation-badge", response_model=SimulationBadge)
+def get_simulation_badge(file_hash: str):
+    """Compute Phase 5 export badge strictly from the saved project state on disk."""
+    raw_result = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    saved_res = _hydrate_project_result(raw_result, proj_path)
+    saved_rep = load_simulation_report(CACHE_DIR, file_hash)
+    return compute_simulation_badge(saved_res.tree, saved_res.steps, saved_res.settings, saved_rep)
+
+
+@app.get("/api/project/{file_hash}/simulation-report", response_model=SimulationReport)
+def get_saved_simulation_report(file_hash: str):
+    """Return the last persisted saved-project simulation report."""
+    rep = load_simulation_report(CACHE_DIR, file_hash)
+    if rep is None:
+        raise HTTPException(status_code=404, detail="No saved simulation report found")
+    return rep
+
+
+@app.post("/api/project/{file_hash}/approve-sequence")
+def api_approve_sequence(file_hash: str, req: ValidateSequenceRequest):
+    result = _load_cached_result(file_hash)
+    report = load_simulation_report(CACHE_DIR, result.file_hash)
+    badge = compute_simulation_badge(result.tree, req.steps, req.settings or result.settings, report)
+    if badge.status != "passed":
+        return {"approved": False, "updates_count": 0, "reason": badge.status}
+    rejected_features = {
+        "travel": float(report.red_count + report.amber_count),
+        "reorient": float(getattr(report, "total_reorientations", 0)),
+        "unheld": float(getattr(report, "max_parts_held_estimate", 0)),
+        "exposure": float(report.amber_count),
+        "tool_clearance_margin": float(report.red_count),
+    }
+    chosen_features = {
+        "travel": 0.0,
+        "reorient": float(getattr(report, "total_reorientations", 0)) * 0.5,
+        "unheld": 0.0,
+        "exposure": 0.0,
+        "tool_clearance_margin": 0.0,
+    }
+    data = update_pairwise(CACHE_DIR, rejected_features, chosen_features, req.settings.category_profile if req.settings else result.settings.category_profile)
+    return {"approved": True, "updates_count": data["updates_count"]}
+
+
+@app.post("/api/settings/reset-scorer-weights")
+def api_reset_scorer_weights():
+    return reset_weights(CACHE_DIR)
+
+
 @app.post("/api/project/{file_hash}/auto-fix")
 def api_auto_fix_sequence(file_hash: str, req: ValidateSequenceRequest):
     """Dynamically diagnose & auto-fix collision/support warnings across unlocked steps."""
     result = _load_cached_result(file_hash)
     eff_settings = req.settings or result.settings
+    saved_report = load_simulation_report(CACHE_DIR, result.file_hash)
+    if saved_report is not None and saved_report.step_state_hash != compute_step_state_hash(
+        result.tree, req.steps, eff_settings
+    ):
+        saved_report = None
     out = diagnose_and_fix_sequence(
         result.tree,
         CACHE_DIR,
@@ -1141,6 +1351,7 @@ def api_auto_fix_sequence(file_hash: str, req: ValidateSequenceRequest):
         req.steps,
         settings=eff_settings,
         up_axis=_effective_solver_up_axis(eff_settings),
+        simulation_report=saved_report,
     )
     out["steps"] = [s.model_dump() for s in recompute_step_boms([AssemblyStep(**st) for st in out["steps"]], result.tree)]
     return out

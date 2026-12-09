@@ -111,8 +111,7 @@ export const ExportPdfModal: React.FC<{
   const hasReviewWarnings =
     !!readiness &&
     (readiness.unsequenced_leaf_ids.length > 0 ||
-      readiness.collision_warning_steps.length > 0 ||
-      readiness.unchecked_steps.length > 0);
+      readiness.collision_warning_steps.length > 0);
   const needsAck = hasReviewWarnings && !warningsAcknowledged;
   const exportBlocked = !readiness || !!readinessError || hasHardBlockers || needsAck;
 
@@ -747,6 +746,16 @@ export const ExportPdfModal: React.FC<{
                           {readiness.unsequenced_part_nos.length > 6 ? '...' : ''}
                         </li>
                       )}
+                      {readiness.duplicate_leaf_ids.length > 0 && (
+                        <li className="font-semibold text-red-800">
+                          Duplicate sequence entries: {readiness.duplicate_leaf_ids.length}
+                        </li>
+                      )}
+                      {readiness.unresolved_unit_ids.length > 0 && (
+                        <li className="font-semibold text-red-800">
+                          Unresolved assembly references: {readiness.unresolved_unit_ids.length}
+                        </li>
+                      )}
                       {readiness.collision_warning_steps.length > 0 && (
                         <li>
                           Path/clearance warning(s):{' '}
@@ -773,7 +782,7 @@ export const ExportPdfModal: React.FC<{
                       )}
                       {readiness.unchecked_steps.length > 0 && (
                         <li>
-                          Unchecked manual path(s):{' '}
+                          Fresh validation required for unchecked path(s):{' '}
                           {readiness.unchecked_steps.slice(0, 5).map((s, idx) => (
                             <React.Fragment key={`unchk-${s.step_number}-${idx}`}>
                               {idx > 0 ? '; ' : ''}

@@ -202,6 +202,8 @@ export const SequenceTriagePanel: React.FC<{
                 ? 'Tool Access'
                 : d.kind === 'process'
                 ? 'Process'
+                : d.kind === 'coverage'
+                ? 'Sequence Coverage'
                 : d.severity;
             return (
               <div
@@ -213,6 +215,11 @@ export const SequenceTriagePanel: React.FC<{
                     <span className={`px-1 py-0.2 rounded text-[8.5px] font-bold uppercase border shrink-0 ${sevClass}`}>
                       {kindLabel}
                     </span>
+                    {d.confidence && (
+                      <span className="text-[8.5px] font-semibold uppercase text-slate-500 shrink-0">
+                        {d.confidence}
+                      </span>
+                    )}
                     <span className="font-bold text-[#0B2A4A] truncate">
                       S{d.step_number} {d.part_no}
                     </span>
@@ -448,6 +455,9 @@ export const StepListEditor: React.FC<{
   onMergeNext: (idx: number) => void;
   onHoverPart?: (leafId: string | null) => void;
   onSelectPart?: (leafId: string | null) => void;
+  onFitSelected?: () => void;
+  locateUnitId?: string | null;
+  locatedLeafIds?: Set<string>;
 }> = ({
   steps,
   activeStepIdx,
@@ -583,6 +593,7 @@ export const StepListEditor: React.FC<{
                     className="flex-1 px-1 py-0.5 rounded border border-slate-300 bg-white text-[10px] font-semibold text-[#0B2A4A]"
                   >
                     <option value="auto">Auto (Best)</option>
+                    <option value="beam">Beam Search</option>
                     <option value="bottom_up">Bottom-Up</option>
                     <option value="inside_out">Inside-Out</option>
                     <option value="outside_in">Reverse Disassembly</option>
@@ -820,6 +831,8 @@ export const ActiveStepInspector: React.FC<{
   selectedGizmoUnitId?: string | null;
   gizmoCollisionFree?: boolean | null;
   gizmoBlockingParts?: string[];
+  locateUnitId?: string | null;
+  locatedLeafIds?: Set<string>;
   onSelectGizmoUnit?: (unitId: string | null) => void;
   onCaptureCamera?: () => StepCamera | null;
   onUpdateStep: (updated: AssemblyStep) => void;

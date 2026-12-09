@@ -29,6 +29,7 @@ from .models import (
 )
 from .step_parser import PARSER_VERSION
 from .u3d_writer import decimate_mesh_to
+from .sequence_scorer import score_candidate
 
 # 26 symmetric candidate directions: 6 cardinal + 12 edge + 8 corner
 _RAW_DIRS = (
@@ -40,6 +41,38 @@ _RAW_DIRS = (
 )
 CANDIDATE_DIRS = [np.array(d, dtype=np.float64) / np.linalg.norm(d) for d in _RAW_DIRS]
 SEQUENCER_VERSION = 3
+MAX_REPAIR_ITERS = 8
+MAX_ADDED_AMBER_FINDINGS = 0
+
+
+def _repair_quality_is_acceptable(
+    old_red: int,
+    old_amber: int,
+    old_unresolved: int,
+    new_red: int,
+    new_amber: int,
+    new_unresolved: int,
+    max_added_amber: int = MAX_ADDED_AMBER_FINDINGS,
+) -> bool:
+    amber_delta = new_amber - old_amber
+    return (
+        new_red <= old_red
+        and new_unresolved <= old_unresolved
+        and amber_delta <= max_added_amber
+        and (amber_delta <= 0 or new_red < old_red)
+    )
+
+
+def _sequence_signature(steps: list[AssemblyStep]) -> str:
+    rows: list[tuple] = []
+    boundaries: list[int] = []
+    for st in steps:
+        boundaries.append(len(st.parts))
+        for sp in st.parts:
+            remove_dir = tuple(round(float(x), 3) for x in (sp.remove_dir or []))
+            rows.append((sp.unit_id, remove_dir, bool(sp.manual_insertion)))
+    payload = json.dumps([rows, boundaries], separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 # Structural tier indices (assembly order: 0 -> 5)
 TIER_BASE = 0
@@ -77,7 +110,12 @@ _UP_AXIS_VECTORS: dict[str, np.ndarray] = {
 }
 
 
-def _up_vector(up_axis: Optional[str]) -> np.ndarray:
+def _up_vector(up_axis: Optional[str], build_axis: Optional[list[float]] = None) -> np.ndarray:
+    if build_axis is not None and len(build_axis) == 3:
+        v = np.array([float(x) for x in build_axis], dtype=np.float64)
+        n = float(np.linalg.norm(v))
+        if n > 1e-8:
+            return v / n
     return _UP_AXIS_VECTORS.get(up_axis or "+Y", _UP_AXIS_VECTORS["+Y"]).copy()
 
 
@@ -687,8 +725,29 @@ def _horizontal_overlap(ga: _UnitGeom, gb: _UnitGeom) -> float:
     return ov1 * ov2
 
 
-def _select_base_anchor(geom: _AssemblyGeomSummary, adj: dict[int, list[int]], pool: set[int]) -> int:
-    """Select the primary physical foundation unit purely from elevation, upward support, hub centrality, footprint & volume."""
+def _select_base_anchor(
+    geom: _AssemblyGeomSummary,
+    adj: dict[int, list[int]],
+    pool: set[int],
+    units: Optional[list[AssemblyNode]] = None,
+    anchor_unit_id: Optional[str] = None,
+    anchor_instance_path: Optional[str] = None,
+    anchor_part_no: Optional[str] = None,
+) -> int:
+    """Select the primary physical foundation unit (honoring confirmed anchor id -> instance_path -> part_no first)."""
+    if units is not None:
+        if anchor_unit_id:
+            for i in pool:
+                if units[i].id == anchor_unit_id:
+                    return i
+        if anchor_instance_path:
+            for i in pool:
+                if units[i].instance_path == anchor_instance_path:
+                    return i
+        if anchor_part_no:
+            for i in pool:
+                if units[i].part_no == anchor_part_no:
+                    return i
     max_deg = max((len(adj.get(i, [])) for i in pool), default=1) or 1
     max_vol = max((geom.units[i].volume for i in pool), default=1.0) or 1.0
     min_u = min(geom.units[i].u_min for i in pool)
@@ -1399,7 +1458,10 @@ def _build_blocking_graph(units, ctx, holders, tolerance_mm: float, max_units: i
 
 def _settings_fingerprint(units, tolerance_mm: float, up_axis: str, granularity: str,
                           suppressed_ids, category_profile: str, fastener_order: str,
-                          confirmed_joint_ids) -> dict:
+                          confirmed_joint_ids, fit_tolerance_mm: float = 0.3,
+                          anchor_unit_id: Optional[str] = None,
+                          anchor_instance_path: Optional[str] = None,
+                          build_axis: Optional[list[float]] = None) -> dict:
     """Full settings fingerprint for test-only JSON caches (any change invalidates)."""
     bbox_sig = tuple(
         (u.id,
@@ -1410,7 +1472,11 @@ def _settings_fingerprint(units, tolerance_mm: float, up_axis: str, granularity:
     return {
         "sequencer_version": SEQUENCER_VERSION,
         "up_axis": up_axis,
+        "build_axis": [round(float(x), 4) for x in build_axis] if build_axis else None,
         "tolerance_mm": round(float(tolerance_mm), 4),
+        "fit_tolerance_mm": round(float(fit_tolerance_mm), 4),
+        "anchor_unit_id": anchor_unit_id,
+        "anchor_instance_path": anchor_instance_path,
         "bbox_sig": [list(x) for x in bbox_sig],
         "unit_count": len(units),
         "unit_ids": [u.id for u in units],
@@ -1757,6 +1823,15 @@ def _compute_root_cause_triage(
         pno = d.get("part_no", "")
         bnames = tuple(d.get("blocked_by") or [])
         bids = list(d.get("blocked_by_ids") or [])
+        confidence = d.get("confidence")
+        if confidence not in {"confirmed", "heuristic", "guessed"}:
+            confidence = (
+                "confirmed"
+                if kind in {"coverage", "process"}
+                else "heuristic"
+                if kind in {"support", "interlock", "intra_step"}
+                else "guessed"
+            )
         key = (pno, kind, bnames)
         if key not in grouped:
             sev = d.get("severity")
@@ -1766,6 +1841,7 @@ def _compute_root_cause_triage(
                 "issue_id": f"{kind}:{pno}:{','.join(bnames) or 'none'}",
                 "severity": sev,
                 "kind": kind,
+                "confidence": confidence,
                 "step_number": int(d.get("step_number", 1)),
                 "unit_id": d.get("unit_id", ""),
                 "part_no": pno,
@@ -1780,6 +1856,9 @@ def _compute_root_cause_triage(
             }
         else:
             grouped[key]["instance_count"] += 1
+            confidence_rank = {"confirmed": 0, "heuristic": 1, "guessed": 2}
+            if confidence_rank[confidence] > confidence_rank[grouped[key]["confidence"]]:
+                grouped[key]["confidence"] = confidence
             if int(d.get("step_number", 9999)) < grouped[key]["step_number"]:
                 grouped[key]["step_number"] = int(d["step_number"])
 
@@ -2426,46 +2505,56 @@ def _classify_category_phases(
     units: list[AssemblyNode],
     tiers: list[int],
     profile: str,
+    role_overrides: Optional[dict[str, str]] = None,
 ) -> list[int]:
-    """Soft phase classification (0..5) tuned by selected assembly category profile."""
-    if profile == "generic" or not profile:
-        return list(tiers)
+    """Soft phase classification (0..5) tuned by selected assembly category profile; `role_overrides` win."""
     phases = list(tiers)
-    for i, u in enumerate(units):
-        name = f"{u.part_no} {u.step_name}".lower()
-        if profile == "electrical_panel":
-            if any(k in name for k in ("chassis", "backplate", "back_plate", "base", "enclosure_body")):
-                phases[i] = 0
-            elif any(k in name for k in ("din", "rail", "duct", "channel", "mounting")):
-                phases[i] = 1
-            elif any(k in name for k in ("psu", "power", "plc", "breaker", "relay", "drive", "contactor", "xfmr")):
-                phases[i] = 2
-            elif any(k in name for k in ("term", "conn", "harness", "wire", "cable", "busbar", "plug")):
-                phases[i] = 3
-            elif any(k in name for k in ("door", "cover", "lid", "panel", "bezel")):
-                phases[i] = 5
-        elif profile == "mechanical_frame":
-            if tiers[i] == TIER_BASE or any(k in name for k in ("base", "weldment", "frame_bottom")):
-                phases[i] = 0
-            elif tiers[i] == TIER_UPRIGHT or any(k in name for k in ("upright", "post", "column", "beam")):
-                phases[i] = 1
-            elif tiers[i] == TIER_DECK or any(k in name for k in ("shelf", "deck", "plate", "bracket")):
-                phases[i] = 2
-            elif any(k in name for k in ("shaft", "bearing", "gear", "motor", "pulley", "spindle")):
-                phases[i] = 3
-            elif tiers[i] in (TIER_PANEL, TIER_DOOR) or any(k in name for k in ("guard", "cover", "door")):
-                phases[i] = 4
-        elif profile == "enclosure":
-            if tiers[i] == TIER_BASE:
-                phases[i] = 0
-            elif tiers[i] == TIER_UPRIGHT:
-                phases[i] = 1
-            elif tiers[i] in (TIER_DECK, TIER_INNER):
-                phases[i] = 2 if tiers[i] == TIER_DECK else 3
-            elif tiers[i] == TIER_PANEL:
-                phases[i] = 4
-            elif tiers[i] == TIER_DOOR:
-                phases[i] = 5
+    if profile and profile != "generic":
+        for i, u in enumerate(units):
+            name = f"{u.part_no} {u.step_name}".lower()
+            if profile == "electrical_panel":
+                if any(k in name for k in ("chassis", "backplate", "back_plate", "base", "enclosure_body")):
+                    phases[i] = 0
+                elif any(k in name for k in ("din", "rail", "duct", "channel", "mounting")):
+                    phases[i] = 1
+                elif any(k in name for k in ("psu", "power", "plc", "breaker", "relay", "drive", "contactor", "xfmr")):
+                    phases[i] = 2
+                elif any(k in name for k in ("term", "conn", "harness", "wire", "cable", "busbar", "plug")):
+                    phases[i] = 3
+                elif any(k in name for k in ("door", "cover", "lid", "panel", "bezel")):
+                    phases[i] = 5
+            elif profile == "mechanical_frame":
+                if tiers[i] == TIER_BASE or any(k in name for k in ("base", "weldment", "frame_bottom")):
+                    phases[i] = 0
+                elif tiers[i] == TIER_UPRIGHT or any(k in name for k in ("upright", "post", "column", "beam")):
+                    phases[i] = 1
+                elif tiers[i] == TIER_DECK or any(k in name for k in ("shelf", "deck", "plate", "bracket")):
+                    phases[i] = 2
+                elif any(k in name for k in ("shaft", "bearing", "gear", "motor", "pulley", "spindle")):
+                    phases[i] = 3
+                elif tiers[i] in (TIER_PANEL, TIER_DOOR) or any(k in name for k in ("guard", "cover", "door")):
+                    phases[i] = 4
+            elif profile == "enclosure":
+                if tiers[i] == TIER_BASE:
+                    phases[i] = 0
+                elif tiers[i] == TIER_UPRIGHT:
+                    phases[i] = 1
+                elif tiers[i] in (TIER_DECK, TIER_INNER):
+                    phases[i] = 2 if tiers[i] == TIER_DECK else 3
+                elif tiers[i] == TIER_PANEL:
+                    phases[i] = 4
+                elif tiers[i] == TIER_DOOR:
+                    phases[i] = 5
+    if role_overrides:
+        role_to_phase = {"base": 0, "upright": 1, "deck": 2, "inner": 3, "panel": 4, "door": 5}
+        for i, u in enumerate(units):
+            ov = role_overrides.get(u.id) or role_overrides.get(u.part_no)
+            if ov is None:
+                cands = [(k, v) for k, v in role_overrides.items() if u.id.startswith(k) or u.part_no.startswith(k) or u.step_name.startswith(k)]
+                if cands:
+                    ov = sorted(cands, key=lambda p: len(p[0]), reverse=True)[0][1]
+            if ov in role_to_phase:
+                phases[i] = role_to_phase[ov]
     return phases
 
 
@@ -2681,6 +2770,36 @@ def _materialize_steps_from_order(
     return steps
 
 
+def _build_spatial_pattern_groups(
+    units: list[AssemblyNode],
+    geom: _AssemblyGeomSummary,
+    adj: dict[int, list[int]],
+    fasteners: set[int],
+    fastener_hosts: dict[int, set[int]],
+    active: set[int],
+) -> list[set[int]]:
+    """Group identical units sharing the same host (e.g. hub bolt circle vs housing bolts) into spatial macro-units."""
+    buckets: dict[tuple, list[int]] = {}
+    for i in active:
+        u = units[i]
+        # Only group identical single parts or fasteners, never heterogeneous subassemblies
+        if u.node_type == "subassembly" and i not in fasteners:
+            continue
+        leaves = _collect_leaves(u)
+        mesh_sig = tuple(sorted(l.mesh_id or "" for l in leaves))
+        # Determine primary host: largest contacted neighbor (or fastener host)
+        host_pool = fastener_hosts.get(i) or set(adj.get(i, []))
+        host_pool = {h for h in host_pool if h not in fasteners}
+        if not host_pool:
+            continue
+        primary_host = max(host_pool, key=lambda h: (geom.units[h].volume, -h))
+        b = geom.units[i]
+        vol_q = round(float(b.volume), 1)
+        key = (mesh_sig, primary_host, vol_q, i in fasteners)
+        buckets.setdefault(key, []).append(i)
+    return [set(idxs) for idxs in buckets.values() if len(idxs) >= 2]
+
+
 def _solve_forward_strategy(
     strategy_id: Literal["bottom_up", "inside_out", "subassembly_first", "axial_stack", "exposure_peel", "line_sweep"],
     units: list[AssemblyNode],
@@ -2696,6 +2815,9 @@ def _solve_forward_strategy(
     line_axis: Optional[str] = None,
     exposure_band_margin: float = 0.25,
     role_overrides: Optional[dict[str, str]] = None,
+    anchor_unit_id: Optional[str] = None,
+    anchor_instance_path: Optional[str] = None,
+    anchor_part_no: Optional[str] = None,
     start_step_num: int = 1,
     step_source: Literal["auto", "manual"] = "auto",
     cancel_check: Optional[Callable[[], bool]] = None,
@@ -2721,18 +2843,31 @@ def _solve_forward_strategy(
         return []
 
     all_pool = active | fixed
-    anchor_idx = _select_base_anchor(geom, adj, all_pool)
+    anchor_idx = _select_base_anchor(
+        geom, adj, all_pool,
+        units=units,
+        anchor_unit_id=anchor_unit_id,
+        anchor_instance_path=anchor_instance_path,
+        anchor_part_no=anchor_part_no,
+    )
     tiers, confs = _classify_all_units(
         geom, adj, encloses, enclosed_by, tolerance_mm, anchor_idx,
         units=units,
         role_overrides=role_overrides,
     )
-    phases = _classify_category_phases(units, tiers, category_profile)
+    phases = _classify_category_phases(units, tiers, category_profile, role_overrides=role_overrides)
     holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, tolerance_mm)
     grouped_units, _constraint_warns = _apply_constraints_safe(
         units, holders, holds, sequence_constraints or []
     )
     fasteners, fastener_hosts = _identify_fastener_hosts(units, geom, adj)
+    pattern_groups = _build_spatial_pattern_groups(units, geom, adj, fasteners, fastener_hosts, active)
+    # Merge non-conflicting spatial pattern groups into grouped_units so they stay in one step
+    existing_grouped = {m for g in grouped_units for m in g}
+    for pg in pattern_groups:
+        if not (pg & existing_grouped):
+            grouped_units.append(pg)
+            existing_grouped.update(pg)
     if len(active) > 3:
         traps, _trapped_by, _closing = _build_trap_graph(
             units, ctx, tiers, tolerance_mm, time_budget_s=2.5
@@ -2844,7 +2979,18 @@ def _solve_forward_strategy(
         top_down = 0.5 * (1.0 - float(np.dot(r_hint, geom.up_vec)))
         # 4. Freedom / exposure
         exp_term = float(_exposures[u])
-        return 0.35 * reorient + 0.25 * travel + 0.20 * top_down + 0.15 * unheld + 0.05 * exp_term
+        features = {
+            "reorient": reorient,
+            "travel": travel,
+            "top_down": top_down,
+            "unheld": unheld,
+            "exposure": exp_term,
+            "fastener_bias": 0.0,
+            "same_pattern_group": 0.0,
+            "tool_clearance_margin": 0.0,
+            "role_tier_delta": 0.0,
+        }
+        return score_candidate(features)
 
     def _soft_cost(
         u: int,
@@ -3107,6 +3253,413 @@ def _solve_forward_strategy(
     )
 
 
+def build_fastener_bindings(units: list[AssemblyNode], settings: Optional[ProjectSettings]) -> list[dict]:
+    if settings is None:
+        return []
+    bindings: list[dict] = []
+    for joint in settings.joints or []:
+        host_ids = [joint.host_unit_id] + list(joint.mate_unit_ids or [])
+        host_ids = list(dict.fromkeys(uid for uid in host_ids if uid and uid != joint.fastener_unit_id))
+        fastener_ids = list(dict.fromkeys(
+            [joint.fastener_unit_id] + list(getattr(joint, "fastener_unit_ids", []) or [])
+        ))
+        for fastener_id in fastener_ids:
+            bindings.append({
+                "fastener_unit_id": fastener_id,
+                "host_ids": host_ids,
+                "pattern_group_id": joint.group_key or None,
+            })
+    return bindings
+
+
+def cluster_tightly_coupled_units(
+    units: list[AssemblyNode],
+    adj: dict[int, list[int]],
+    geom,
+    tolerance_mm: float = 2.0,
+) -> list[set[int]]:
+    """Cluster mutually compact liaison groups for hierarchical macro-unit solving."""
+    n = len(units)
+    if n < 3:
+        return [{i} for i in range(n)]
+    clusters: list[set[int]] = []
+    visited: set[int] = set()
+    for start in range(n):
+        if start in visited:
+            continue
+        component = {start}
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            if u in visited:
+                continue
+            visited.add(u)
+            for v in adj.get(u, []):
+                if v in visited or v not in range(n):
+                    continue
+                gu = geom.units[u]
+                gv = geom.units[v]
+                distance = float(np.linalg.norm(
+                    np.asarray(gu.center if hasattr(gu, "center") else [0, 0, 0])
+                    - np.asarray(gv.center if hasattr(gv, "center") else [0, 0, 0])
+                ))
+                liaison_span = max(1.0, float(gu.dims_sorted[0] + gv.dims_sorted[0]))
+                if distance <= liaison_span + tolerance_mm:
+                    component.add(v)
+                    stack.append(v)
+        clusters.append(component)
+    return [c for c in clusters if c]
+
+
+def build_precedence_dag(
+    units: list[AssemblyNode],
+    holders: list[set[int]],
+    holds: list[set[int]],
+    fastener_hosts: dict[int, set[int]],
+    fastener_indexes: set[int],
+    sequence_constraints: Optional[list[SequenceConstraint]] = None,
+) -> dict:
+    """Build an acyclic hard-precedence DAG from support, fastener, geometry and user constraints."""
+    nodes = [u.id for u in units]
+    node_set = set(nodes)
+    edges: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(before: str, after: str, reason: str, confirmed: bool = False) -> None:
+        if before not in node_set or after not in node_set or before == after:
+            return
+        key = (before, after, reason)
+        if key not in seen:
+            seen.add(key)
+            edges.append({
+                "before_unit_id": before,
+                "after_unit_id": after,
+                "reason": reason,
+                "confirmed": confirmed,
+            })
+
+    for before_idx, held in enumerate(holds):
+        for after_idx in held:
+            if isinstance(after_idx, str):
+                add(units[before_idx].id, after_idx, "support", True)
+                continue
+            if before_idx < len(units) and after_idx < len(units):
+                add(units[after_idx].id, units[before_idx].id, "support", True)
+    for fastener_idx in fastener_indexes:
+        for host_idx in fastener_hosts.get(fastener_idx, set()):
+            if isinstance(fastener_idx, str) or isinstance(host_idx, str):
+                fastener_id = str(fastener_idx)
+                host_id = str(host_idx)
+                if fastener_id in node_set and host_id in node_set:
+                    add(host_id, fastener_id, "fastener", False)
+                continue
+            if host_idx < len(units) and fastener_idx < len(units):
+                add(units[host_idx].id, units[fastener_idx].id, "fastener", False)
+    for constraint in sequence_constraints or []:
+        before_id = getattr(constraint, "before_unit_id", None)
+        after_id = getattr(constraint, "after_unit_id", None)
+        if before_id is None and getattr(constraint, "kind", None) == "before":
+            before_id = getattr(constraint, "a_part_or_unit", None)
+            after_id = getattr(constraint, "b_part_or_unit", None)
+        if before_id and after_id:
+            add(str(before_id), str(after_id), "user", True)
+
+    # Detect cycles and remove edges inside cycles using a bounded DFS.
+    acyclic = True
+    adjacency: dict[str, list[str]] = {node: [] for node in nodes}
+    for edge in edges:
+        adjacency[edge["before_unit_id"]].append(edge["after_unit_id"])
+    state: dict[str, int] = {node: 0 for node in nodes}
+    cycle_edges: set[tuple[str, str]] = set()
+
+    def dfs(node: str, path: list[str]) -> None:
+        nonlocal acyclic
+        state[node] = 1
+        for nxt in adjacency.get(node, []):
+            if state[nxt] == 0:
+                dfs(nxt, path + [nxt])
+            elif state[nxt] == 1:
+                acyclic = False
+                cycle_edges.add((node, nxt))
+        state[node] = 2
+
+    for node in nodes:
+        if state[node] == 0:
+            dfs(node, [node])
+    if cycle_edges:
+        edges = [
+            edge for edge in edges
+            if (edge["before_unit_id"], edge["after_unit_id"]) not in cycle_edges
+            or edge["reason"] != "support"
+        ]
+    return {"nodes": nodes, "edges": edges, "acyclic": acyclic and not cycle_edges}
+
+
+def topological_linearize_dag(dag: dict, units: list[AssemblyNode], cache_dir: Optional[Path] = None) -> list[str]:
+    """Choose a minimum-cost topological linearization using the local sequence scorer."""
+    nodes = list(dag.get("nodes", []))
+    indegree = {node: 0 for node in nodes}
+    adjacency: dict[str, list[str]] = {node: [] for node in nodes}
+    for edge in dag.get("edges", []):
+        before = edge["before_unit_id"]
+        after = edge["after_unit_id"]
+        if before in adjacency and after in adjacency:
+            adjacency[before].append(after)
+            indegree[after] += 1
+    unit_by_id = {u.id: u for u in units}
+    out: list[str] = []
+    while indegree:
+        ready = [node for node, degree in indegree.items() if degree == 0]
+        if not ready:
+            break
+        ready.sort(key=lambda node: (
+            score_candidate({
+                "role_tier_delta": float(units.index(unit_by_id[node])) if node in unit_by_id else 0.0,
+                "travel": 0.0,
+            }, cache_dir=cache_dir),
+            node,
+        ))
+        node = ready[0]
+        out.append(node)
+        del indegree[node]
+        for nxt in adjacency[node]:
+            indegree[nxt] -= 1
+    return out
+
+
+def _solve_beam_sequence(
+    units: list[AssemblyNode],
+    ctx,
+    active_subset: Optional[set[int]] = None,
+    beam_width: int = 4,
+    max_checks: int = 6000,
+    fixed_obstacles: Optional[set[int]] = None,
+    min_parts_per_step: int = 3,
+    max_parts_per_step: int = 8,
+    tolerance_mm: float = 2.0,
+    sequence_constraints: Optional[list[SequenceConstraint]] = None,
+    category_profile: str = "generic",
+    fastener_order: str = "after_host",
+    role_overrides: Optional[dict[str, str]] = None,
+    anchor_unit_id: Optional[str] = None,
+    anchor_instance_path: Optional[str] = None,
+    anchor_part_no: Optional[str] = None,
+    start_step_num: int = 1,
+    step_source: Literal["auto", "manual"] = "auto",
+    settings: Optional[ProjectSettings] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+):
+    """Bounded hybrid beam search over disassembly states.
+
+    Candidate moves are checked with the existing 26-direction collision functions,
+    pruned to the best four partial states, and capped by max_checks.
+    """
+    beam_width = max(1, min(int(beam_width), 4))
+    max_checks = max(1, int(max_checks))
+    (
+        mesh_cache,
+        intersector_cache,
+        boxes,
+        centers,
+        geom,
+        adj,
+        enclosed_by,
+        encloses,
+        pts_list,
+        unit_leaf_records,
+        principal_axes,
+    ) = ctx
+    n = len(units)
+    remaining = set(range(n)) if active_subset is None else set(active_subset)
+    fixed = set() if fixed_obstacles is None else set(fixed_obstacles)
+    if not remaining:
+        return []
+
+    all_pool = remaining | fixed
+    anchor_idx = _select_base_anchor(
+        geom,
+        adj,
+        all_pool,
+        units=units,
+        anchor_unit_id=anchor_unit_id,
+        anchor_instance_path=anchor_instance_path,
+        anchor_part_no=anchor_part_no,
+    )
+    tiers, confs = _classify_all_units(
+        geom,
+        adj,
+        encloses,
+        enclosed_by,
+        tolerance_mm,
+        anchor_idx,
+        units=units,
+        role_overrides=role_overrides,
+    )
+    holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, tolerance_mm)
+    grouped_units = _apply_sequence_constraints(units, holders, holds, sequence_constraints or [])
+    for cluster in cluster_tightly_coupled_units(units, adj, geom, tolerance_mm):
+        if len(cluster) > 1:
+            grouped_units.append(cluster)
+
+    fastener_ids: set[str] = set()
+    for joint in (settings.joints if settings is not None else []) or []:
+        fastener_ids.add(joint.fastener_unit_id)
+        fastener_ids.update(getattr(joint, "fastener_unit_ids", []) or [])
+    fastener_indexes = {i for i, u in enumerate(units) if u.id in fastener_ids}
+
+    beam: list[tuple[set[int], set[int], list[tuple[int, np.ndarray, bool]], float]] = [
+        (set(remaining), set(fixed), [], 0.0)
+    ]
+    checks = 0
+
+    while beam and beam[0][0]:
+        if cancel_check and cancel_check():
+            raise RuntimeError("Beam search cancelled by user.")
+        next_states: list[tuple[set[int], set[int], list[tuple[int, np.ndarray, bool]], float]] = []
+        for rem, placed, disassembly_order, cost in beam:
+            held_count = {u: len(holds[u] & rem) for u in rem}
+            eligible = [u for u in rem if held_count.get(u, 0) == 0]
+            eligible = [u for u in eligible if u not in fastener_indexes]
+            if not eligible:
+                eligible = [u for u in rem if u not in fastener_indexes] or list(rem)
+            obstacles = rem | placed
+            candidates = sorted(
+                eligible,
+                key=lambda u: (
+                    -tiers[u],
+                    not _is_removal_supported(u, obstacles, adj, anchor_idx),
+                    -round(geom.units[u].u_mid, 2),
+                    units[u].instance_path or units[u].id,
+                ),
+            )[: max(4, max_parts_per_step)]
+
+            for u in candidates:
+                if checks >= max_checks:
+                    break
+                checks += 1
+                rem_dir, is_free, blockers = _find_collision_free_dir(
+                    u,
+                    obstacles,
+                    pts_list,
+                    unit_leaf_records,
+                    centers,
+                    geom.model_center,
+                    geom.model_diag,
+                    geom.up_vec,
+                    tolerance_mm,
+                    mesh_cache,
+                    intersector_cache,
+                    principal_ax=principal_axes[u],
+                    unit_boxes=boxes,
+                    include_diagonals=True,
+                )
+
+                # Reverse-disassembly tool check: a fastener must remain removable
+                # when the unit that is currently on the fixture would block its cone.
+                tool_blocked = False
+                if u in fastener_indexes:
+                    for joint in (settings.joints if settings is not None else []) or []:
+                        ids = {joint.fastener_unit_id, *list(getattr(joint, "fastener_unit_ids", []) or [])}
+                        if units[u].id not in ids:
+                            continue
+                        cone_dir = joint.tool_access_dir
+                        if cone_dir:
+                            d = np.asarray(cone_dir, dtype=np.float64)
+                            dn = float(np.linalg.norm(d))
+                            if dn > 1e-8:
+                                blockers_reverse = _find_blocking_obstacles_for_dir(
+                                    u,
+                                    d / dn,
+                                    rem,
+                                    pts_list,
+                                    unit_leaf_records,
+                                    boxes,
+                                    geom.model_diag,
+                                    tolerance_mm,
+                                    mesh_cache,
+                                    intersector_cache,
+                                    stop_after=1,
+                                )
+                                tool_blocked = bool(blockers_reverse)
+                if tool_blocked:
+                    continue
+
+                new_rem = set(rem)
+                new_rem.remove(u)
+                new_placed = set(placed)
+                new_placed.add(u)
+                new_order = list(disassembly_order) + [(u, rem_dir, bool(is_free))]
+                travel = 0.0 if is_free else float(blockers) / max(1.0, float(n))
+                support_penalty = 0.0 if _is_removal_supported(u, obstacles, adj, anchor_idx) else 0.5
+                tier_delta = abs(float(tiers[u] - (max((tiers[x] for x in new_rem), default=tiers[u]))))
+                features = {
+                    "reorient": travel,
+                    "travel": travel,
+                    "top_down": 0.0,
+                    "unheld": support_penalty,
+                    "exposure": float(blockers) / max(1.0, float(n)),
+                    "fastener_bias": 0.0,
+                    "same_pattern_group": 0.0,
+                    "tool_clearance_margin": 0.0,
+                    "role_tier_delta": tier_delta,
+                }
+                new_cost = cost + score_candidate(features)
+                next_states.append((new_rem, new_placed, new_order, new_cost))
+
+            if checks >= max_checks:
+                break
+
+        if not next_states:
+            break
+        next_states.sort(key=lambda s: (s[3], len(s[0]), tuple(units[u].id for u, _, _ in s[2])))
+        beam = next_states[:beam_width]
+        if progress_cb:
+            pct = 15.0 + 80.0 * (1.0 - len(beam[0][0]) / max(1, n))
+            progress_cb(pct, f"Beam clearance depth {n - len(beam[0][0])}/{n}")
+
+    if not beam:
+        return []
+    best = min(beam, key=lambda s: (s[3], len(s[0])))
+    if best[0]:
+        return _solve_disassembly_sequence(
+            units,
+            ctx,
+            active_subset=best[0],
+            fixed_obstacles=fixed | best[1],
+            min_parts_per_step=min_parts_per_step,
+            max_parts_per_step=max_parts_per_step,
+            tolerance_mm=tolerance_mm,
+            sequence_constraints=sequence_constraints,
+            category_profile=category_profile,
+            fastener_order=fastener_order,
+            role_overrides=role_overrides,
+            anchor_unit_id=anchor_unit_id,
+            anchor_instance_path=anchor_instance_path,
+            anchor_part_no=anchor_part_no,
+            start_step_num=start_step_num,
+            step_source=step_source,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+    assembly_order = list(reversed(best[2]))
+    grouped_units = _apply_sequence_constraints(units, holders, holds, sequence_constraints or [])
+    return _materialize_steps_from_order(
+        assembly_order,
+        units,
+        ctx,
+        tiers,
+        confs,
+        fixed,
+        min_parts_per_step,
+        max_parts_per_step,
+        tolerance_mm,
+        grouped_units,
+        start_step_num,
+        step_source,
+    )
+
+
 def _solve_disassembly_sequence(
     units: list[AssemblyNode],
     ctx,
@@ -3119,6 +3672,9 @@ def _solve_disassembly_sequence(
     category_profile: str = "generic",
     fastener_order: str = "after_host",
     role_overrides: Optional[dict[str, str]] = None,
+    anchor_unit_id: Optional[str] = None,
+    anchor_instance_path: Optional[str] = None,
+    anchor_part_no: Optional[str] = None,
     start_step_num: int = 1,
     step_source: Literal["auto", "manual"] = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -3153,7 +3709,13 @@ def _solve_disassembly_sequence(
         return []
 
     all_pool = active | fixed
-    anchor_idx = _select_base_anchor(geom, adj, all_pool)
+    anchor_idx = _select_base_anchor(
+        geom, adj, all_pool,
+        units=units,
+        anchor_unit_id=anchor_unit_id,
+        anchor_instance_path=anchor_instance_path,
+        anchor_part_no=anchor_part_no,
+    )
     tiers, confs = _classify_all_units(
         geom, adj, encloses, enclosed_by, tolerance_mm, anchor_idx,
         units=units,
@@ -3161,6 +3723,9 @@ def _solve_disassembly_sequence(
     )
     holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, tolerance_mm)
     grouped_units = _apply_sequence_constraints(units, holders, holds, sequence_constraints or [])
+    for cluster in cluster_tightly_coupled_units(units, adj, geom, tolerance_mm):
+        if len(cluster) > 1:
+            grouped_units.append(cluster)
     for members in grouped_units:
         if members & active and members & fixed:
             raise ValueError(
@@ -3474,6 +4039,7 @@ def _get_cached_solver_context(
     glb_files: dict[str, str],
     eff_tol: float,
     eff_up: str,
+    build_axis: Optional[list[float]] = None,
 ):
     bbox_sig = tuple(
         (
@@ -3483,7 +4049,8 @@ def _get_cached_solver_context(
         )
         for u in units[:48]
     )
-    key = (str(cache_dir), file_hash, eff_up, round(eff_tol, 4), tuple(u.id for u in units), bbox_sig)
+    b_sig = tuple(round(float(x), 4) for x in build_axis) if build_axis else None
+    key = (str(cache_dir), file_hash, eff_up, b_sig, round(eff_tol, 4), tuple(u.id for u in units), bbox_sig)
     with _SOLVER_CACHE_LOCK:
         hit = _SOLVER_CTX_CACHE.get(key)
         if hit is not None:
@@ -3495,7 +4062,7 @@ def _get_cached_solver_context(
         file_hash,
         glb_files,
         eff_tol,
-        _up_vector(eff_up),
+        _up_vector(eff_up, build_axis),
         cache_cg=True,
     )
     with _SOLVER_CACHE_LOCK:
@@ -3520,6 +4087,90 @@ def _resolve_units_for_steps(tree: AssemblyNode, steps: list[AssemblyStep], supp
     return top_units, False
 
 
+def _sequence_coverage(
+    units: list[AssemblyNode],
+    steps: list[AssemblyStep],
+) -> tuple[list[str], list[str], list[str], list[dict]]:
+    active_ids = {unit.id for unit in units}
+    leaf_to_unit = {
+        leaf.id: unit.id
+        for unit in units
+        for leaf in _collect_leaves(unit)
+    }
+    counts: dict[str, int] = {}
+    unresolved_rows: list[tuple[str, str, int]] = []
+    for step_index, step in enumerate(steps, start=1):
+        for part in step.parts:
+            if part.unit_id in active_ids:
+                targets = {part.unit_id}
+            else:
+                targets = {leaf_to_unit[lid] for lid in part.leaf_ids if lid in leaf_to_unit}
+            if not targets:
+                unresolved_rows.append((part.unit_id, part.part_no, step.step_number or step_index))
+                continue
+            for unit_id in targets:
+                counts[unit_id] = counts.get(unit_id, 0) + 1
+
+    omitted = sorted(active_ids - set(counts))
+    duplicates = sorted(unit_id for unit_id, count in counts.items() if count > 1)
+    unresolved = sorted({unit_id for unit_id, _part_no, _step_no in unresolved_rows})
+    diagnostics: list[dict] = []
+    for unit_id in omitted:
+        unit = next(unit for unit in units if unit.id == unit_id)
+        diagnostics.append({
+            "severity": "error",
+            "step_number": 1,
+            "unit_id": unit_id,
+            "part_no": unit.part_no,
+            "issue_id": f"coverage:omitted:{unit_id}",
+            "kind": "coverage",
+            "confidence": "confirmed",
+            "knock_on_count": 0,
+            "instance_count": 1,
+            "blocked_by": [],
+            "blocked_by_ids": [],
+            "message": f"{unit.part_no} is omitted from the sequence.",
+            "suggestion": "Add the missing unit to a step or mark it suppressed.",
+            "can_accept_manual": False,
+        })
+    for unit_id in duplicates:
+        unit = next(unit for unit in units if unit.id == unit_id)
+        diagnostics.append({
+            "severity": "error",
+            "step_number": 1,
+            "unit_id": unit_id,
+            "part_no": unit.part_no,
+            "issue_id": f"coverage:duplicate:{unit_id}",
+            "kind": "coverage",
+            "confidence": "confirmed",
+            "knock_on_count": 0,
+            "instance_count": 1,
+            "blocked_by": [],
+            "blocked_by_ids": [],
+            "message": f"{unit.part_no} appears more than once in the sequence.",
+            "suggestion": "Keep each active assembly unit in exactly one step.",
+            "can_accept_manual": False,
+        })
+    for unit_id, part_no, step_no in unresolved_rows:
+        diagnostics.append({
+            "severity": "error",
+            "step_number": step_no,
+            "unit_id": unit_id,
+            "part_no": part_no,
+            "issue_id": f"coverage:unresolved:{step_no}:{part_no}:{unit_id}",
+            "kind": "coverage",
+            "confidence": "confirmed",
+            "knock_on_count": 0,
+            "instance_count": 1,
+            "blocked_by": [],
+            "blocked_by_ids": [],
+            "message": f"{part_no} references an unresolved assembly unit ({unit_id}).",
+            "suggestion": "Refresh the sequence reference or remove the invalid part entry.",
+            "can_accept_manual": False,
+        })
+    return omitted, duplicates, unresolved, diagnostics
+
+
 def validate_manual_sequence(
     tree: AssemblyNode,
     cache_dir: Path,
@@ -3537,21 +4188,40 @@ def validate_manual_sequence(
     """
     suppressed = set(settings.suppressed_leaf_ids) if settings else set()
     units, _ = _resolve_units_for_steps(tree, steps, suppressed)
+    omitted_unit_ids, duplicate_unit_ids, unresolved_unit_ids, coverage_diagnostics = _sequence_coverage(
+        units, steps
+    )
+    validation_notices: list[str] = []
+    if (
+        settings is not None
+        and settings.solver_rule_version < 3
+        and not settings.joints
+    ):
+        validation_notices.append(
+            "This legacy project skips joint and tool-access checks. Upgrade the validation rules to v3; no joints will be guessed by name."
+        )
     if not units or not steps:
         return {
             "steps": [s.model_dump() for s in steps],
             "support_warnings": [],
             "interlock_warnings": [],
             "reachable_next_unit_ids": [],
-            "diagnostics": [],
-            "raw_warnings_count": 0,
+            "diagnostics": coverage_diagnostics,
+            "raw_warnings_count": len(coverage_diagnostics),
             "accepted_manual_count": 0,
-            "unresolved_count": 0,
+            "unresolved_count": len(coverage_diagnostics),
+            "omitted_unit_ids": omitted_unit_ids,
+            "duplicate_unit_ids": duplicate_unit_ids,
+            "unresolved_unit_ids": unresolved_unit_ids,
+            "validation_notices": validation_notices,
         }
 
     eff_tol = float(settings.tolerance_mm) if settings else 2.0
     eff_up = up_axis or (settings.up_axis if settings else "+Y")
-    units_ordered, ctx = _get_cached_solver_context(units, cache_dir, file_hash, glb_files, eff_tol, eff_up)
+    units_ordered, ctx = _get_cached_solver_context(
+        units, cache_dir, file_hash, glb_files, eff_tol, eff_up,
+        build_axis=(settings.build_axis if settings else None),
+    )
     mesh_cache, intersector_cache, boxes, _c, geom, adj, enclosed_by, encloses, pts_list, unit_leaf_records, _pax = ctx
 
     idx_by_unit_id = {u.id: i for i, u in enumerate(units_ordered)}
@@ -3560,10 +4230,16 @@ def validate_manual_sequence(
         for l in _collect_leaves(u):
             idx_by_leaf[l.id] = i
 
-    anchor_idx = _select_base_anchor(geom, adj, set(range(len(units_ordered))))
+    anchor_idx = _select_base_anchor(
+        geom, adj, set(range(len(units_ordered))),
+        units=units_ordered,
+        anchor_unit_id=(settings.anchor_unit_id if settings else None),
+        anchor_instance_path=(settings.anchor_instance_path if settings else None),
+        anchor_part_no=(settings.anchor_part_no if settings else None),
+    )
     tiers, _ = _classify_all_units(
         geom, adj, encloses, enclosed_by, eff_tol, anchor_idx,
-        units=units,
+        units=units_ordered,
         role_overrides=(settings.role_overrides if settings else None),
     )
     heuristic_holders: list[set[int]] = [set() for _ in range(len(units_ordered))]
@@ -3591,7 +4267,7 @@ def validate_manual_sequence(
     loose_frame_units: set[int] = set()
     support_warnings: list[str] = []
     interlock_warnings: list[str] = []
-    raw_diags: list[dict] = []
+    raw_diags: list[dict] = list(coverage_diagnostics)
     for c_note in constraint_notes:
         raw_diags.append({
             "severity": "info",
@@ -3835,6 +4511,7 @@ def validate_manual_sequence(
                             "unit_id": sp.unit_id,
                             "part_no": sp.part_no,
                             "kind": "joint",
+                            "confidence": "confirmed" if jnt.confirmed else "guessed",
                             "blocked_by": [jnt.host_part_no],
                             "blocked_by_ids": [jnt.host_unit_id],
                             "message": f"{st.title or f'Step {st_num}'}: fastener {sp.part_no} scheduled before host {jnt.host_part_no}.",
@@ -3869,6 +4546,7 @@ def validate_manual_sequence(
                                     "unit_id": sp.unit_id,
                                     "part_no": sp.part_no,
                                     "kind": "access",
+                                    "confidence": "confirmed" if jnt.confirmed else "guessed",
                                     "blocked_by": tb_names,
                                     "blocked_by_ids": tb_ids,
                                     "message": f"{st.title or f'Step {st_num}'}: driver cone for {sp.part_no} obstructed by {', '.join(tb_names)}.",
@@ -3969,6 +4647,19 @@ def validate_manual_sequence(
     tier_by_unit_id = {units_ordered[i].id: int(tiers[i]) for i in range(len(units_ordered))}
     effort = _compute_effort_metrics(updated_steps, grouped_diags, tier_by_unit_id=tier_by_unit_id)
     joints_confirmed = sum(1 for j in joints if j.confirmed)
+    fasteners, fastener_hosts = _identify_fastener_hosts(units_ordered, geom, adj)
+    precedence_dag = build_precedence_dag(
+        units_ordered,
+        holders,
+        holds,
+        fastener_hosts,
+        fasteners,
+        all_constraints,
+    )
+    precedence_dag["linearized_order"] = topological_linearize_dag(
+        precedence_dag,
+        units_ordered,
+    )
 
     return {
         "steps": updated_steps,
@@ -3979,6 +4670,10 @@ def validate_manual_sequence(
         "raw_warnings_count": len(raw_diags),
         "accepted_manual_count": accepted_manual_count,
         "unresolved_count": unresolved_count,
+        "omitted_unit_ids": omitted_unit_ids,
+        "duplicate_unit_ids": duplicate_unit_ids,
+        "unresolved_unit_ids": unresolved_unit_ids,
+        "validation_notices": validation_notices,
         "joints": [j.model_dump() for j in joints],
         "joints_confirmed_count": joints_confirmed,
         "joints_total_count": len(joints),
@@ -3987,6 +4682,7 @@ def validate_manual_sequence(
         "forced_precedence": _bg_forced,
         "deadlock_sccs": _bg_sccs,
         "blocking_6dir": _bg_blocking,
+        "precedence_dag": precedence_dag,
     }
 
 
@@ -4000,6 +4696,7 @@ def diagnose_and_fix_sequence(
     up_axis: Optional[UpAxisChoice] = None,
     include_two_segment: bool = True,
     cancel_check: Optional[Callable[[], bool]] = None,
+    simulation_report: Optional[object] = None,
 ) -> dict:
     """
     6-rung escalation auto-fixer across unlocked steps:
@@ -4030,7 +4727,10 @@ def diagnose_and_fix_sequence(
 
     eff_tol = float(settings.tolerance_mm) if settings else 2.0
     eff_up = up_axis or (settings.up_axis if settings else "+Y")
-    units_ordered, ctx = _get_cached_solver_context(units, cache_dir, file_hash, glb_files, eff_tol, eff_up)
+    units_ordered, ctx = _get_cached_solver_context(
+        units, cache_dir, file_hash, glb_files, eff_tol, eff_up,
+        build_axis=(settings.build_axis if settings else None),
+    )
     mesh_cache, intersector_cache, boxes, centers, geom, adj, enclosed_by, encloses, pts_list, unit_leaf_records, principal_axes = ctx
 
     idx_by_unit_id = {u.id: i for i, u in enumerate(units_ordered)}
@@ -4047,8 +4747,18 @@ def diagnose_and_fix_sequence(
                 return idx_by_leaf[lid]
         return None
 
-    anchor_idx = _select_base_anchor(geom, adj, set(range(len(units_ordered))))
-    tiers, _ = _classify_all_units(geom, adj, encloses, enclosed_by, eff_tol, anchor_idx)
+    anchor_idx = _select_base_anchor(
+        geom, adj, set(range(len(units_ordered))),
+        units=units_ordered,
+        anchor_unit_id=(settings.anchor_unit_id if settings else None),
+        anchor_instance_path=(settings.anchor_instance_path if settings else None),
+        anchor_part_no=(settings.anchor_part_no if settings else None),
+    )
+    tiers, _ = _classify_all_units(
+        geom, adj, encloses, enclosed_by, eff_tol, anchor_idx,
+        units=units_ordered,
+        role_overrides=(settings.role_overrides if settings else None),
+    )
     holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, eff_tol)
     grouped_units: list[set[int]] = []
     all_constraints = list(getattr(settings, "sequence_constraints", []) or []) + list(
@@ -4062,9 +4772,10 @@ def diagnose_and_fix_sequence(
     grouped_members = {m for g in grouped_units for m in g}
 
     work_steps = [st.model_copy(deep=True) for st in steps]
+    visited_hashes = {_sequence_signature(work_steps)}
+    repair_iterations = 0
     fixed_directions = 0
     reordered_parts = 0
-
     rung2_moved = 0
     rung2_skips: list[str] = []
     rung3_deferred = 0
@@ -4072,6 +4783,174 @@ def diagnose_and_fix_sequence(
     rung4_resolved = 0
     rung4_skips: list[str] = []
     rung5_proposed = 0
+    iteration_cap_hit = False
+    blocked_locked_steps: set[str] = set()
+    locked_step_snapshot = [
+        json.dumps(st.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        for st in steps
+        if st.locked
+    ]
+
+    cur_repair_report = simulation_report
+    def _commit_simulated_repair(candidate: list[AssemblyStep], rung: str) -> bool:
+        nonlocal cur_repair_report, iteration_cap_hit
+        if repair_iterations >= MAX_REPAIR_ITERS:
+            iteration_cap_hit = True
+            rung3_skips.append(f"{rung}: repair iteration limit reached")
+            return False
+        candidate_sig = _sequence_signature(candidate)
+        if candidate_sig in visited_hashes:
+            rung3_skips.append(f"{rung}: oscillation guard rejected repeated sequence")
+            return False
+        try:
+            from .simulator import compute_step_state_hash, simulate_sequence
+            effective_settings = settings or ProjectSettings()
+            candidate_locked_snapshot = [
+                json.dumps(st.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+                for st in candidate
+                if st.locked
+            ]
+            if candidate_locked_snapshot != locked_step_snapshot:
+                locked_titles = [
+                    st.title or f"Step {st.step_number}"
+                    for st in candidate
+                    if st.locked
+                ]
+                blocked_locked_steps.update(locked_titles)
+                rung3_skips.append(
+                    f"{rung}: locked step {', '.join(locked_titles[:2]) or '(unnamed)'} prevents repair"
+                )
+                return False
+
+            expected_current_hash = compute_step_state_hash(tree, work_steps, effective_settings)
+            if (
+                cur_repair_report is None
+                or getattr(cur_repair_report, "step_state_hash", None) != expected_current_hash
+            ):
+                cur_repair_report = simulate_sequence(
+                    tree,
+                    cache_dir,
+                    file_hash,
+                    glb_files,
+                    work_steps,
+                    settings=effective_settings,
+                    state_source="live_request",
+                )
+                if cur_repair_report.step_state_hash != expected_current_hash:
+                    rung3_skips.append(f"{rung}: current-state simulation hash did not match; repair rejected")
+                    return False
+
+            new_report = simulate_sequence(
+                tree,
+                cache_dir,
+                file_hash,
+                glb_files,
+                candidate,
+                settings=effective_settings,
+                state_source="live_request",
+            )
+            expected_candidate_hash = compute_step_state_hash(tree, candidate, effective_settings)
+            if new_report.step_state_hash != expected_candidate_hash:
+                rung3_skips.append(f"{rung}: candidate simulation hash did not match; repair rejected")
+                return False
+            old_validation = validate_manual_sequence(
+                tree, cache_dir, file_hash, glb_files, work_steps, settings=effective_settings, up_axis=eff_up
+            )
+            new_validation = validate_manual_sequence(
+                tree, cache_dir, file_hash, glb_files, candidate, settings=effective_settings, up_axis=eff_up
+            )
+        except Exception as exc:
+            rung3_skips.append(f"{rung}: re-simulation or validation failed; repair rejected: {exc}")
+            return False
+        old_red = int(getattr(cur_repair_report, "red_count", 0))
+        old_amber = int(getattr(cur_repair_report, "amber_count", 0))
+        new_red = int(getattr(new_report, "red_count", 0))
+        new_amber = int(getattr(new_report, "amber_count", 0))
+        old_unresolved = int(old_validation.get("unresolved_count", 0))
+        new_unresolved = int(new_validation.get("unresolved_count", 0))
+        if not _repair_quality_is_acceptable(
+            old_red,
+            old_amber,
+            old_unresolved,
+            new_red,
+            new_amber,
+            new_unresolved,
+        ):
+            rung3_skips.append(
+                f"{rung}: regression rollback red {old_red}->{new_red}, "
+                f"amber {old_amber}->{new_amber}, unresolved {old_unresolved}->{new_unresolved}"
+            )
+            return False
+        cur_repair_report = new_report
+        visited_hashes.add(candidate_sig)
+        return True
+
+    # Route obvious process failures before entering the generic rung ladder.
+    if cur_repair_report is not None:
+        for step_report in getattr(cur_repair_report, "steps", []) or []:
+            if repair_iterations >= MAX_REPAIR_ITERS:
+                iteration_cap_hit = True
+                rung3_skips.append(f"Repair iteration limit ({MAX_REPAIR_ITERS}) reached; remaining candidates were not attempted.")
+                break
+            for pr in getattr(step_report, "parts", []) or []:
+                if getattr(pr, "verdict", "green") not in {"red", "amber"}:
+                    continue
+                ui = getattr(pr, "unit_id", "")
+                if getattr(pr, "fastener_after_host_ok", True) is False or getattr(pr, "tool_access_ok", True) is False:
+                    source_i = next(
+                        (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
+                        None,
+                    )
+                    host_ids = list(getattr(pr, "tool_cone_blockers", []) or [])
+                    if source_i is not None:
+                        repaired = [st.model_copy(deep=True) for st in work_steps]
+                        repaired_source = next((st for st in repaired if any(sp.unit_id == ui for sp in st.parts)), None)
+                        repaired_part = next((sp for sp in repaired_source.parts if sp.unit_id == ui), None) if repaired_source else None
+                        target_i = source_i
+                        for host_id in host_ids:
+                            host_i = next((s_i for s_i, st in enumerate(repaired) if any(sp.unit_id == host_id for sp in st.parts)), None)
+                            if host_i is not None:
+                                target_i = max(target_i, host_i + 1)
+                        if repaired_source is not None and repaired_part is not None and target_i != source_i:
+                            repaired_source.parts.remove(repaired_part)
+                            target_i = min(len(repaired) - 1, target_i)
+                            repaired[target_i].parts.insert(0, repaired_part)
+                            if _commit_simulated_repair(repaired, "Rung 2/3 fastener/tool repair"):
+                                work_steps = repaired
+                                repair_iterations += 1
+                                rung2_moved += 1
+                if getattr(pr, "supported", True) is False:
+                    placed_hosts = {
+                        sp.unit_id
+                        for si, st in enumerate(work_steps)
+                        for sp in st.parts
+                        if si <= int(getattr(step_report, "step_number", 1)) - 1
+                    }
+                    source_i = next(
+                        (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
+                        None,
+                    )
+                    if source_i is not None:
+                        candidate = work_steps[source_i].parts
+                        part_obj = next((sp for sp in candidate if sp.unit_id == ui), None)
+                        if part_obj is not None:
+                            repaired = [st.model_copy(deep=True) for st in work_steps]
+                            repaired_source = next((st for st in repaired if any(sp.unit_id == ui for sp in st.parts)), None)
+                            if repaired_source is not None:
+                                repaired_part = next(sp for sp in repaired_source.parts if sp.unit_id == ui)
+                                repaired_source.parts.remove(repaired_part)
+                                target = min(len(repaired) - 1, source_i + 1)
+                                repaired[target].parts.insert(0, repaired_part)
+                                if _commit_simulated_repair(repaired, "Rung 2 floating-part move"):
+                                    work_steps = repaired
+                                    repair_iterations += 1
+                                    rung2_moved += 1
+                if getattr(pr, "local_interference_mm", 0.0) > eff_tol:
+                    rung3_skips.append(
+                        f"{getattr(pr, 'part_no', ui)}: True physical interlock — group as subassembly or accept manual fit"
+                    )
+
+    safe_steps_before_generic = [st.model_copy(deep=True) for st in work_steps]
 
     def _step_index_map(cur_steps: list[AssemblyStep]) -> dict[int, int]:
         m: dict[int, int] = {}
@@ -4767,6 +5646,100 @@ def diagnose_and_fix_sequence(
     val = validate_manual_sequence(
         tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
     )
+    if _sequence_signature(work_steps) != _sequence_signature(safe_steps_before_generic):
+        if repair_iterations >= MAX_REPAIR_ITERS:
+            iteration_cap_hit = True
+            rung3_skips.append(
+                f"Repair iteration limit ({MAX_REPAIR_ITERS}) reached; final candidate was not committed."
+            )
+            work_steps = safe_steps_before_generic
+            val = validate_manual_sequence(
+                tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
+            )
+        else:
+            try:
+                from .simulator import compute_step_state_hash, simulate_sequence
+
+                effective_settings = settings or ProjectSettings()
+                candidate_locked_snapshot = [
+                    json.dumps(st.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+                    for st in work_steps
+                    if st.locked
+                ]
+                if candidate_locked_snapshot != locked_step_snapshot:
+                    locked_titles = [
+                        st.title or f"Step {st.step_number}"
+                        for st in work_steps
+                        if st.locked
+                    ]
+                    blocked_locked_steps.update(locked_titles)
+                    rung3_skips.append(
+                        f"Final repair blocked because locked step {', '.join(locked_titles[:2]) or '(unnamed)'} changed."
+                    )
+                    work_steps = safe_steps_before_generic
+                    val = validate_manual_sequence(
+                        tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
+                    )
+                else:
+                    baseline_hash = compute_step_state_hash(tree, safe_steps_before_generic, effective_settings)
+                    baseline_report = cur_repair_report
+                    if baseline_report is None or baseline_report.step_state_hash != baseline_hash:
+                        baseline_report = simulate_sequence(
+                            tree,
+                            cache_dir,
+                            file_hash,
+                            glb_files,
+                            safe_steps_before_generic,
+                            settings=effective_settings,
+                            state_source="live_request",
+                        )
+                    candidate_report = simulate_sequence(
+                        tree,
+                        cache_dir,
+                        file_hash,
+                        glb_files,
+                        work_steps,
+                        settings=effective_settings,
+                        state_source="live_request",
+                    )
+                    baseline_validation = validate_manual_sequence(
+                        tree,
+                        cache_dir,
+                        file_hash,
+                        glb_files,
+                        safe_steps_before_generic,
+                        settings=effective_settings,
+                        up_axis=eff_up,
+                    )
+                    if (
+                        baseline_report.step_state_hash != baseline_hash
+                        or candidate_report.step_state_hash
+                        != compute_step_state_hash(tree, work_steps, effective_settings)
+                        or not _repair_quality_is_acceptable(
+                            int(baseline_report.red_count),
+                            int(baseline_report.amber_count),
+                            int(baseline_validation.get("unresolved_count", 0)),
+                            int(candidate_report.red_count),
+                            int(candidate_report.amber_count),
+                            int(val.get("unresolved_count", 0)),
+                        )
+                    ):
+                        rung3_skips.append(
+                            "Final repair rolled back after simulation: Red, Amber, or unresolved root issues did not meet the safe-improvement rule."
+                        )
+                        work_steps = safe_steps_before_generic
+                        val = validate_manual_sequence(
+                            tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
+                        )
+                    else:
+                        cur_repair_report = candidate_report
+                        repair_iterations += 1
+            except Exception as exc:
+                rung3_skips.append(f"Final repair rolled back because simulation could not verify it: {exc}")
+                work_steps = safe_steps_before_generic
+                val = validate_manual_sequence(
+                    tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
+                )
 
     # Rung 6: Build transparent escalation summary covering every rung that ran
     rung_summary: list[str] = [
@@ -4791,6 +5764,16 @@ def diagnose_and_fix_sequence(
         rung_summary.append(
             f"Rung 6 (Review needed): {rem_unres} unresolved root issue(s) remain — inspect in 3D, edit order, or click Accept Manual."
         )
+    if iteration_cap_hit:
+        rung_summary.append(
+            f"Auto-Fix stopped at the {MAX_REPAIR_ITERS}-repair verification cap; remaining candidates need review."
+        )
+    if blocked_locked_steps:
+        rung_summary.append(
+            f"Repairs blocked by locked step(s): {', '.join(sorted(blocked_locked_steps))}."
+        )
+    if rung3_skips:
+        rung_summary.append("Review: " + "; ".join(dict.fromkeys(rung3_skips[:3])))
 
     return {
         "steps": val["steps"],
@@ -4803,6 +5786,9 @@ def diagnose_and_fix_sequence(
         "raw_warnings_count": val["raw_warnings_count"],
         "accepted_manual_count": val["accepted_manual_count"],
         "unresolved_count": val["unresolved_count"],
+        "repair_iterations": repair_iterations,
+        "iteration_cap_hit": iteration_cap_hit,
+        "blocked_locked_steps": sorted(blocked_locked_steps),
         "rung_summary": rung_summary,
         "joints": val.get("joints", []),
         "joints_confirmed_count": val.get("joints_confirmed_count", 0),
@@ -5004,7 +5990,10 @@ def generate_auto_recorded_sequence(
                 expanded_units.append(u)
         units = expanded_units
 
-    units, ctx = _get_cached_solver_context(units, cache_dir, file_hash, glb_files, eff_tol, eff_up)
+    units, ctx = _get_cached_solver_context(
+        units, cache_dir, file_hash, glb_files, eff_tol, eff_up,
+        build_axis=(settings.build_axis if settings else None),
+    )
 
     fixed_obstacles: set[int] = set()
     active_subset: set[int] = set()
@@ -5038,6 +6027,30 @@ def generate_auto_recorded_sequence(
     start_step_num = (len(prefix_steps) + 1) if mode == "selection" else (len(preserved_steps) + 1)
 
     def _run_one_strategy(strat_id: str, prog_cb=None) -> list[dict]:
+        if strat_id == "beam":
+            return _solve_beam_sequence(
+                units,
+                ctx,
+                active_subset=active_subset,
+                fixed_obstacles=fixed_obstacles,
+                beam_width=4,
+                max_checks=6000,
+                min_parts_per_step=eff_min,
+                max_parts_per_step=eff_max,
+                tolerance_mm=eff_tol,
+                sequence_constraints=eff_constraints,
+                category_profile=eff_profile,
+                fastener_order=eff_fastener_order,
+                role_overrides=(settings.role_overrides if settings is not None else None),
+                anchor_unit_id=(settings.anchor_unit_id if settings is not None else None),
+                anchor_instance_path=(settings.anchor_instance_path if settings is not None else None),
+                anchor_part_no=(settings.anchor_part_no if settings is not None else None),
+                start_step_num=start_step_num,
+                step_source="auto",
+                settings=settings,
+                progress_cb=prog_cb,
+                cancel_check=cancel_check,
+            )
         if strat_id == "outside_in":
             return _solve_disassembly_sequence(
                 units,
@@ -5051,6 +6064,9 @@ def generate_auto_recorded_sequence(
                 category_profile=eff_profile,
                 fastener_order=eff_fastener_order,
                 role_overrides=(settings.role_overrides if settings is not None else None),
+                anchor_unit_id=(settings.anchor_unit_id if settings is not None else None),
+                anchor_instance_path=(settings.anchor_instance_path if settings is not None else None),
+                anchor_part_no=(settings.anchor_part_no if settings is not None else None),
                 start_step_num=start_step_num,
                 step_source="auto",
                 progress_cb=prog_cb,
@@ -5077,7 +6093,7 @@ def generate_auto_recorded_sequence(
         )
 
     strategy_scores: list[dict] = []
-    candidate_strategies: list[str] = ["outside_in", "bottom_up", "exposure_peel", "line_sweep", "inside_out", "subassembly_first", "axial_stack"]
+    candidate_strategies: list[str] = ["beam", "outside_in", "bottom_up", "exposure_peel", "line_sweep", "inside_out", "subassembly_first", "axial_stack"]
     eval_settings = (settings.model_copy(update={"sequence_strategy": eff_strategy, "category_profile": eff_profile, "fastener_order": eff_fastener_order}) if settings is not None else None)
 
     if mode == "full" and eff_strategy == "auto" and active_subset:

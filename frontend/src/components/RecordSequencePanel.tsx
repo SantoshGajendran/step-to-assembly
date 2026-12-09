@@ -245,6 +245,10 @@ export const RecordSequencePanel: React.FC<{
   onWatchPlayback: () => void;
   onClearSequence: () => void;
   onHighlightIn3D: (node: AssemblyNode) => void;
+  locateUnitId?: string | null;
+  locatedLeafIds?: Set<string>;
+  onLocatePart?: (unitId: string) => void;
+  onFitSelected?: () => void;
 }> = ({
   rootTree,
   totalLeafCount,
@@ -472,6 +476,7 @@ export const RecordSequencePanel: React.FC<{
                 className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[10px] font-semibold text-[#0B2A4A]"
               >
                 <option value="auto">Strategy: Auto (Best)</option>
+                <option value="beam">Strategy: Beam Search</option>
                 <option value="bottom_up">Strategy: Bottom-Up</option>
                 <option value="inside_out">Strategy: Inside-Out</option>
                 <option value="outside_in">Strategy: Reverse Disassembly</option>

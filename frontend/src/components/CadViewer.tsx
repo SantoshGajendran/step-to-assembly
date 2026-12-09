@@ -38,7 +38,16 @@ export interface BuildPlaybackState {
   showArrows: boolean;
   showLabels: boolean;
   autoFrame: boolean;
+  colorByVerdict?: boolean;
+  simVerdictByUnitId?: Record<string, 'green' | 'amber' | 'red'>;
+  toolConeByUnitId?: Record<string, { start_offset: number[]; end_offset: number[]; length_mm: number }>;
 }
+
+const SIM_VERDICT_COLORS: Record<'green' | 'amber' | 'red', string> = {
+  green: '#16a34a',
+  amber: '#d97706',
+  red: '#dc2626',
+};
 
 function easeOutCubic(t: number): number {
   const u = Math.max(0, Math.min(1, t));
@@ -106,21 +115,25 @@ function PartMesh({
   asset,
   isHovered,
   isSelected,
+  isLocated,
   hideEdges,
   clipPlane,
   onHover,
   onSelect,
   onContextMenu,
+  onDoubleClick,
 }: {
   item: InstanceRenderItem;
   asset: MeshAsset;
   isHovered: boolean;
   isSelected: boolean;
+  isLocated: boolean;
   hideEdges?: boolean;
   clipPlane?: THREE.Plane | null;
   onHover: (id: string | null) => void;
-  onSelect: (id: string | null) => void;
+  onSelect: (id: string | null, altKey?: boolean) => void;
   onContextMenu?: (id: string, clientX: number, clientY: number) => void;
+  onDoubleClick?: () => void;
 }) {
   const { pos, quat, scale } = useMemo(() => {
     const p = new THREE.Vector3();
@@ -151,7 +164,11 @@ function PartMesh({
         }}
         onClick={(e: ThreeEvent<MouseEvent>) => {
           e.stopPropagation();
-          onSelect(item.node.id);
+          onSelect(item.node.id, e.altKey);
+        }}
+        onDoubleClick={(e: ThreeEvent<MouseEvent>) => {
+          e.stopPropagation();
+          onDoubleClick?.();
         }}
         onContextMenu={(e: ThreeEvent<MouseEvent>) => {
           e.stopPropagation();
@@ -173,6 +190,20 @@ function PartMesh({
           polygonOffsetUnits={1}
         />
       </mesh>
+      {isLocated && (
+        <mesh
+          geometry={asset.geometry}
+          scale={[1.018, 1.018, 1.018]}
+        >
+          <meshBasicMaterial
+            color="#0891B2"
+            side={THREE.BackSide}
+            depthTest={false}
+            transparent={true}
+            opacity={0.85}
+          />
+        </mesh>
+      )}
       {!hideEdges && (
         <lineSegments geometry={asset.edges}>
           <lineBasicMaterial
@@ -506,6 +537,12 @@ export const CadViewer: React.FC<{
   onGizmoChange?: (unitId: string, dir: [number, number, number], dist: number) => void;
   onGizmoCommit?: (unitId: string, dir: [number, number, number], dist: number) => void;
   onFitSelected?: () => void;
+  onDoubleClick?: () => void;
+  locateUnitId?: string | null;
+  locatedLeafIds?: Set<string>;
+  locateStepIdx?: number | null;
+  locateStepTitle?: string | null;
+  onGoToStep?: (idx: number) => void;
   onHideLeaf?: (id: string) => void;
   onIsolateLeaf?: (id: string) => void;
   onShowAllLeaves?: () => void;
@@ -540,6 +577,12 @@ export const CadViewer: React.FC<{
   onGizmoChange,
   onGizmoCommit,
   onFitSelected,
+  onDoubleClick,
+  locateUnitId,
+  locatedLeafIds,
+  locateStepIdx,
+  locateStepTitle,
+  onGoToStep,
   onHideLeaf,
   onIsolateLeaf,
   onShowAllLeaves,
@@ -724,7 +767,9 @@ export const CadViewer: React.FC<{
             if (offsetScale > 0.001) {
               m.premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
             }
-            outItems.push({ node, matrix: m, color: isMoving ? COLOR_NEW : COLOR_PREV, opacity: 1.0 });
+            const sv = playbackState.colorByVerdict ? playbackState.simVerdictByUnitId?.[sp.unit_id] : undefined;
+            const pColor = sv ? SIM_VERDICT_COLORS[sv] : (isMoving ? COLOR_NEW : COLOR_PREV);
+            outItems.push({ node, matrix: m, color: pColor, opacity: 1.0 });
           }
 
           if (isMoving) {
@@ -737,6 +782,18 @@ export const CadViewer: React.FC<{
                 start: [curPos.x, curPos.y, curPos.z],
                 end: [c.x, c.y, c.z],
                 dir: [d.x, d.y, d.z],
+              });
+            }
+            const tc = playbackState.toolConeByUnitId?.[sp.unit_id];
+            if (tc) {
+              const ts = new THREE.Vector3(...tc.start_offset).add(c);
+              const te = new THREE.Vector3(...tc.end_offset).add(c);
+              const td = te.clone().sub(ts).normalize();
+              arrowList.push({
+                id: `cone_${sp.unit_id}`,
+                start: [te.x, te.y, te.z],
+                end: [ts.x, ts.y, ts.z],
+                dir: [td.x, td.y, td.z],
               });
             }
             if (playbackState.showLabels) {
@@ -765,7 +822,9 @@ export const CadViewer: React.FC<{
               if (offsetScale > 0.001) {
                 m.premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
               }
-              outItems.push({ node, matrix: m, color: isMoving ? COLOR_NEW : COLOR_PREV, opacity: 1.0 });
+              const sv = playbackState.colorByVerdict ? playbackState.simVerdictByUnitId?.[sp.unit_id] : undefined;
+              const pColor = sv ? SIM_VERDICT_COLORS[sv] : (isMoving ? COLOR_NEW : COLOR_PREV);
+              outItems.push({ node, matrix: m, color: pColor, opacity: 1.0 });
             }
             if (isMoving) {
               const c = new THREE.Vector3(...sp.center);
@@ -1076,12 +1135,14 @@ export const CadViewer: React.FC<{
               asset={asset}
               isHovered={hoveredId === item.node.id}
               isSelected={selectedId === item.node.id}
+              isLocated={locatedLeafIds?.has(item.node.id) ?? false}
               hideEdges={!!(playbackState?.enabled && playbackState.isPlaying && item.color === COLOR_PREV)}
               clipPlane={clipPlane}
               onHover={onHover}
-              onSelect={(id) => {
+              onDoubleClick={onDoubleClick}
+              onSelect={(id, altKey) => {
                 setContextMenu(null);
-                if (recordState?.enabled && id && !boxRect) {
+                if (recordState?.enabled && id && !boxRect && !altKey) {
                   recordState.onRecordClick(id);
                 } else {
                   onSelect(id);
@@ -1340,6 +1401,19 @@ export const CadViewer: React.FC<{
         <div className="absolute bottom-3 left-3 px-3 py-1.5 bg-[#FBF3D5] border border-[#0B2A4A] rounded shadow-sm text-xs text-[#0B2A4A]">
           <span className="font-bold">{hoveredNode.part_no}</span>
           <span className="ml-2 text-slate-600">{hoveredNode.step_name}</span>
+        </div>
+      )}
+
+      {locateStepIdx != null && locateStepTitle && onGoToStep && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 rounded-full border border-[var(--color-locate)] bg-[#0891B2]/10 text-[var(--color-locate)] text-xs font-semibold shadow-sm ring-1 ring-[var(--color-locate)]/50">
+          <span>Located in {locateStepTitle}</span>
+          <button
+            onClick={() => onGoToStep(locateStepIdx)}
+            className="ml-2 px-2 py-0.5 rounded bg-white text-[var(--color-locate)] font-bold hover:bg-[var(--color-locate)] hover:text-white text-[10px] transition-colors"
+            title="Jump to that step"
+          >
+            Go to Step {locateStepIdx + 1}
+          </button>
         </div>
       )}
 

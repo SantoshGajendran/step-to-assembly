@@ -1129,6 +1129,71 @@ def test_radial_hub_fan_anchor_and_fasteners(tmp_path):
         assert order.index(f"fan_bolt_{k}") > hub_pos
 
 
+def test_track_a_anchor_build_axis_fit_tol_and_pattern_groups(tmp_path):
+    """Track A: anchor_unit_id binds root, fit_tolerance_mm defaults 0.3, build_axis works, and pattern bolts group."""
+    from app.models import ProjectSettings
+    from app.sequence_engine import _get_cached_solver_context, _select_base_anchor, _solve_forward_strategy
+
+    s = ProjectSettings(anchor_unit_id="ta_top", build_axis=[0.707, 0.707, 0.0])
+    assert s.fit_tolerance_mm == 0.3
+
+    base = _make_box_node("ta_base", "Base", [0, 0, 0], [100, 10, 100])
+    top = _make_box_node("ta_top", "Top_Hub", [20, 10, 20], [80, 30, 80])
+    # 5 identical bolts on ta_top -> spatial pattern macro-unit keeps them in one step
+    bolts = [
+        _make_box_node(f"ta_bolt_{k}", f"Bolt_{k}", [25 + k * 8, 30, 45], [27 + k * 8, 34, 47])
+        for k in range(5)
+    ]
+    tree = _make_root_tree("ta_root", [base, top, *bolts])
+    units, ctx = _get_cached_solver_context(tree.children, tmp_path, "ta1", {}, 2.0, "+Y", build_axis=s.build_axis)
+    anchor = _select_base_anchor(ctx[4], ctx[5], set(range(len(units))), units=units, anchor_unit_id="ta_top")
+    assert units[anchor].id == "ta_top"
+
+    raw = _solve_forward_strategy(
+        "bottom_up", units, ctx, tolerance_mm=2.0, max_parts_per_step=3, anchor_unit_id="ta_top"
+    )
+    order = [p["unit_id"] for st in raw for p in st["parts"]]
+    assert order[0] == "ta_top"
+    # All 5 bolts on ta_top are grouped in one step despite max_parts_per_step=3
+    bolt_steps = [st for st in raw if any(p["unit_id"].startswith("ta_bolt_") for p in st["parts"])]
+    assert len(bolt_steps) == 1
+    assert sum(1 for p in bolt_steps[0]["parts"] if p["unit_id"].startswith("ta_bolt_")) == 5
+
+
+def test_track_a_rev_b_anchor_and_outside_in_role_overrides(tmp_path):
+    """Confirmed anchor survives Rev B unit_id renumbering via instance_path/part_no, and outside_in honors role_overrides."""
+    from app.sequence_engine import _get_cached_solver_context, _select_base_anchor, _solve_disassembly_sequence
+
+    # Rev B: unit IDs changed from ta_* to revb_*, but instance_path & part_no persist
+    b1 = _make_box_node("revb_1", "Frame_A", [0, 0, 0], [100, 10, 100])
+    b1.instance_path = "Root/Frame_A_1"
+    b2 = _make_box_node("revb_2", "Hub_B", [20, 10, 20], [80, 30, 80])
+    b2.instance_path = "Root/Hub_B_1"
+    b3 = _make_box_node("revb_3", "Cover_C", [20, 30, 20], [80, 40, 80])
+    b3.instance_path = "Root/Cover_C_1"
+    tree = _make_root_tree("revb_root", [b1, b2, b3])
+    units, ctx = _get_cached_solver_context(tree.children, tmp_path, "revb1", {}, 2.0, "+Y")
+
+    anchor = _select_base_anchor(
+        ctx[4], ctx[5], set(range(len(units))),
+        units=units,
+        anchor_unit_id="old_id_from_rev_a",
+        anchor_instance_path="Root/Hub_B_1",
+        anchor_part_no="Hub_B",
+    )
+    assert units[anchor].id == "revb_2"
+
+    # outside_in receives role_overrides
+    raw_oi = _solve_disassembly_sequence(
+        units, ctx, tolerance_mm=2.0,
+        role_overrides={"revb_3": "door"},
+        anchor_unit_id="old_id_from_rev_a",
+        anchor_instance_path="Root/Hub_B_1",
+    )
+    oi_order = [p["unit_id"] for st in raw_oi for p in st["parts"]]
+    assert oi_order[-1] == "revb_3"
+
+
 def test_e2e_phases1_to_6_browser_workflow():
     app_main.process_step_sync(app_main.SAMPLES_DIR / "MD3400-1-V2.STEP")
     env = {

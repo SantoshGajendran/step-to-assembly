@@ -286,6 +286,16 @@ def _build_tree_match_indices(tree: AssemblyNode):
     by_path: dict[str, AssemblyNode] = {}
     by_tail: dict[tuple[str, str], list[AssemblyNode]] = {}
     by_part_no: dict[str, list[AssemblyNode]] = {}
+    by_neighbor_key: dict[tuple[str, tuple[str, ...]], list[AssemblyNode]] = {}
+    siblings: dict[str, list[AssemblyNode]] = {}
+
+    def walk_children(parent: AssemblyNode) -> None:
+        nodes = list(parent.children)
+        for node in nodes:
+            if node.node_type != "assembly":
+                parent_key = parent.instance_path or parent.id
+                siblings.setdefault(parent_key, []).append(node)
+            walk_children(node)
 
     def walk(node: AssemblyNode) -> None:
         if node.node_type != "assembly":
@@ -302,11 +312,22 @@ def _build_tree_match_indices(tree: AssemblyNode):
             walk(c)
 
     walk(tree)
-    return by_key, by_path, by_tail, by_part_no
+    walk_children(tree)
+
+    for nodes in siblings.values():
+        for node in nodes:
+            norm_p = normalize_part_no(node.part_no or node.step_name)
+            neighbor_nos = tuple(sorted({
+                normalize_part_no(other.part_no or other.step_name)
+                for other in nodes
+                if other.id != node.id
+            }))
+            by_neighbor_key.setdefault((norm_p, neighbor_nos), []).append(node)
+    return by_key, by_path, by_tail, by_part_no, by_neighbor_key
 
 
 def _resolve_node_for_part(part: StepPart, indices) -> Optional[AssemblyNode]:
-    by_key, by_path, by_tail, by_part_no = indices
+    by_key, by_path, by_tail, by_part_no, by_neighbor_key = indices
     norm_pno = normalize_part_no(part.part_no) or part.part_no
     node = by_key.get((part.part_no, part.instance_path)) or by_key.get((norm_pno, part.instance_path))
     if node is not None:
@@ -330,6 +351,17 @@ def _resolve_node_for_part(part: StepPart, indices) -> Optional[AssemblyNode]:
     if p_cands and len(p_cands) == 1:
         return p_cands[0]
     return None
+
+
+def resolve_revision_neighbor_fallback(
+    indices,
+    normalized_part_no: str,
+    contact_neighbor_part_nos: list[str],
+) -> Optional[AssemblyNode]:
+    """Tier-2 Rev-B lookup keyed by normalized part number and sorted contact neighbors."""
+    neighbor_key = tuple(sorted(normalize_part_no(part_no) for part_no in contact_neighbor_part_nos if part_no))
+    candidates = indices[4].get((normalize_part_no(normalized_part_no), neighbor_key), [])
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _leaf_nodes_by_id(tree: AssemblyNode) -> dict[str, AssemblyNode]:

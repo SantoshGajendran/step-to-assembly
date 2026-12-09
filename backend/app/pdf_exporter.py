@@ -18,6 +18,7 @@ from .browser_utils import launch_chromium_browser
 from .i18n.translator import get_strings, tr
 from .models import AssemblyNode, ImportResult, SubassemblySpec
 from .project_migration import recompute_step_boms
+from .simulator import compute_simulation_badge, load_simulation_report
 
 
 def _collect_leaves(node: AssemblyNode) -> list[AssemblyNode]:
@@ -835,6 +836,19 @@ def export_interactive_html(
     three_path = _find_three_module_path()
     three_b64 = base64.b64encode(three_path.read_bytes()).decode("ascii") if three_path else ""
     safe_title = html_lib.escape(result.assembly_name)
+    sim_badge = compute_simulation_badge(
+        result.tree,
+        active_steps,
+        result.settings,
+        load_simulation_report(cache_dir, result.file_hash),
+    )
+    badge_cls = "badge" if sim_badge.status == "passed" else "badge warn"
+    badge_hash = sim_badge.step_state_hash or sim_badge.saved_state_hash
+    badge_title = html_lib.escape(" | ".join(sim_badge.assumptions) if sim_badge.assumptions else sim_badge.label)
+    badge_html = (
+        f'<div class="{badge_cls}" title="{badge_title}" data-sim-status="{html_lib.escape(sim_badge.status)}">'
+        f'{html_lib.escape(sim_badge.label)} ({html_lib.escape(badge_hash)})</div>'
+    )
 
     html = f"""<!doctype html>
 <html lang="{html_lib.escape(result.settings.export_language or 'en')}">
@@ -867,6 +881,7 @@ def export_interactive_html(
   <div id="main">
     <div id="wrap"><div id="info">Overview — {len(instances)} parts</div><button id="resetBtn">Reset View</button></div>
     <aside id="sopPanel">
+      {badge_html}
       <div><strong id="sopTitle">Assembly Overview</strong><div id="sopMeta" style="margin-top:4px;"></div></div>
       <div id="sopNotes" style="color:#334155;"></div>
       <table class="bom"><thead><tr><th>Part No.</th><th>Qty</th><th>Material/Spec</th></tr></thead><tbody id="sopBom"></tbody></table>
