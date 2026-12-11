@@ -8,6 +8,11 @@ export interface UserPreferences {
   quality3d: 'low' | 'medium' | 'high';
   include_subassemblies: boolean;
   output_dir?: string;
+  advanced_mode?: boolean;
+  workspace_layout?: 'modern' | 'classic';
+  context_sidebar_expanded?: boolean;
+  steps_pane_width?: number;
+  steps_drawer_height?: number;
 }
 
 const DEFAULT_PREFS: UserPreferences = {
@@ -15,6 +20,11 @@ const DEFAULT_PREFS: UserPreferences = {
   page_size: 'A3',
   quality3d: 'medium',
   include_subassemblies: true,
+  advanced_mode: false,
+  workspace_layout: 'modern',
+  context_sidebar_expanded: true,
+  steps_pane_width: 360,
+  steps_drawer_height: 300,
 };
 
 export function loadUserPreferences(): UserPreferences {

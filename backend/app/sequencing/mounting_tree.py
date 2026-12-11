@@ -1,0 +1,512 @@
+"""Sequencing submodule: mounting_tree."""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+import re
+import sys
+import threading
+import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Literal, Optional
+
+import numpy as np
+import trimesh
+
+from ..models import (
+    AssemblyNode,
+    AssemblyStep,
+    JointSpec,
+    MountingTree,
+    MountingTreeNode,
+    ProjectSettings,
+    PrecedenceDAG,
+    PrecedenceEdge,
+    SequenceConstraint,
+    StepPart,
+    UpAxisChoice,
+    atomic_write_text,
+)
+from ..step_parser import PARSER_VERSION
+from ..u3d_writer import decimate_mesh_to
+from ..sequence_scorer import score_candidate
+
+from .classifiers import _classify_all_units
+from .core import TIER_BASE, TIER_INNER, TIER_PANEL, _find_collision_free_dir
+from .step_builder import _materialize_steps_from_order
+
+
+def build_mounting_tree(
+    units: list[AssemblyNode],
+    ctx,
+    anchor_idx: int,
+    holders: list[set[int]],
+    joints: Optional[list[JointSpec]] = None,
+    settings: Optional[ProjectSettings] = None,
+) -> MountingTree:
+    """Build a deterministic preferred-parent mounting tree over active units with contact evidence and role gating."""
+    n = len(units)
+    if n == 0:
+        return MountingTree(root_unit_id="", nodes=[], warnings=["No active mounting units."])
+    if anchor_idx < 0 or anchor_idx >= n:
+        anchor_idx = 0
+
+    unit_ids = [unit.id for unit in units]
+    id_to_idx = {unit_id: idx for idx, unit_id in enumerate(unit_ids)}
+    stable_key = lambda idx: (
+        units[idx].instance_path or "",
+        units[idx].id,
+    )
+
+    mt_adj: dict[int, set[int]] = {}
+    mt_tiers: dict[int, int] = {}
+    if ctx is not None and len(ctx) >= 8:
+        _, _, _, _, mt_geom, mt_adj_raw, mt_enclosed_by, mt_encloses, *_ = ctx
+        mt_adj = {int(k): set(v) for k, v in (mt_adj_raw or {}).items()}
+        try:
+            raw_tiers, _ = _classify_all_units(
+                mt_geom,
+                mt_adj_raw,
+                mt_encloses,
+                mt_enclosed_by,
+                float(getattr(settings, "tolerance_mm", 2.0) or 2.0),
+                anchor_idx,
+                units=units,
+                role_overrides=(getattr(settings, "role_overrides", None) if settings is not None else None),
+            )
+            mt_tiers = {i: int(raw_tiers[i]) for i in range(min(n, len(raw_tiers)))}
+        except Exception:
+            mt_tiers = {}
+
+    confirmed_host_by_fastener: dict[int, int] = {}
+    unconfirmed_host_by_fastener: dict[int, int] = {}
+    cross_edges: list[PrecedenceEdge] = []
+    cross_edge_keys: set[tuple[str, str, str, bool]] = set()
+
+    for joint in joints or []:
+        host_idx = id_to_idx.get(joint.host_unit_id)
+        fastener_ids = list(dict.fromkeys(
+            [joint.fastener_unit_id] + list(joint.fastener_unit_ids or [])
+        ))
+        for fastener_id in fastener_ids:
+            fastener_idx = id_to_idx.get(fastener_id)
+            if host_idx is None or fastener_idx is None:
+                continue
+            key = (unit_ids[host_idx], unit_ids[fastener_idx], "fastener", bool(joint.confirmed))
+            if key not in cross_edge_keys:
+                cross_edge_keys.add(key)
+                cross_edges.append(PrecedenceEdge(
+                    before_unit_id=key[0],
+                    after_unit_id=key[1],
+                    reason="fastener",
+                    confirmed=bool(joint.confirmed),
+                    edge_kind="cross_edge",
+                ))
+            if joint.confirmed:
+                confirmed_host_by_fastener.setdefault(fastener_idx, host_idx)
+            else:
+                unconfirmed_host_by_fastener.setdefault(fastener_idx, host_idx)
+            for mate_id in joint.mate_unit_ids or []:
+                mate_idx = id_to_idx.get(mate_id)
+                if mate_idx is not None:
+                    key = (unit_ids[mate_idx], unit_ids[fastener_idx], "fastener", bool(joint.confirmed))
+                    if key not in cross_edge_keys:
+                        cross_edge_keys.add(key)
+                        cross_edges.append(PrecedenceEdge(
+                            before_unit_id=key[0],
+                            after_unit_id=key[1],
+                            reason="fastener",
+                            confirmed=bool(joint.confirmed),
+                            edge_kind="cross_edge",
+                        ))
+
+    parent_by_idx: dict[int, Optional[int]] = {anchor_idx: None}
+    reason_by_idx: dict[int, str] = {anchor_idx: "joint"}
+    confidence_by_idx: dict[int, float] = {anchor_idx: 1.0}
+    unsupported: set[int] = set()
+    warnings: list[str] = []
+
+    for child_idx in range(n):
+        if child_idx == anchor_idx:
+            continue
+        if child_idx in confirmed_host_by_fastener:
+            parent_idx = confirmed_host_by_fastener[child_idx]
+            parent_by_idx[child_idx] = parent_idx
+            reason_by_idx[child_idx] = "joint"
+            confidence_by_idx[child_idx] = 1.0
+            continue
+        parent_candidates = sorted(
+            holders[child_idx],
+            key=lambda p_idx: (
+                # Enforce coarse base-first / closures-last: never parent an interior/structural part to a cover if another holder exists
+                1 if (mt_tiers.get(child_idx, TIER_INNER) < TIER_PANEL and mt_tiers.get(p_idx, TIER_INNER) >= TIER_PANEL) else 0,
+                0 if p_idx == anchor_idx else (1 if p_idx in mt_adj.get(child_idx, set()) else 2),
+                mt_tiers.get(p_idx, TIER_INNER),
+                stable_key(p_idx),
+            ),
+        )
+        if parent_candidates:
+            parent_idx = parent_candidates[0]
+            parent_by_idx[child_idx] = parent_idx
+            has_direct_contact = (parent_idx in mt_adj.get(child_idx, set())) or (parent_idx == anchor_idx)
+            reason_by_idx[child_idx] = "support"
+            confidence_by_idx[child_idx] = 0.9 if has_direct_contact else 0.75
+            continue
+        # Contact neighbor fallback when support holders are absent (anchor/structural contact over loose fallback)
+        direct_contacts = sorted(
+            [nb for nb in mt_adj.get(child_idx, set()) if nb != child_idx and (nb == anchor_idx or holders[nb])],
+            key=lambda p_idx: (
+                0 if p_idx == anchor_idx else 1,
+                mt_tiers.get(p_idx, TIER_INNER),
+                stable_key(p_idx),
+            ),
+        )
+        if direct_contacts and child_idx not in unconfirmed_host_by_fastener:
+            parent_idx = direct_contacts[0]
+            parent_by_idx[child_idx] = parent_idx
+            reason_by_idx[child_idx] = "contact"
+            confidence_by_idx[child_idx] = 0.7
+            continue
+        if child_idx in unconfirmed_host_by_fastener:
+            parent_idx = unconfirmed_host_by_fastener[child_idx]
+            parent_by_idx[child_idx] = parent_idx
+            reason_by_idx[child_idx] = "joint"
+            confidence_by_idx[child_idx] = 0.5
+            continue
+        parent_by_idx[child_idx] = anchor_idx
+        reason_by_idx[child_idx] = "fallback"
+        confidence_by_idx[child_idx] = 0.0
+        unsupported.add(child_idx)
+        warnings.append(
+            f"Unit {unit_ids[child_idx]} is disconnected from physical support; attached only for traversal."
+        )
+
+    children_by_parent: dict[int, list[int]] = {idx: [] for idx in range(n)}
+    for child_idx, parent_idx in parent_by_idx.items():
+        if parent_idx is not None:
+            children_by_parent[parent_idx].append(child_idx)
+    for child_indices in children_by_parent.values():
+        child_indices.sort(key=stable_key)
+
+    node_rows: list[MountingTreeNode] = []
+    for idx in sorted(range(n), key=stable_key):
+        parent_idx = parent_by_idx.get(idx)
+        node_rows.append(MountingTreeNode(
+            unit_id=unit_ids[idx],
+            parent_unit_id=(unit_ids[parent_idx] if parent_idx is not None else None),
+            parent_reason=reason_by_idx.get(idx, "fallback"),
+            confidence=confidence_by_idx.get(idx, 0.0),
+            unsupported=(idx in unsupported),
+            child_unit_ids=[unit_ids[c] for c in children_by_parent.get(idx, [])],
+        ))
+
+    for child_idx, parent_indices in enumerate(holders):
+        if child_idx == anchor_idx:
+            continue
+        primary_idx = parent_by_idx.get(child_idx)
+        for support_idx in sorted(parent_indices, key=stable_key):
+            if support_idx == primary_idx or support_idx == child_idx:
+                continue
+            key = (unit_ids[support_idx], unit_ids[child_idx], "support", True)
+            if key not in cross_edge_keys:
+                cross_edge_keys.add(key)
+                cross_edges.append(PrecedenceEdge(
+                    before_unit_id=key[0],
+                    after_unit_id=key[1],
+                    reason="support",
+                    confirmed=True,
+                    edge_kind="cross_edge",
+                ))
+
+    payload = json.dumps(
+        {
+            "root": unit_ids[anchor_idx],
+            "units": [
+                {
+                    "id": unit.id,
+                    "instance_path": unit.instance_path,
+                    "transform": list(unit.transform or []),
+                    "bbox": (
+                        [list(unit.bbox.min), list(unit.bbox.max)]
+                        if unit.bbox
+                        else None
+                    ),
+                }
+                for unit in units
+            ],
+            "settings": (
+                {
+                    "anchor_unit_id": settings.anchor_unit_id,
+                    "anchor_instance_path": settings.anchor_instance_path,
+                    "anchor_part_no": settings.anchor_part_no,
+                    "up_axis": settings.up_axis,
+                    "build_axis": settings.build_axis,
+                    "tolerance_mm": settings.tolerance_mm,
+                    "role_overrides": settings.role_overrides,
+                    "joints": [joint.model_dump(mode="json") for joint in settings.joints],
+                    "sequence_constraints": [
+                        constraint.model_dump(mode="json")
+                        for constraint in settings.sequence_constraints
+                    ],
+                    "fastener_order": settings.fastener_order,
+                    "custom_subassembly_groups": [
+                        group.model_dump(mode="json")
+                        for group in settings.custom_subassembly_groups
+                    ],
+                }
+                if settings is not None
+                else {}
+            ),
+            "nodes": [node.model_dump(mode="json") for node in node_rows],
+            "cross_edges": [edge.model_dump(mode="json") for edge in cross_edges],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    state_hash = hashlib.sha256(payload).hexdigest()[:16]
+    return MountingTree(
+        root_unit_id=unit_ids[anchor_idx],
+        nodes=node_rows,
+        cross_edges=cross_edges,
+        warnings=sorted(set(warnings)),
+        state_hash=state_hash,
+    )
+
+
+def solve_mounting_tree_sequence(
+    strategy_id: Literal["mounting_tree_dfs", "mounting_tree_bfs"],
+    units: list[AssemblyNode],
+    ctx,
+    mounting_tree: MountingTree,
+    holders: list[set[int]],
+    active_subset: Optional[set[int]] = None,
+    fixed_obstacles: Optional[set[int]] = None,
+    min_parts_per_step: int = 3,
+    max_parts_per_step: int = 8,
+    tolerance_mm: float = 2.0,
+    sequence_constraints: Optional[list[SequenceConstraint]] = None,
+    role_overrides: Optional[dict[str, str]] = None,
+    start_step_num: int = 1,
+    step_source: Literal["auto", "manual"] = "auto",
+    cancel_check: Optional[Callable[[], bool]] = None,
+    custom_subassembly_groups: Optional[list] = None,
+) -> list[dict]:
+    """Linearize the mounting tree with parent/cross-edge hard prerequisites."""
+    n = len(units)
+    active = set(range(n)) if active_subset is None else set(active_subset)
+    fixed = set() if fixed_obstacles is None else set(fixed_obstacles)
+    if not active:
+        return []
+
+    id_to_idx = {unit.id: idx for idx, unit in enumerate(units)}
+    root_idx = id_to_idx.get(mounting_tree.root_unit_id)
+    if root_idx is None:
+        return []
+
+    node_by_id = {node.unit_id: node for node in mounting_tree.nodes}
+    children_by_id: dict[str, list[str]] = {
+        node.unit_id: sorted(node.child_unit_ids)
+        for node in mounting_tree.nodes
+    }
+
+    if strategy_id == "mounting_tree_dfs":
+        traversal: list[str] = []
+        visited: set[str] = set()
+
+        # Iterative DFS to avoid RecursionError on deep trees
+        stack: list[str] = [mounting_tree.root_unit_id]
+        while stack:
+            unit_id = stack.pop()
+            if unit_id in visited:
+                continue
+            visited.add(unit_id)
+            traversal.append(unit_id)
+            # Push children in reverse order to maintain original left-to-right traversal
+            for child_id in reversed(children_by_id.get(unit_id, [])):
+                if child_id not in visited:
+                    stack.append(child_id)
+    else:
+        traversal = []
+        queue = deque([mounting_tree.root_unit_id])
+        seen = set(queue)
+        while queue:
+            unit_id = queue.popleft()
+            traversal.append(unit_id)
+            for child_id in children_by_id.get(unit_id, []):
+                if child_id not in seen:
+                    seen.add(child_id)
+                    queue.append(child_id)
+
+    traversal_set = set(traversal)
+    for unit_id in sorted(node_by_id):
+        if unit_id not in traversal_set:
+            traversal.append(unit_id)
+
+    hard_before: dict[int, set[int]] = {idx: set() for idx in range(n)}
+    for child_idx, parent_indices in enumerate(holders):
+        for parent_idx in parent_indices:
+            if parent_idx != child_idx:
+                hard_before[child_idx].add(parent_idx)
+    for node in mounting_tree.nodes:
+        child_idx = id_to_idx.get(node.unit_id)
+        if child_idx is None or node.parent_unit_id is None:
+            continue
+        parent_idx = id_to_idx.get(node.parent_unit_id)
+        if parent_idx is not None and parent_idx != child_idx:
+            hard_before[child_idx].add(parent_idx)
+    for edge in mounting_tree.cross_edges:
+        if not edge.confirmed:
+            continue
+        before_idx = id_to_idx.get(edge.before_unit_id)
+        after_idx = id_to_idx.get(edge.after_unit_id)
+        if before_idx is not None and after_idx is not None:
+            hard_before[after_idx].add(before_idx)
+
+    for constraint in sequence_constraints or []:
+        resolver: dict[str, int] = {}
+        for idx, unit in enumerate(units):
+            resolver[unit.id] = idx
+            resolver[unit.instance_path] = idx
+            resolver[unit.part_no] = idx
+        if constraint.kind == "before":
+            before_idx = resolver.get(constraint.a_part_or_unit or "")
+            after_idx = resolver.get(constraint.b_part_or_unit or "")
+            if before_idx is not None and after_idx is not None:
+                hard_before[after_idx].add(before_idx)
+        elif constraint.kind == "last":
+            last_indices = [
+                resolver[key]
+                for key in constraint.unit_or_part_nos
+                if key in resolver
+            ]
+            for idx in active:
+                if idx not in set(last_indices):
+                    for last_idx in last_indices:
+                        hard_before[last_idx].add(idx)
+
+    (
+        mesh_cache,
+        intersector_cache,
+        boxes,
+        centers,
+        geom,
+        adj,
+        enclosed_by,
+        encloses,
+        pts_list,
+        unit_leaf_records,
+        principal_axes,
+    ) = ctx
+    tiers, confs = _classify_all_units(
+        geom,
+        adj,
+        encloses,
+        enclosed_by,
+        tolerance_mm,
+        root_idx,
+        units=units,
+        role_overrides=role_overrides,
+    )
+
+    placed = set(fixed)
+    assembly_order: list[tuple[int, np.ndarray, bool]] = []
+    rank_by_id = {unit_id: rank for rank, unit_id in enumerate(traversal)}
+    while active:
+        if cancel_check and cancel_check():
+            raise RuntimeError("Mounting-tree sequence cancelled by user.")
+
+        ready = [
+            idx for idx in active
+            if hard_before[idx].issubset(placed)
+        ]
+        if not ready:
+            unresolved = sorted(
+                (units[idx].id for idx in active),
+                key=lambda unit_id: rank_by_id.get(unit_id, 10**9),
+            )
+            raise ValueError(
+                "Mounting-tree strategy conflict: unresolved prerequisites prevent an order for "
+                + ", ".join(unresolved)
+            )
+
+        # Base-first and closures-last coarse gate on ready mounting-tree frontier
+        if not assembly_order:
+            if root_idx in ready:
+                ready = [root_idx]
+            else:
+                base_ready = [idx for idx in ready if tiers[idx] == TIER_BASE]
+                if base_ready:
+                    ready = base_ready
+        else:
+            non_cover_ready = [idx for idx in ready if tiers[idx] < TIER_PANEL]
+            if non_cover_ready:
+                ready = non_cover_ready
+
+        ready.sort(
+            key=lambda idx: (
+                rank_by_id.get(units[idx].id, 10**9),
+                units[idx].instance_path or "",
+                units[idx].id,
+            )
+        )
+
+        selected_idx: Optional[int] = None
+        selected_dir: Optional[np.ndarray] = None
+        selected_free = False
+        selected_blockers = 10**9
+        for idx in ready:
+            rdir, is_free, blockers = _find_collision_free_dir(
+                idx,
+                placed,
+                pts_list,
+                unit_leaf_records,
+                centers,
+                geom.model_center,
+                geom.model_diag,
+                geom.up_vec,
+                tolerance_mm,
+                mesh_cache,
+                intersector_cache,
+                principal_ax=principal_axes[idx],
+                unit_boxes=boxes,
+                include_diagonals=True,
+            )
+            if is_free:
+                selected_idx, selected_dir, selected_free = idx, rdir, True
+                break
+            if blockers < selected_blockers:
+                selected_blockers = blockers
+
+        if selected_idx is None:
+            raise ValueError(
+                "Mounting-tree strategy conflict: no ready unit has a collision-clear insertion path."
+            )
+
+        if selected_idx is None or selected_dir is None:
+            raise RuntimeError("Mounting-tree strategy produced no collision candidate.")
+
+        active.remove(selected_idx)
+        placed.add(selected_idx)
+        assembly_order.append((selected_idx, selected_dir, selected_free))
+
+    return _materialize_steps_from_order(
+        assembly_order,
+        units,
+        ctx,
+        tiers,
+        confs,
+        fixed,
+        min_parts_per_step,
+        max_parts_per_step,
+        tolerance_mm,
+        [],
+        start_step_num,
+        step_source,
+    )
+

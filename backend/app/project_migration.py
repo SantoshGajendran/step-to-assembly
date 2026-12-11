@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import re
 from typing import Optional
 
@@ -12,8 +13,10 @@ from .models import (
     AssemblyStep,
     BomLine,
     BoundingBox,
+    BuildVariant,
     ImportResult,
     ProjectFile,
+    ProjectSettings,
     RecordedSequence,
     SequenceMatchReport,
     StepCamera,
@@ -197,12 +200,24 @@ def apply_up_axis_to_result(
             "line_axis": _rotate_line_axis_preset(raw_result.settings.line_axis, r3),
         }
     )
+    rot_variants: list[BuildVariant] = []
+    for bv in getattr(raw_result, "build_variants", []) or []:
+        rot_variants.append(
+            bv.model_copy(
+                update={
+                    "steps": rotate_steps_by_matrix(bv.steps, r3) if rotate_auto_steps else bv.steps,
+                    "raw_steps": rotate_steps_by_matrix(bv.raw_steps, r3) if rotate_auto_steps else bv.raw_steps,
+                    "line_axis": _rotate_line_axis_preset(bv.line_axis, r3),
+                }
+            )
+        )
     return raw_result.model_copy(
         update={
             "tree": rot_tree,
             "subassemblies": rot_subs,
             "steps": rot_steps,
             "settings": rot_settings,
+            "build_variants": rot_variants,
         }
     )
 
@@ -300,14 +315,21 @@ def _build_tree_match_indices(tree: AssemblyNode):
     def walk(node: AssemblyNode) -> None:
         if node.node_type != "assembly":
             pno = node.part_no or node.step_name
+            norm_pno = normalize_part_no(pno) or pno
             by_key[(pno, node.instance_path)] = node
+            if norm_pno != pno:
+                by_key.setdefault((norm_pno, node.instance_path), node)
             if node.instance_path:
                 by_path[node.instance_path] = node
                 norm_p = _normalize_legacy_path(node.instance_path)
                 by_path.setdefault(norm_p, node)
                 tail = norm_p.split("/")[-1]
                 by_tail.setdefault((pno, tail), []).append(node)
+                if norm_pno != pno:
+                    by_tail.setdefault((norm_pno, tail), []).append(node)
             by_part_no.setdefault(pno, []).append(node)
+            if norm_pno != pno:
+                by_part_no.setdefault(norm_pno, []).append(node)
         for c in node.children:
             walk(c)
 
@@ -364,6 +386,35 @@ def resolve_revision_neighbor_fallback(
     return candidates[0] if len(candidates) == 1 else None
 
 
+def classify_revision_carryover(source_part: StepPart, target_node: AssemblyNode) -> str:
+    """Return deterministic carry-over tier: auto_apply or review_queue."""
+    exact_path = bool(source_part.instance_path) and source_part.instance_path == target_node.instance_path
+    source_meshes = tuple(sorted(lid for lid in source_part.leaf_ids if lid))
+    target_meshes = tuple(sorted(
+        leaf.mesh_id or leaf.id
+        for leaf in ([target_node] if target_node.node_type == "part" else [])
+    ))
+    mesh_match = exact_path and bool(target_meshes) and source_meshes == target_meshes
+    exact_leaf_match = bool(source_meshes) and target_node.id in source_meshes
+    if exact_path and (mesh_match or exact_leaf_match):
+        return "auto_apply"
+
+    source_part_no = normalize_part_no(source_part.part_no)
+    target_part_no = normalize_part_no(target_node.part_no or target_node.step_name)
+    source_volume = float(getattr(source_part, "volume_mm3", 0.0) or 0.0)
+    target_volume = float(getattr(target_node, "volume_mm3", 0.0) or 0.0)
+    volume_match = (
+        source_volume > 0.0
+        and target_volume > 0.0
+        and abs(source_volume - target_volume) <= max(0.01, 0.05 * max(source_volume, target_volume))
+    )
+    source_parent = (source_part.instance_path or "").rsplit("/", 1)[0]
+    target_parent = (target_node.instance_path or "").rsplit("/", 1)[0]
+    if source_part_no == target_part_no and volume_match and source_parent == target_parent:
+        return "auto_apply"
+    return "review_queue"
+
+
 def _leaf_nodes_by_id(tree: AssemblyNode) -> dict[str, AssemblyNode]:
     out: dict[str, AssemblyNode] = {}
 
@@ -393,6 +444,8 @@ def match_recorded_sequence(
     missing_parts: list[str] = []
     matched_count = 0
     new_steps: list[AssemblyStep] = []
+    auto_applied_ids: list[str] = []
+    review_queue_ids: list[str] = []
 
     # First pass: collect explicit single-leaf steps so partial parent entries don't steal leaves sequenced later
     explicit_single_leaf_paths: set[str] = set()
@@ -409,6 +462,11 @@ def match_recorded_sequence(
             if node is None:
                 missing_parts.append(f"{p.part_no} ({p.instance_path or p.unit_id})")
                 continue
+            tier = classify_revision_carryover(p, node)
+            if tier == "auto_apply":
+                auto_applied_ids.append(node.id)
+            else:
+                review_queue_ids.append(node.id)
 
             full_lids = _collect_leaf_ids(node)
             # Determine which leaves of `node` actually remain unsequenced
@@ -436,6 +494,7 @@ def match_recorded_sequence(
                             "part_no": node.part_no or p.part_no,
                             "step_name": node.step_name or p.step_name,
                             "instance_path": node.instance_path,
+                            "volume_mm3": float(node.volume_mm3 or getattr(sp, "volume_mm3", 0.0) or 0.0),
                         }
                     )
                 )
@@ -480,7 +539,7 @@ def match_recorded_sequence(
     base_uid = rec.base_unit_id
     base_path = rec.base_instance_path
     if base_path:
-        _, by_path, _, _ = indices
+        _, by_path, _, _, _ = indices
         base_node = by_path.get(base_path) or by_path.get(_normalize_legacy_path(base_path))
         if base_node is not None:
             base_uid = base_node.id
@@ -491,11 +550,15 @@ def match_recorded_sequence(
         base_unit_id=base_uid,
         base_instance_path=base_path,
         updated_at=rec.updated_at,
+        raw_steps=list(rec.raw_steps or []),
+        provenance=rec.provenance,
     )
     report = SequenceMatchReport(
         matched_count=matched_count,
         missing_parts=missing_parts,
         new_parts=new_parts,
+        auto_applied_ids=sorted(set(auto_applied_ids)),
+        review_queue_ids=sorted(set(review_queue_ids)),
     )
     return matched_rec, report
 
@@ -520,6 +583,7 @@ def migrate_project_file(
                             "part_no": node.part_no or sp.part_no,
                             "step_name": node.step_name or sp.step_name,
                             "instance_path": node.instance_path,
+                            "volume_mm3": float(node.volume_mm3 or getattr(sp, "volume_mm3", 0.0) or 0.0),
                         }
                     )
                 )
@@ -534,11 +598,144 @@ def migrate_project_file(
     if pf.recorded_sequence is not None:
         rec_out, match_report = match_recorded_sequence(tree, pf.recorded_sequence)
 
+    migrated_variants: list[BuildVariant] = []
+    for bv in getattr(pf, "build_variants", []) or []:
+        if bv.is_baseline:
+            v_steps = recompute_step_boms(
+                [
+                    st.model_copy(
+                        update={
+                            "parts": [
+                                sp.model_copy(
+                                    update={
+                                        "unit_id": n.id,
+                                        "leaf_ids": _collect_leaf_ids(n),
+                                        "part_no": n.part_no or sp.part_no,
+                                        "step_name": n.step_name or sp.step_name,
+                                        "instance_path": n.instance_path,
+                                        "volume_mm3": float(n.volume_mm3 or getattr(sp, "volume_mm3", 0.0) or 0.0),
+                                    }
+                                )
+                                for sp in st.parts
+                                for n in [_resolve_node_for_part(sp, indices)]
+                                if n is not None
+                            ]
+                        }
+                    )
+                    for st in bv.steps
+                ],
+                tree,
+            )
+            migrated_variants.append(bv.model_copy(update={"steps": [s for s in v_steps if s.parts]}))
+        else:
+            v_rec, _ = match_recorded_sequence(
+                tree,
+                RecordedSequence(
+                    steps=bv.steps,
+                    raw_steps=bv.raw_steps,
+                    provenance=bv.provenance,
+                    updated_at=bv.updated_at,
+                ),
+            )
+            migrated_variants.append(
+                bv.model_copy(
+                    update={
+                        "steps": v_rec.steps,
+                        "raw_steps": v_rec.raw_steps,
+                        "provenance": v_rec.provenance,
+                    }
+                )
+            )
+
+    ensured_variants, active_vid = ensure_build_variants(
+        steps=final_steps,
+        recorded_sequence=rec_out,
+        settings=pf.settings,
+        build_variants=migrated_variants,
+        active_variant_id=pf.active_variant_id,
+    )
+
     migrated_pf = pf.model_copy(
         update={
             "schema_version": CURRENT_PROJECT_SCHEMA_VERSION,
             "steps": final_steps,
             "recorded_sequence": rec_out,
+            "build_variants": ensured_variants,
+            "active_variant_id": active_vid,
         }
     )
     return migrated_pf, match_report
+
+
+def ensure_build_variants(
+    steps: list[AssemblyStep],
+    recorded_sequence: Optional[RecordedSequence],
+    settings: ProjectSettings,
+    build_variants: Optional[list[BuildVariant]] = None,
+    active_variant_id: Optional[str] = None,
+) -> tuple[list[BuildVariant], str]:
+    """Synthesize or normalize named BuildVariant records from legacy steps/recorded_sequence."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    variants = list(build_variants or [])
+    if not variants:
+        variants.append(
+            BuildVariant(
+                variant_id="baseline",
+                name="Auto Baseline",
+                description="Default auto-generated assembly baseline",
+                is_baseline=True,
+                steps=list(steps),
+                raw_steps=list(steps),
+                sequence_strategy=settings.sequence_strategy,
+                category_profile=settings.category_profile,
+                fastener_order=settings.fastener_order,
+                line_axis=settings.line_axis,
+                exposure_band_margin=settings.exposure_band_margin,
+                role_overrides=dict(settings.role_overrides) if settings.role_overrides else None,
+                sequence_constraints=list(settings.sequence_constraints) if settings.sequence_constraints else None,
+                included_subassembly_ids=(
+                    list(settings.included_subassembly_ids)
+                    if settings.included_subassembly_ids is not None
+                    else None
+                ),
+                include_subassemblies=settings.include_subassemblies,
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        if recorded_sequence is not None and recorded_sequence.steps:
+            variants.append(
+                BuildVariant(
+                    variant_id="rec_1",
+                    name="Custom Build 1",
+                    description="Migrated custom sequence",
+                    is_baseline=False,
+                    steps=list(recorded_sequence.steps),
+                    raw_steps=list(recorded_sequence.raw_steps or []),
+                    provenance=recorded_sequence.provenance,
+                    sequence_strategy=settings.sequence_strategy,
+                    category_profile=settings.category_profile,
+                    fastener_order=settings.fastener_order,
+                    line_axis=settings.line_axis,
+                    exposure_band_margin=settings.exposure_band_margin,
+                    role_overrides=dict(settings.role_overrides) if settings.role_overrides else None,
+                    sequence_constraints=list(settings.sequence_constraints) if settings.sequence_constraints else None,
+                    included_subassembly_ids=(
+                        list(settings.included_subassembly_ids)
+                        if settings.included_subassembly_ids is not None
+                        else None
+                    ),
+                    include_subassemblies=settings.include_subassemblies,
+                    created_at=recorded_sequence.updated_at or now_iso,
+                    updated_at=recorded_sequence.updated_at or now_iso,
+                )
+            )
+
+    valid_ids = {v.variant_id for v in variants}
+    if active_variant_id and active_variant_id in valid_ids:
+        chosen_id = active_variant_id
+    elif any(v.variant_id == "rec_1" for v in variants):
+        chosen_id = "rec_1"
+    else:
+        chosen_id = variants[0].variant_id
+    return variants, chosen_id

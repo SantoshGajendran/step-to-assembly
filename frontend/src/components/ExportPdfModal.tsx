@@ -10,7 +10,7 @@ import {
   Layers,
   X,
 } from 'lucide-react';
-import type { AssemblyStep, ExportReadinessReport, ImportResult, JobStatus, ProjectSettings } from '../types';
+import type { AssemblyStep, BuildVariant, ExportReadinessReport, ImportResult, JobStatus, ProjectSettings } from '../types';
 import { saveUserPreferences } from '../utils/preferences';
 
 declare global {
@@ -37,12 +37,15 @@ interface SheetPlanPreview {
 
 export const ExportPdfModal: React.FC<{
   result: ImportResult;
+  initialMode?: 'static' | '3d';
   activeStep: AssemblyStep | null;
   activeSequenceSource: 'automatic' | 'recorded';
   recordedSteps?: AssemblyStep[];
+  buildVariants?: BuildVariant[];
+  activeVariantId?: string | null;
   dirty: boolean;
   onUpdateSettings: (patch: Partial<ProjectSettings>) => void;
-  onBeforeExport: () => Promise<boolean>;
+  onBeforeExport: () => Promise<boolean | string>;
   onCapturePng?: () => string | null;
   onJumpToStep?: (stepNumber: number, partNo?: string) => void;
   onJobChange?: (job: JobStatus | null) => void;
@@ -50,9 +53,12 @@ export const ExportPdfModal: React.FC<{
   onClose: () => void;
 }> = ({
   result,
+  initialMode = 'static',
   activeStep,
   activeSequenceSource,
   recordedSteps,
+  buildVariants,
+  activeVariantId,
   dirty,
   onUpdateSettings,
   onBeforeExport,
@@ -62,16 +68,35 @@ export const ExportPdfModal: React.FC<{
   onReadinessLoadingChange,
   onClose,
 }) => {
-  const [mode, setMode] = useState<'static' | '3d'>('static');
+  const [mode, setMode] = useState<'static' | '3d'>(initialMode);
   const [outputDir, setOutputDir] = useState('output');
   const [exportJob, setExportJob] = useState<JobStatus | null>(null);
   const [exportedPath, setExportedPath] = useState<string | null>(null);
 
+  const variantsList = buildVariants && buildVariants.length > 0 ? buildVariants : result.build_variants ?? [];
+  const defaultVariantId =
+    activeVariantId && variantsList.some((v) => v.variant_id === activeVariantId)
+      ? activeVariantId
+      : variantsList[0]?.variant_id ?? '';
+  const [selectedVariantId, setSelectedVariantId] = useState<string>(defaultVariantId);
+  const selectedVariant = variantsList.find((v) => v.variant_id === selectedVariantId) ?? null;
+
   const liveRecorded = recordedSteps ?? result.recorded_sequence?.steps ?? [];
   const hasRecorded = liveRecorded.length > 0;
   const [sequenceSource, setSequenceSource] = useState<'automatic' | 'recorded'>(
-    activeSequenceSource === 'recorded' && hasRecorded ? 'recorded' : 'automatic'
+    selectedVariant
+      ? selectedVariant.is_baseline
+        ? 'automatic'
+        : 'recorded'
+      : activeSequenceSource === 'recorded' && hasRecorded
+        ? 'recorded'
+        : 'automatic'
   );
+
+  const safeVariantSlug = (name?: string) =>
+    (name || '').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '');
+
+  const [filenameEdited, setFilenameEdited] = useState(false);
 
   // Sub-assembly selection (ON by default, persisted in ProjectSettings)
   const allSubKeys = useMemo(
@@ -89,14 +114,20 @@ export const ExportPdfModal: React.FC<{
   const [scope, setScope] = useState<'all' | 'step' | 'range'>('all');
   const [pageRange, setPageRange] = useState('1-5');
   const [rangeError, setRangeError] = useState<string | null>(null);
-  const [staticFilename, setStaticFilename] = useState(`${result.assembly_name}_Assembly_Steps.pdf`);
+  const [staticFilename, setStaticFilename] = useState(() => {
+    const slug = selectedVariant ? safeVariantSlug(selectedVariant.name) : '';
+    return slug ? `${result.assembly_name}_${slug}.pdf` : `${result.assembly_name}_Assembly_Steps.pdf`;
+  });
 
   // 3D PDF state
   const [scope3d, setScope3d] = useState<'whole' | 'step' | 'all_steps'>('all_steps');
   const [quality3d, setQuality3d] = useState<'low' | 'medium' | 'high'>('medium');
   const [includeInstrPages, setIncludeInstrPages] = useState(false);
   const [includeExplodedViews, setIncludeExplodedViews] = useState(true);
-  const [filename3d, setFilename3d] = useState(`${result.assembly_name}_3D.pdf`);
+  const [filename3d, setFilename3d] = useState(() => {
+    const slug = selectedVariant ? safeVariantSlug(selectedVariant.name) : '';
+    return slug ? `${result.assembly_name}_${slug}_3D.pdf` : `${result.assembly_name}_3D.pdf`;
+  });
   const [estimate, setEstimate] = useState<Estimate3D | null>(null);
   const [healthHints, setHealthHints] = useState<string[]>([]);
   const [sheetPreview, setSheetPreview] = useState<SheetPlanPreview | null>(null);
@@ -114,6 +145,8 @@ export const ExportPdfModal: React.FC<{
       readiness.collision_warning_steps.length > 0);
   const needsAck = hasReviewWarnings && !warningsAcknowledged;
   const exportBlocked = !readiness || !!readinessError || hasHardBlockers || needsAck;
+  const latestStateHashRef = useRef<string>(result.state_hash ?? '');
+  latestStateHashRef.current = result.state_hash ?? latestStateHashRef.current;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -160,14 +193,17 @@ export const ExportPdfModal: React.FC<{
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sequence_source: sequenceSource,
+        variant_id: selectedVariantId || null,
         include_subassemblies: includeSubassemblies,
         included_subassembly_ids: selectedSubIds,
         steps: result.steps,
         recorded_sequence:
-          recordedSteps && recordedSteps.length > 0
-            ? { steps: recordedSteps }
-            : null,
-        clear_recorded_sequence: (recordedSteps?.length ?? 0) === 0,
+          selectedVariant && !selectedVariant.is_baseline
+            ? { steps: selectedVariant.steps }
+            : recordedSteps && recordedSteps.length > 0
+              ? { steps: recordedSteps }
+              : null,
+        clear_recorded_sequence: selectedVariant ? !!selectedVariant.is_baseline : (recordedSteps?.length ?? 0) === 0,
         settings: result.settings,
       }),
       signal: ctrl.signal,
@@ -178,18 +214,26 @@ export const ExportPdfModal: React.FC<{
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [result.file_hash, sequenceSource, includeSubassemblies, selectedSubIds, result.steps, result.recorded_sequence, result.settings, recordedSteps]);
+  }, [result.file_hash, sequenceSource, selectedVariantId, selectedVariant, includeSubassemblies, selectedSubIds, result.steps, result.recorded_sequence, result.settings, recordedSteps]);
 
   useEffect(() => {
     const ctrl = new AbortController();
-    const stepsForCheck = sequenceSource === 'recorded' ? (recordedSteps ?? result.recorded_sequence?.steps ?? []) : result.steps;
+    const stepsForCheck = selectedVariant
+      ? selectedVariant.steps
+      : sequenceSource === 'recorded'
+        ? (recordedSteps ?? result.recorded_sequence?.steps ?? [])
+        : result.steps;
     setReadiness(null);
     setReadinessError(null);
     setWarningsAcknowledged(false);
     fetch(`/api/export/${result.file_hash}/readiness`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sequence_source: sequenceSource, steps: stepsForCheck }),
+      body: JSON.stringify({
+        sequence_source: sequenceSource,
+        variant_id: selectedVariantId || null,
+        steps: stepsForCheck,
+      }),
       signal: ctrl.signal,
     })
       .then((r) => {
@@ -204,7 +248,7 @@ export const ExportPdfModal: React.FC<{
         setReadinessError(err instanceof Error ? err.message : 'Could not verify export readiness.');
       });
     return () => ctrl.abort();
-  }, [result.file_hash, sequenceSource, result.steps, result.recorded_sequence, recordedSteps, readinessRetryKey]);
+  }, [result.file_hash, sequenceSource, selectedVariantId, selectedVariant, result.steps, result.recorded_sequence, recordedSteps, readinessRetryKey]);
 
   const handleToggleIncludeSubs = (checked: boolean) => {
     setIncludeSubassemblies(checked);
@@ -273,6 +317,9 @@ export const ExportPdfModal: React.FC<{
         setRangeError('Save failed — export cancelled so your latest edits are not lost. Fix save error and retry.');
         return false;
       }
+      if (typeof ok === 'string' && ok.length > 0) {
+        latestStateHashRef.current = ok;
+      }
       return true;
     } catch (err) {
       setRangeError(
@@ -294,9 +341,11 @@ export const ExportPdfModal: React.FC<{
       filename: staticFilename,
       lock_camera: result.settings.lock_camera,
       sequence_source: sequenceSource,
+      variant_id: selectedVariantId || null,
       include_subassemblies: includeSubassemblies,
       included_subassembly_ids: selectedSubIds,
       warnings_acknowledged: warningsAcknowledged,
+      state_hash: latestStateHashRef.current,
     };
     if (scope === 'step' && activeStep) payload.step_number = activeStep.step_number;
     else if (scope === 'range') payload.page_range = pageRange;
@@ -330,9 +379,11 @@ export const ExportPdfModal: React.FC<{
       include_instruction_pages: includeInstrPages,
       include_exploded_views: includeExplodedViews,
       sequence_source: sequenceSource,
+      variant_id: selectedVariantId || null,
       include_subassemblies: includeSubassemblies,
       included_subassembly_ids: selectedSubIds,
       warnings_acknowledged: warningsAcknowledged,
+      state_hash: latestStateHashRef.current,
     };
     try {
       const res = await fetch(`/api/export/${result.file_hash}/pdf3d-job`, {
@@ -465,33 +516,62 @@ export const ExportPdfModal: React.FC<{
           </button>
         </div>
 
-        {/* Sequence source selector */}
+        {/* Target Build Variant selector */}
         <div>
-          <div className="font-semibold text-slate-700 mb-1">Sequence source</div>
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              onClick={() => setSequenceSource('automatic')}
-              className={`py-1.5 rounded border font-semibold ${
-                sequenceSource === 'automatic'
-                  ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]'
-                  : 'bg-white border-slate-300 text-slate-700'
-              }`}
+          <div className="font-semibold text-slate-700 mb-1">Target Build Variant</div>
+          {variantsList.length > 0 ? (
+            <select
+              value={selectedVariantId}
+              disabled={!!isRunning}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setSelectedVariantId(nextId);
+                const v = variantsList.find((item) => item.variant_id === nextId);
+                if (v) {
+                  setSequenceSource(v.is_baseline ? 'automatic' : 'recorded');
+                  if (!filenameEdited) {
+                    const slug = safeVariantSlug(v.name);
+                    setStaticFilename(slug ? `${result.assembly_name}_${slug}.pdf` : `${result.assembly_name}_Assembly_Steps.pdf`);
+                    setFilename3d(slug ? `${result.assembly_name}_${slug}_3D.pdf` : `${result.assembly_name}_3D.pdf`);
+                  }
+                }
+              }}
+              aria-label="Target Build Variant"
+              className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white font-semibold text-[#0B2A4A] disabled:opacity-50"
             >
-              Automatic
-            </button>
-            <button
-              onClick={() => setSequenceSource('recorded')}
-              disabled={!hasRecorded}
-              title={hasRecorded ? 'Use your recorded sequence' : 'Record a sequence first'}
-              className={`py-1.5 rounded border font-semibold disabled:opacity-40 ${
-                sequenceSource === 'recorded'
-                  ? 'bg-[#3F7CCB] text-white border-[#3F7CCB]'
-                  : 'bg-white border-slate-300 text-slate-700'
-              }`}
-            >
-              My recorded sequence
-            </button>
-          </div>
+              {variantsList.map((v) => (
+                <option key={v.variant_id} value={v.variant_id}>
+                  {v.name} ({v.steps.length} steps{v.is_baseline ? ' • Baseline' : ''})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => setSequenceSource('automatic')}
+                disabled={!!isRunning}
+                className={`py-1.5 rounded border font-semibold ${
+                  sequenceSource === 'automatic'
+                    ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]'
+                    : 'bg-white border-slate-300 text-slate-700'
+                }`}
+              >
+                Automatic
+              </button>
+              <button
+                onClick={() => setSequenceSource('recorded')}
+                disabled={!hasRecorded || !!isRunning}
+                title={hasRecorded ? 'Use your recorded sequence' : 'Record a sequence first'}
+                className={`py-1.5 rounded border font-semibold disabled:opacity-40 ${
+                  sequenceSource === 'recorded'
+                    ? 'bg-[#3F7CCB] text-white border-[#3F7CCB]'
+                    : 'bg-white border-slate-300 text-slate-700'
+                }`}
+              >
+                My recorded sequence
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Sub-Assembly Choosing Option */}
@@ -880,9 +960,11 @@ export const ExportPdfModal: React.FC<{
                   <input
                     type="text"
                     value={mode === '3d' ? filename3d : staticFilename}
-                    onChange={(e) =>
-                      mode === '3d' ? setFilename3d(e.target.value) : setStaticFilename(e.target.value)
-                    }
+                    onChange={(e) => {
+                      setFilenameEdited(true);
+                      if (mode === '3d') setFilename3d(e.target.value);
+                      else setStaticFilename(e.target.value);
+                    }}
                     className="w-full px-2.5 py-1.5 border border-slate-300 rounded"
                   />
                 </div>
@@ -951,11 +1033,12 @@ export const ExportPdfModal: React.FC<{
                     3D PNG
                   </button>
                   <button
-                    disabled={exportBlocked}
+                    disabled={exportBlocked || !!isRunning}
                     onClick={async () => {
                       if (!(await ensureSavedBeforeExport())) return;
+                      const variantParam = selectedVariantId ? `&variant_id=${encodeURIComponent(selectedVariantId)}` : '';
                       window.open(
-                        `/api/export/${result.file_hash}/interactive-html?sequence_source=${sequenceSource}&output_dir=${encodeURIComponent(outputDir)}&warnings_acknowledged=${warningsAcknowledged}`,
+                        `/api/export/${result.file_hash}/interactive-html?sequence_source=${sequenceSource}${variantParam}&output_dir=${encodeURIComponent(outputDir)}&warnings_acknowledged=${warningsAcknowledged}&state_hash=${encodeURIComponent(latestStateHashRef.current)}`,
                         '_blank'
                       );
                     }}
@@ -966,10 +1049,10 @@ export const ExportPdfModal: React.FC<{
                     3D HTML
                   </button>
                   <button
-                    disabled={exportBlocked}
+                    disabled={exportBlocked || !!isRunning}
                     onClick={async () => {
                       if (!(await ensureSavedBeforeExport())) return;
-                      window.open(`/api/export/${result.file_hash}/bundle?warnings_acknowledged=${warningsAcknowledged}`, '_blank');
+                      window.open(`/api/export/${result.file_hash}/bundle?warnings_acknowledged=${warningsAcknowledged}&state_hash=${encodeURIComponent(latestStateHashRef.current)}`, '_blank');
                     }}
                     className="px-2.5 py-1.5 rounded border border-slate-300 hover:bg-slate-50 font-semibold flex items-center gap-1 disabled:opacity-45"
                     title="Download portable .stepasm project archive"
@@ -984,7 +1067,13 @@ export const ExportPdfModal: React.FC<{
                   className="px-4 py-1.5 rounded bg-[#E4572E] hover:bg-[#cc4a23] text-white font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                 >
                   <FileDown size={14} />
-                  {mode === '3d' ? 'Export Interactive 3D PDF' : 'Generate Instruction PDF'}
+                  {dirty
+                    ? mode === '3d'
+                      ? 'Save & Export 3D PDF'
+                      : 'Save & Export PDF'
+                    : mode === '3d'
+                      ? 'Export Interactive 3D PDF'
+                      : 'Generate Instruction PDF'}
                 </button>
               </div>
             </>

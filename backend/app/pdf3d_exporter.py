@@ -12,7 +12,7 @@ import numpy as np
 
 from .browser_utils import launch_chromium_browser
 from .models import AssemblyNode, ImportResult
-from .pdf_exporter import _build_part_no_resolver, _resolve_steps_for_export, export_interactive_html, export_pdf_and_pngs
+from .pdf_exporter import _build_export_provenance_lines, _build_part_no_resolver, _resolve_steps_for_export, export_interactive_html, export_pdf_and_pngs
 from .u3d_writer import QualityTier, build_u3d_bytes
 
 
@@ -146,6 +146,7 @@ def _build_cover_pdf_bytes(
     poster_png: Optional[bytes],
     include_step_list: bool,
     sequence_source: Literal["automatic", "recorded"] = "automatic",
+    cache_dir: Optional[Path] = None,
 ) -> bytes:
     """Build A3 landscape Page 1 with title, BOM table, optional step list, and poster fallback."""
     from reportlab.lib import colors
@@ -217,15 +218,25 @@ def _build_cover_pdf_bytes(
     tbl.drawOn(c, rx, h - 64 - th)
 
     cover_steps, _ = _resolve_steps_for_export(result, sequence_source)
+    prov_lines = _build_export_provenance_lines(result, cache_dir, sequence_source, cover_steps)
     if include_step_list and cover_steps:
-        sy = max(86, h - 82 - th)
+        sy = max(116, h - 82 - th)
         c.setFont("Helvetica-Bold", 9)
         c.drawString(rx, sy, f"3D Preset Step Views ({len(cover_steps)} steps):")
         c.setFont("Helvetica", 7.5)
         for idx, s in enumerate(cover_steps[:10]):
-            if sy - 12 - idx * 10 < 68:
+            if sy - 12 - idx * 10 < 106:
                 break
             c.drawString(rx, sy - 12 - idx * 10, s.title[:58])
+    if prov_lines:
+        py = 96
+        c.setFont("Helvetica-Bold", 7.5)
+        for pline in prov_lines[:4]:
+            if py < 64:
+                break
+            c.drawString(rx, py, pline[:86])
+            c.setFont("Helvetica", 7.0)
+            py -= 9
 
     # Bottom-left legend (accurate for PDF 1.7 /3DNode visibility + exploded states)
     c.setFillColorRGB(0.33, 0.33, 0.33)
@@ -342,6 +353,7 @@ def export_3d_pdf(
         poster_png,
         include_step_list=(scope != "whole"),
         sequence_source=sequence_source,
+        cache_dir=cache_dir,
     )
     reader = PdfReader(io.BytesIO(cover_bytes))
     writer = PdfWriter()

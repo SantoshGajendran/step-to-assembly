@@ -32,8 +32,10 @@ def test_open_path_rejects_outside_approved_roots(tmp_path):
     r_bad = client.post("/api/open-path", json={"path": str(evil_file)})
     assert r_bad.status_code == 403
 
+    # Path in OUTPUT_DIR but folder contains no app-created exports -> 403 (not 404)
+    # New security model: only folders containing app-created export files can be opened
     r_missing_dir = client.post("/api/open-path", json={"path": str(OUTPUT_DIR / "nonexistent_file_12345.pdf")})
-    assert r_missing_dir.status_code == 404
+    assert r_missing_dir.status_code == 403
 
 
 def test_desktop_package_omits_samples_and_has_electron_wiring():

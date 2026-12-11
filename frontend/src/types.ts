@@ -1,5 +1,6 @@
 export type UnitChoice = 'mm' | 'inch' | 'm';
 export type UpAxisChoice = '+Y' | '+Z' | '-Y' | '-Z';
+export type LineAxisChoice = '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z';
 
 export interface BoundingBox {
   min: [number, number, number];
@@ -159,24 +160,87 @@ export interface AssemblyStep {
   camera?: StepCamera | null;
 }
 
+export interface MountingTreeNode {
+  unit_id: string;
+  parent_unit_id?: string | null;
+  parent_reason: 'joint' | 'support' | 'contact' | 'fallback';
+  confidence: number;
+  unsupported: boolean;
+  child_unit_ids: string[];
+}
+
+export interface MountingTree {
+  root_unit_id: string;
+  nodes: MountingTreeNode[];
+  cross_edges: PrecedenceEdge[];
+  warnings: string[];
+  state_hash: string;
+}
+
 export interface RecordedSequence {
   steps: AssemblyStep[];
   base_unit_id?: string | null;
   base_instance_path?: string | null;
   updated_at?: string | null;
+  raw_steps?: AssemblyStep[];
+  provenance?: SequenceProvenance | null;
+}
+
+export interface RunSpec {
+  request_id: string;
+  requested_strategy: SequenceStrategyChoice;
+  resolved_strategy?: SequenceStrategyChoice | null;
+  algorithm_version: string;
+  objective_metric_version: string;
+  profile: CategoryProfileChoice;
+  fastener_order: 'after_host' | 'batch_end';
+  granularity: 'units' | 'leaves';
+  mode: 'full' | 'remaining' | 'selection';
+  effective_anchor_unit_id?: string | null;
+  effective_anchor_instance_path?: string | null;
+  line_axis?: LineAxisChoice | null;
+  exposure_band_margin: number;
+  input_state_hash: string;
+}
+
+export interface SequenceProvenance {
+  run_spec?: RunSpec | null;
+  raw_sequence_fingerprint: string;
+  final_sequence_fingerprint: string;
+  strategy_conformance:
+    | 'honored'
+    | 'repaired_not_honored'
+    | 'modified'
+    | 'conflict'
+    | 'legacy_unknown';
+  physical_status: 'clean' | 'unresolved';
+  repair_diff: Array<Record<string, unknown>>;
+  generation_state:
+    | 'not_generated'
+    | 'generated'
+    | 'repairing'
+    | 'validating'
+    | 'valid'
+    | 'needs_review'
+    | 'invalid'
+    | 'simulating'
+    | 'simulated';
 }
 
 export interface SequenceMatchReport {
   matched_count: number;
   missing_parts: string[];
   new_parts: string[];
+  auto_applied_ids?: string[];
+  review_queue_ids?: string[];
 }
 
 export interface PrecedenceEdge {
   before_unit_id: string;
   after_unit_id: string;
-  reason: 'support' | 'fastener' | 'geometry' | 'user' | 'collision';
+  reason: 'support' | 'fastener' | 'tool_cone' | 'geometry' | 'user' | 'collision';
   confirmed: boolean;
+  edge_kind?: 'tree' | 'cross_edge';
 }
 
 export interface PrecedenceDAG {
@@ -202,7 +266,9 @@ export type SequenceStrategyChoice =
   | 'inside_out'
   | 'subassembly_first'
   | 'axial_stack'
-  | 'line_sweep';
+  | 'line_sweep'
+  | 'mounting_tree_dfs'
+  | 'mounting_tree_bfs';
 
 export type CategoryProfileChoice =
   | 'generic'
@@ -231,6 +297,10 @@ export interface SequenceDiagnosticIssue {
 export interface StrategyScore {
   id: Exclude<SequenceStrategyChoice, 'auto'>;
   label: string;
+  status?: 'completed' | 'timed_out' | 'failed' | 'skipped' | 'cancelled';
+  termination_reason?: string;
+  elapsed_ms?: number;
+  hard_valid?: boolean;
   warnings: number;
   unresolved_errors?: number;
   unresolved_warnings?: number;
@@ -274,7 +344,7 @@ export interface ProjectSettings {
   fastener_order?: 'after_host' | 'batch_end';
   line_axis?: '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z' | null;
   exposure_band_margin?: number;
-  role_overrides?: Record<string, 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door'>;
+  role_overrides?: Record<string, 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door' | 'fastener'>;
   anchor_unit_id?: string | null;
   anchor_instance_path?: string | null;
   anchor_part_no?: string | null;
@@ -284,6 +354,61 @@ export interface ProjectSettings {
   joints?: JointSpec[];
   learned_rules?: SequenceConstraint[];
   solver_rule_version?: number;
+}
+
+export interface BuildVariant {
+  variant_id: string;
+  name: string;
+  description?: string;
+  is_baseline?: boolean;
+  steps: AssemblyStep[];
+  raw_steps?: AssemblyStep[];
+  provenance?: SequenceProvenance | null;
+  sequence_strategy?: SequenceStrategyChoice;
+  category_profile?: CategoryProfileChoice;
+  fastener_order?: 'after_host' | 'batch_end';
+  line_axis?: LineAxisChoice | null;
+  exposure_band_margin?: number;
+  role_overrides?: Record<string, 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door' | 'fastener'> | null;
+  sequence_constraints?: SequenceConstraint[] | null;
+  included_subassembly_ids?: string[] | null;
+  include_subassemblies?: boolean;
+  strategy_alternatives?: StrategyScore[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface VariantCompareMeta {
+  variant_id: string;
+  name: string;
+  is_baseline: boolean;
+  strategy_used: string;
+  strategy_conformance: string;
+  step_count: number;
+  covered_leaves: number;
+  unresolved_count: number;
+  sim_badge: SimulationBadge;
+}
+
+export interface VariantCompareResponse {
+  variant_a: VariantCompareMeta;
+  variant_b: VariantCompareMeta;
+  kendall_tau_distance: number;
+  kendall_tau_pairs: number;
+  kendall_tau_normalized: number;
+  step_count_delta: number;
+  moved_parts: Array<{
+    unit_id: string;
+    part_no: string;
+    from_step: number | null;
+    to_step: number | null;
+  }>;
+  direction_diffs: Array<{
+    unit_id: string;
+    part_no: string;
+    dir_a: number[];
+    dir_b: number[];
+  }>;
 }
 
 export interface ImportResult {
@@ -303,10 +428,14 @@ export interface ImportResult {
   steps: AssemblyStep[];
   recorded_sequence?: RecordedSequence | null;
   sequence_match_report?: SequenceMatchReport | null;
+  build_variants?: BuildVariant[];
+  active_variant_id?: string | null;
   settings: ProjectSettings;
   project_file_path?: string | null;
   checks: ModelChecks;
+  mounting_tree?: MountingTree | null;
   glb_files: Record<string, string>;
+  state_hash?: string;
 }
 
 export interface JobStatus {
@@ -356,6 +485,8 @@ export interface ProjectDraft {
   sequence_source: 'automatic' | 'recorded';
   steps: AssemblyStep[];
   recorded_steps: AssemblyStep[];
+  build_variants?: BuildVariant[];
+  active_variant_id?: string | null;
   settings: ProjectSettings;
   undo_stack: Array<Record<string, unknown>>;
   redo_stack: Array<Record<string, unknown>>;
@@ -373,6 +504,7 @@ export interface ExportReadinessReport {
   duplicate_leaf_ids: string[];
   unresolved_unit_ids: string[];
   blank_title_steps: Array<{ step_number: number; title: string }>;
+  unchecked_items?: Array<{ unit_id: string; part_no: string; reason: string; step_number: number }>;
   blockers?: string[];
   can_export?: boolean;
   ready: boolean;
@@ -438,18 +570,21 @@ export interface SimulationDisagreement {
 }
 
 export interface SimulationBadge {
-  status: 'passed' | 'stale' | 'failed' | 'not_simulated';
+  status: 'passed' | 'passed_with_unchecked' | 'stale' | 'failed' | 'not_simulated';
   label: string;
+  variant_id?: string | null;
   step_state_hash: string;
   saved_state_hash: string;
   simulator_version: string;
   verdict?: 'green' | 'amber' | 'red' | null;
   assumptions: string[];
+  unchecked_items?: Array<{ unit_id: string; reason: string }>;
   timestamp?: string | null;
 }
 
 export interface SimulationReport {
   simulator_version: string;
+  variant_id?: string | null;
   state_source: 'live_request' | 'saved_project';
   assumptions: string[];
   step_state_hash: string;
@@ -470,6 +605,9 @@ export interface SimulationReport {
   duplicate_unit_ids?: string[];
   missing_unit_ids?: string[];
   endpoint_mismatch_unit_ids?: string[];
+  geometry_exempt_unit_ids?: string[];
+  tool_access_unchecked_unit_ids?: string[];
+  unchecked_items?: Array<{ unit_id: string; reason: string }>;
   total_reorientations?: number;
   max_parts_held_estimate?: number;
   prefix_cache_hits?: number;

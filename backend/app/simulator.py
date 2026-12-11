@@ -16,6 +16,7 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal, Optional
@@ -36,16 +37,17 @@ from .models import (
     SimulationReport,
     SimulationStepReport,
     atomic_write_text,
+    SIMULATOR_VERSION,
 )
 from .step_parser import PARSER_VERSION
-
-SIMULATOR_VERSION = "1.1.0"
 PREFIX_CACHE_SCHEMA_VERSION = 2
 MAX_PREFIX_CACHE_ENTRIES = 500
 logger = logging.getLogger(__name__)
 
 _PREFIX_CACHE_LOCKS_GUARD = threading.Lock()
 _PREFIX_CACHE_LOCKS: dict[str, threading.Lock] = {}
+_PREFIX_CACHE_ACCESS_ORDER: "OrderedDict[str, int]" = OrderedDict()
+_PREFIX_CACHE_ACCESS_SEQ = 0
 
 
 def _prefix_cache_lock(cache_dir: Path, file_hash: str) -> threading.Lock:
@@ -82,6 +84,11 @@ def _load_prefix_entry(cache_dir: Path, file_hash: str, prefix_hash: str) -> Opt
             os.utime(path, None)
         except OSError as exc:
             logger.warning("Could not refresh simulation prefix cache age for %s: %s", path.name, exc)
+        global _PREFIX_CACHE_ACCESS_SEQ
+        _PREFIX_CACHE_ACCESS_SEQ += 1
+        key = str(path)
+        _PREFIX_CACHE_ACCESS_ORDER[key] = _PREFIX_CACHE_ACCESS_SEQ
+        _PREFIX_CACHE_ACCESS_ORDER.move_to_end(key)
         return entry["step_report"]
 
 
@@ -101,10 +108,27 @@ def _store_prefix_entry(
     with _prefix_cache_lock(cache_dir, file_hash):
         try:
             atomic_write_text(path, json.dumps(payload, separators=(",", ":"), sort_keys=True))
+            global _PREFIX_CACHE_ACCESS_SEQ
+            _PREFIX_CACHE_ACCESS_SEQ += 1
+            key = str(path)
+            _PREFIX_CACHE_ACCESS_ORDER[key] = _PREFIX_CACHE_ACCESS_SEQ
+            _PREFIX_CACHE_ACCESS_ORDER.move_to_end(key)
             entries = list(directory.glob("*.json"))
             if len(entries) > MAX_PREFIX_CACHE_ENTRIES:
-                entries.sort(key=lambda item: item.stat().st_mtime_ns)
-                for stale_path in entries[: len(entries) - MAX_PREFIX_CACHE_ENTRIES]:
+                tracked = {
+                    str(entry): entry
+                    for entry in entries
+                }
+                stale_count = len(entries) - MAX_PREFIX_CACHE_ENTRIES
+                recent_keys = [
+                    tracked_key
+                    for tracked_key in _PREFIX_CACHE_ACCESS_ORDER
+                    if tracked_key in tracked
+                ]
+                for stale_key in recent_keys[:stale_count]:
+                    stale_path = tracked.get(stale_key)
+                    if stale_path is None:
+                        continue
                     try:
                         stale_path.unlink()
                     except OSError as exc:
@@ -138,6 +162,7 @@ def compute_step_state_hash(
     steps: list[AssemblyStep],
     settings: ProjectSettings,
     granularity: str = "units",
+    variant_id: Optional[str] = None,
 ) -> str:
     """Hash the full saved project state so any edit invalidates the simulation badge."""
     leaves = sorted(_collect_leaves(tree), key=lambda leaf: (leaf.instance_path, leaf.id))
@@ -145,6 +170,7 @@ def compute_step_state_hash(
         "simulator_version": SIMULATOR_VERSION,
         "parser_version": PARSER_VERSION,
         "granularity": granularity,
+        "variant_id": variant_id,
         "settings": {
             "up_axis": settings.up_axis,
             "build_axis": settings.build_axis,
@@ -552,7 +578,26 @@ def _check_gravity_support(
     margin = max(2.0, contact_tol + 1.5)
 
     # Check support against placed units (contact beneath/around unit + floor of placed set)
-    global_min = min(float(np.min((np.array([[x, y, z] for x in (unit_data[p]["bounds"][0][0], unit_data[p]["bounds"][1][0]) for y in (unit_data[p]["bounds"][0][1], unit_data[p]["bounds"][1][1]) for z in (unit_data[p]["bounds"][0][2], unit_data[p]["bounds"][1][2])]) @ up_vec))) for p in placed_ids_before if len(unit_data[p]["tris"]) > 0)
+    placed_mins = [
+        float(
+            np.min(
+                (
+                    np.array(
+                        [
+                            [x, y, z]
+                            for x in (unit_data[p]["bounds"][0][0], unit_data[p]["bounds"][1][0])
+                            for y in (unit_data[p]["bounds"][0][1], unit_data[p]["bounds"][1][1])
+                            for z in (unit_data[p]["bounds"][0][2], unit_data[p]["bounds"][1][2])
+                        ]
+                    )
+                    @ up_vec
+                )
+            )
+        )
+        for p in placed_ids_before
+        if p in unit_data and len(unit_data[p]["tris"]) > 0
+    ]
+    global_min = min(placed_mins) if placed_mins else u_min
     if u_min <= global_min + margin:
         return True, "Supported on base/ground datum"
 
@@ -705,17 +750,34 @@ def _check_tool_cone(
     return result, blockers, cone_seg, checked
 
 
-def save_simulation_report(cache_dir: Path, file_hash: str, report: SimulationReport) -> Path:
-    """Persist SimulationReport to cache_dir/file_hash/simulation_report.json."""
-    out = cache_dir / file_hash / "simulation_report.json"
+def _sim_report_path(cache_dir: Path, file_hash: str, variant_id: Optional[str] = None) -> Path:
+    if variant_id:
+        safe_vid = re.sub(r"[^a-zA-Z0-9_-]", "_", variant_id)
+        return cache_dir / file_hash / f"sim_report_{safe_vid}.json"
+    return cache_dir / file_hash / "simulation_report.json"
+
+
+def save_simulation_report(
+    cache_dir: Path,
+    file_hash: str,
+    report: SimulationReport,
+    variant_id: Optional[str] = None,
+) -> Path:
+    """Persist SimulationReport to cache_dir/file_hash/sim_report_<variant_id>.json (or simulation_report.json)."""
+    vid = variant_id if variant_id is not None else getattr(report, "variant_id", None)
+    out = _sim_report_path(cache_dir, file_hash, vid)
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(out, report.model_dump_json(indent=2))
     return out
 
 
-def load_simulation_report(cache_dir: Path, file_hash: str) -> Optional[SimulationReport]:
+def load_simulation_report(
+    cache_dir: Path,
+    file_hash: str,
+    variant_id: Optional[str] = None,
+) -> Optional[SimulationReport]:
     """Load persisted SimulationReport if available."""
-    p = cache_dir / file_hash / "simulation_report.json"
+    p = _sim_report_path(cache_dir, file_hash, variant_id)
     if not p.exists():
         return None
     try:
@@ -730,13 +792,15 @@ def compute_simulation_badge(
     settings: ProjectSettings,
     report: Optional[SimulationReport] = None,
     granularity: str = "units",
+    variant_id: Optional[str] = None,
 ) -> SimulationBadge:
     """Compute Phase 5 export badge strictly from the saved project state."""
-    saved_hash = compute_step_state_hash(tree, steps, settings, granularity=granularity)
+    saved_hash = compute_step_state_hash(tree, steps, settings, granularity=granularity, variant_id=variant_id)
     if report is None:
         return SimulationBadge(
             status="not_simulated",
             label="Not simulated",
+            variant_id=variant_id,
             saved_state_hash=saved_hash,
             simulator_version=SIMULATOR_VERSION,
         )
@@ -744,6 +808,7 @@ def compute_simulation_badge(
         return SimulationBadge(
             status="stale",
             label="Stale — project edited since last simulation",
+            variant_id=variant_id,
             step_state_hash=report.step_state_hash,
             saved_state_hash=saved_hash,
             simulator_version=report.simulator_version,
@@ -762,6 +827,22 @@ def compute_simulation_badge(
         return SimulationBadge(
             status="failed",
             label="Failed or incomplete simulation checks",
+            variant_id=variant_id,
+            step_state_hash=report.step_state_hash,
+            saved_state_hash=saved_hash,
+            simulator_version=report.simulator_version,
+            verdict=report.verdict,
+            assumptions=report.assumptions,
+            timestamp=report.timestamp or None,
+            sequence_complete=report.sequence_complete,
+            physical_verification_complete=report.physical_verification_complete,
+        )
+    unchecked_count = len(getattr(report, "unchecked_items", []) or [])
+    if report.verdict == "amber" or unchecked_count > 0:
+        return SimulationBadge(
+            status="passed_with_unchecked",
+            label=f"Passed with {unchecked_count} unchecked item{'s' if unchecked_count != 1 else ''}",
+            variant_id=variant_id,
             step_state_hash=report.step_state_hash,
             saved_state_hash=saved_hash,
             simulator_version=report.simulator_version,
@@ -774,6 +855,7 @@ def compute_simulation_badge(
     return SimulationBadge(
         status="passed",
         label="Passed under stated assumptions",
+        variant_id=variant_id,
         step_state_hash=report.step_state_hash,
         saved_state_hash=saved_hash,
         simulator_version=report.simulator_version,
@@ -797,6 +879,7 @@ def simulate_sequence(
     validator_out: Optional[dict] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    variant_id: Optional[str] = None,
 ) -> SimulationReport:
     """Run independent kinematic simulation across all steps using full-resolution meshes."""
     return _simulate_sequence_impl(
@@ -811,11 +894,16 @@ def simulate_sequence(
         validator_out=validator_out,
         progress_cb=progress_cb,
         cancel_check=cancel_check,
+        variant_id=variant_id,
     )
 
 
+_MAX_SIM_MESH_BYTES = int(os.environ.get("STEP_SIM_MAX_MESH_BYTES", str(128 * 1024 * 1024)))
+_MAX_SIM_MESH_FACES = int(os.environ.get("STEP_SIM_MAX_MESH_FACES", "1500000"))
+
+
 def _simulate_sequence_impl(
-    tree: UnitNode,
+    tree: AssemblyNode,
     cache_dir: Path,
     file_hash: str,
     glb_files: dict[str, str],
@@ -826,6 +914,7 @@ def _simulate_sequence_impl(
     validator_out: Optional[dict] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    variant_id: Optional[str] = None,
 ) -> SimulationReport:
     t_start = time.perf_counter()
     eff_settings = settings or ProjectSettings()
@@ -833,9 +922,25 @@ def _simulate_sequence_impl(
     contact_tol = float(eff_settings.tolerance_mm)
     suppressed = set(eff_settings.suppressed_leaf_ids or [])
 
-    # Collect units & load full-resolution meshes
+    # Collect units & load full-resolution meshes (supporting top-level units, leaf granularity, and mixed nodes)
+    all_nodes_by_id: dict[str, AssemblyNode] = {}
+    stack_nodes: list[AssemblyNode] = list(tree.children)
+    while stack_nodes:
+        nd = stack_nodes.pop()
+        all_nodes_by_id[nd.id] = nd
+        if nd.children:
+            stack_nodes.extend(nd.children)
+
     units = [u for u in tree.children if not ({l.id for l in _collect_leaves(u)}.issubset(suppressed))]
     unit_by_id = {u.id: u for u in units}
+    for st in steps:
+        for sp in st.parts:
+            if sp.unit_id not in unit_by_id and sp.unit_id in all_nodes_by_id:
+                cand_u = all_nodes_by_id[sp.unit_id]
+                cand_leaves = {l.id for l in _collect_leaves(cand_u)}
+                if not cand_leaves.issubset(suppressed):
+                    units.append(cand_u)
+                    unit_by_id[cand_u.id] = cand_u
     mesh_dir = cache_dir / file_hash / "meshes"
     raw_meshes: dict[str, trimesh.Trimesh] = {}
     mesh_load_errors: dict[str, tuple[str, str]] = {}
@@ -844,8 +949,21 @@ def _simulate_sequence_impl(
             p = mesh_dir / f"{mid}.glb"
             if p.exists():
                 try:
+                    file_bytes = p.stat().st_size
+                    if file_bytes > _MAX_SIM_MESH_BYTES:
+                        mesh_load_errors[mid] = (
+                            "corrupt",
+                            f"Mesh exceeds size limit ({file_bytes} > {_MAX_SIM_MESH_BYTES} bytes).",
+                        )
+                        continue
                     tm = trimesh.load(str(p), force="mesh")
                     if isinstance(tm, trimesh.Trimesh):
+                        if len(tm.faces) > _MAX_SIM_MESH_FACES:
+                            mesh_load_errors[mid] = (
+                                "corrupt",
+                                f"Mesh face count exceeds limit ({len(tm.faces)} > {_MAX_SIM_MESH_FACES}).",
+                            )
+                            continue
                         raw_meshes[mid] = tm
                     else:
                         mesh_load_errors[mid] = ("corrupt", "Mesh loader returned unsupported geometry.")
@@ -1217,6 +1335,8 @@ def _simulate_sequence_impl(
             samples_checked = 0
 
             for seg_i, seg in enumerate(segs):
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Simulation cancelled by user.")
                 p_start = np.array(seg.start_offset, dtype=np.float64)
                 p_end = np.array(seg.end_offset, dtype=np.float64)
                 seg_vec = p_end - p_start
@@ -1228,6 +1348,8 @@ def _simulate_sequence_impl(
 
                 t_pos = 0.0
                 while t_pos <= 1.0 + 1e-9:
+                    if cancel_check and cancel_check():
+                        raise RuntimeError("Simulation cancelled by user.")
                     t_clamped = min(1.0, t_pos)
                     off = p_start + seg_vec * t_clamped
                     samples_checked += 1
@@ -1335,7 +1457,7 @@ def _simulate_sequence_impl(
                     verdict = "amber"
                 reason = f"{reason}; {fast_msg}"
             if not supported and verdict != "red":
-                verdict = "amber"
+                verdict = "red"
                 reason = f"{reason}; {sup_note}"
             if not tool_checked:
                 verdict = "red"
@@ -1518,9 +1640,27 @@ def _simulate_sequence_impl(
     tool_unchecked_uids = sorted(
         {pr.unit_id for sr in step_reports for pr in sr.parts if not pr.tool_access_checked}
     )
+    unchecked_items: list[dict] = []
+    for uid in geometry_exempt_uids:
+        unchecked_items.append({
+            "unit_id": uid,
+            "reason": "explicit_user_geometry_exemption",
+        })
+    for uid in tool_unchecked_uids:
+        unchecked_items.append({
+            "unit_id": uid,
+            "reason": "tool_cone_check_unavailable",
+        })
+    for sr in step_reports:
+        for pr in sr.parts:
+            if pr.confidence in {"heuristic", "guessed"}:
+                unchecked_items.append({
+                    "unit_id": pr.unit_id,
+                    "reason": f"unconfirmed_joint_or_support:{pr.confidence}",
+                })
     sequence_complete = not dup_uids and not miss_uids and not unresolved_uids
     physical_verification_complete = (
-        not geometry_unchecked_uids and not tool_unchecked_uids and not endpoint_mismatch
+        not geometry_unchecked_uids and not endpoint_mismatch
     )
     completeness_ok = sequence_complete and physical_verification_complete
 
@@ -1533,6 +1673,7 @@ def _simulate_sequence_impl(
 
     rep = SimulationReport(
         simulator_version=SIMULATOR_VERSION,
+        variant_id=variant_id,
         state_source=state_source,
         assumptions=[
             "Rigid parts moving along straight or 2-segment paths (no springs, snap-fits, or cables).",
@@ -1544,7 +1685,7 @@ def _simulate_sequence_impl(
                 for uid, reason in sorted(geometry_exemptions.items())
             ],
         ],
-        step_state_hash=compute_step_state_hash(tree, steps, eff_settings),
+        step_state_hash=compute_step_state_hash(tree, steps, eff_settings, variant_id=variant_id),
         fit_tolerance_mm=fit_tol,
         tolerance_mm=contact_tol,
         verdict=overall,
@@ -1566,6 +1707,7 @@ def _simulate_sequence_impl(
         geometry_error_messages=geometry_error_messages,
         geometry_exempt_unit_ids=geometry_exempt_uids,
         tool_access_unchecked_unit_ids=tool_unchecked_uids,
+        unchecked_items=unchecked_items,
         unresolved_unit_ids=unresolved_uids,
         total_reorientations=total_reorientations,
         max_parts_held_estimate=max_parts_held_est,
@@ -1574,7 +1716,7 @@ def _simulate_sequence_impl(
     )
     if state_source == "saved_project" and unit_meshes_override is None:
         try:
-            save_simulation_report(cache_dir, file_hash, rep)
+            save_simulation_report(cache_dir, file_hash, rep, variant_id=variant_id)
         except Exception:
             pass
     return rep

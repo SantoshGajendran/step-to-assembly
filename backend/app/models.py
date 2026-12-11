@@ -52,6 +52,10 @@ UNIT_DISPLAY_SCALE: dict[str, float] = {
     "m": 0.001,
 }
 
+# Centralized version constants
+CURRENT_SOLVER_RULE_VERSION: int = 3
+SIMULATOR_VERSION: str = "1.1.0"
+
 
 def normalize_units(raw: object) -> UnitChoice:
     """Migrate legacy free-text unit labels to canonical mm / inch / m."""
@@ -154,6 +158,7 @@ class StepPart(BaseModel):
     confidence: Optional[float] = None
     explode_override: bool = False
     item_no: Optional[int] = None
+    volume_mm3: float = 0.0
     manual_insertion: bool = False
     manual_reason: Optional[str] = None
     manual_fingerprint: Optional[str] = None
@@ -208,14 +213,90 @@ class FastenerBinding(BaseModel):
 class PrecedenceEdge(BaseModel):
     before_unit_id: str
     after_unit_id: str
-    reason: Literal["support", "fastener", "geometry", "user", "collision"] = "geometry"
+    reason: Literal["support", "fastener", "tool_cone", "geometry", "user", "collision"] = "geometry"
     confirmed: bool = False
+    edge_kind: Literal["tree", "cross_edge"] = "cross_edge"
 
 
 class PrecedenceDAG(BaseModel):
     nodes: list[str] = Field(default_factory=list)
     edges: list[PrecedenceEdge] = Field(default_factory=list)
     acyclic: bool = True
+
+
+class MountingTreeNode(BaseModel):
+    unit_id: str
+    parent_unit_id: Optional[str] = None
+    parent_reason: Literal["joint", "support", "contact", "fallback"] = "fallback"
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    unsupported: bool = False
+    child_unit_ids: list[str] = Field(default_factory=list)
+
+
+class MountingTree(BaseModel):
+    root_unit_id: str
+    nodes: list[MountingTreeNode] = Field(default_factory=list)
+    cross_edges: list[PrecedenceEdge] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    state_hash: str = ""
+
+
+SequenceStrategyChoice = Literal[
+    "auto",
+    "beam",
+    "outside_in",
+    "bottom_up",
+    "inside_out",
+    "subassembly_first",
+    "axial_stack",
+    "exposure_peel",
+    "line_sweep",
+    "mounting_tree_dfs",
+    "mounting_tree_bfs",
+]
+
+
+class RunSpec(BaseModel):
+    request_id: str = ""
+    requested_strategy: SequenceStrategyChoice = "auto"
+    resolved_strategy: Optional[SequenceStrategyChoice] = None
+    algorithm_version: str = "sequence-engine-v1"
+    objective_metric_version: str = "objective-v1"
+    profile: Literal["generic", "enclosure", "mechanical_frame", "electrical_panel"] = "generic"
+    fastener_order: Literal["after_host", "batch_end"] = "after_host"
+    granularity: Literal["units", "leaves"] = "units"
+    mode: Literal["full", "remaining", "selection"] = "remaining"
+    effective_anchor_unit_id: Optional[str] = None
+    effective_anchor_instance_path: Optional[str] = None
+    line_axis: Optional[LineAxisChoice] = None
+    exposure_band_margin: float = Field(default=0.25, ge=0.0, le=1.0)
+    input_state_hash: str = ""
+
+
+class SequenceProvenance(BaseModel):
+    run_spec: Optional[RunSpec] = None
+    raw_sequence_fingerprint: str = ""
+    final_sequence_fingerprint: str = ""
+    strategy_conformance: Literal[
+        "honored",
+        "repaired_not_honored",
+        "modified",
+        "conflict",
+        "legacy_unknown",
+    ] = "legacy_unknown"
+    physical_status: Literal["clean", "unresolved"] = "unresolved"
+    repair_diff: list[dict] = Field(default_factory=list)
+    generation_state: Literal[
+        "not_generated",
+        "generated",
+        "repairing",
+        "validating",
+        "valid",
+        "needs_review",
+        "invalid",
+        "simulating",
+        "simulated",
+    ] = "not_generated"
 
 
 class AssemblyStep(BaseModel):
@@ -247,12 +328,16 @@ class RecordedSequence(BaseModel):
     base_unit_id: Optional[str] = None
     base_instance_path: Optional[str] = None
     updated_at: Optional[str] = None
+    raw_steps: list[AssemblyStep] = Field(default_factory=list)
+    provenance: Optional[SequenceProvenance] = None
 
 
 class SequenceMatchReport(BaseModel):
     matched_count: int = 0
     missing_parts: list[str] = Field(default_factory=list)
     new_parts: list[str] = Field(default_factory=list)
+    auto_applied_ids: list[str] = Field(default_factory=list)
+    review_queue_ids: list[str] = Field(default_factory=list)
 
 
 class SequenceConstraint(BaseModel):
@@ -315,7 +400,7 @@ class ProjectSettings(BaseModel):
     sequence_constraints: list[SequenceConstraint] = Field(default_factory=list)
     item_numbers: dict[str, int] = Field(default_factory=dict)
     part_no_overrides: dict[str, str] = Field(default_factory=dict)
-    sequence_strategy: Literal["auto", "outside_in", "bottom_up", "inside_out", "subassembly_first", "axial_stack", "exposure_peel", "line_sweep", "beam"] = "auto"
+    sequence_strategy: SequenceStrategyChoice = "auto"
     category_profile: Literal["generic", "enclosure", "mechanical_frame", "electrical_panel"] = "generic"
     fastener_order: Literal["after_host", "batch_end"] = "after_host"
     line_axis: Optional[LineAxisChoice] = None
@@ -329,12 +414,34 @@ class ProjectSettings(BaseModel):
     reference_sequence: list[SequenceReferenceRow] = Field(default_factory=list)
     joints: list[JointSpec] = Field(default_factory=list)
     learned_rules: list[SequenceConstraint] = Field(default_factory=list)
-    solver_rule_version: int = 2
+    solver_rule_version: int = CURRENT_SOLVER_RULE_VERSION
 
     @field_validator("units", mode="before")
     @classmethod
     def _coerce_units(cls, v):
         return normalize_units(v)
+
+
+class BuildVariant(BaseModel):
+    variant_id: str
+    name: str
+    description: str = ""
+    is_baseline: bool = False
+    steps: list[AssemblyStep] = Field(default_factory=list)
+    raw_steps: list[AssemblyStep] = Field(default_factory=list)
+    provenance: Optional[SequenceProvenance] = None
+    sequence_strategy: SequenceStrategyChoice = "auto"
+    category_profile: Literal["generic", "enclosure", "mechanical_frame", "electrical_panel"] = "generic"
+    fastener_order: Literal["after_host", "batch_end"] = "after_host"
+    line_axis: Optional[LineAxisChoice] = None
+    exposure_band_margin: float = Field(default=0.25, ge=0.0, le=1.0)
+    role_overrides: Optional[dict[str, Literal["base", "upright", "deck", "inner", "panel", "door", "fastener"]]] = None
+    sequence_constraints: Optional[list[SequenceConstraint]] = None
+    included_subassembly_ids: Optional[list[str]] = None
+    include_subassemblies: bool = True
+    strategy_alternatives: list[dict] = Field(default_factory=list)
+    created_at: str = ""
+    updated_at: str = ""
 
 
 class ProjectFile(BaseModel):
@@ -343,6 +450,8 @@ class ProjectFile(BaseModel):
     filename: str
     steps: list[AssemblyStep]
     recorded_sequence: Optional[RecordedSequence] = None
+    build_variants: list[BuildVariant] = Field(default_factory=list)
+    active_variant_id: Optional[str] = None
     settings: ProjectSettings = Field(default_factory=ProjectSettings)
     up_axis_at_save: Optional[UpAxisChoice] = None
     updated_at: Optional[str] = None
@@ -356,6 +465,8 @@ class ProjectDraft(BaseModel):
     sequence_source: Literal["automatic", "recorded"] = "automatic"
     steps: list[AssemblyStep] = Field(default_factory=list)
     recorded_steps: list[AssemblyStep] = Field(default_factory=list)
+    build_variants: list[BuildVariant] = Field(default_factory=list)
+    active_variant_id: Optional[str] = None
     settings: ProjectSettings = Field(default_factory=ProjectSettings)
     undo_stack: list[dict] = Field(default_factory=list)
     redo_stack: list[dict] = Field(default_factory=list)
@@ -388,6 +499,7 @@ class ExportReadinessReport(BaseModel):
     duplicate_leaf_ids: list[str] = Field(default_factory=list)
     unresolved_unit_ids: list[str] = Field(default_factory=list)
     blank_title_steps: list[dict] = Field(default_factory=list)
+    unchecked_items: list[dict] = Field(default_factory=list)
     blockers: list[str] = Field(default_factory=list)
     can_export: bool = True
     ready: bool = True
@@ -410,10 +522,14 @@ class ImportResult(BaseModel):
     steps: list[AssemblyStep] = Field(default_factory=list)
     recorded_sequence: Optional[RecordedSequence] = None
     sequence_match_report: Optional[SequenceMatchReport] = None
+    build_variants: list[BuildVariant] = Field(default_factory=list)
+    active_variant_id: Optional[str] = None
     settings: ProjectSettings = Field(default_factory=ProjectSettings)
     project_file_path: Optional[str] = None
     checks: ModelChecks
+    mounting_tree: Optional[MountingTree] = None
     glb_files: dict[str, str] = Field(default_factory=dict)  # mesh_id -> relative URL
+    state_hash: str = ""
 
 
 class JobStatus(BaseModel):
@@ -505,11 +621,12 @@ class SimulationDisagreement(BaseModel):
 
 
 class SimulationBadge(BaseModel):
-    status: Literal["passed", "stale", "failed", "not_simulated"]
+    status: Literal["passed", "passed_with_unchecked", "stale", "failed", "not_simulated"]
     label: str
+    variant_id: Optional[str] = None
     step_state_hash: str = ""
     saved_state_hash: str = ""
-    simulator_version: str = "1.0.0"
+    simulator_version: str = SIMULATOR_VERSION
     verdict: Optional[Literal["green", "amber", "red"]] = None
     assumptions: list[str] = Field(default_factory=list)
     timestamp: Optional[str] = None
@@ -519,6 +636,7 @@ class SimulationBadge(BaseModel):
 
 class SimulationReport(BaseModel):
     simulator_version: str
+    variant_id: Optional[str] = None
     state_source: Literal["live_request", "saved_project"] = "live_request"
     assumptions: list[str] = Field(default_factory=list)
     step_state_hash: str
@@ -544,6 +662,7 @@ class SimulationReport(BaseModel):
     geometry_error_messages: dict[str, str] = Field(default_factory=dict)
     geometry_exempt_unit_ids: list[str] = Field(default_factory=list)
     tool_access_unchecked_unit_ids: list[str] = Field(default_factory=list)
+    unchecked_items: list[dict] = Field(default_factory=list)
     unresolved_unit_ids: list[str] = Field(default_factory=list)
     total_reorientations: int = 0
     max_parts_held_estimate: int = 0

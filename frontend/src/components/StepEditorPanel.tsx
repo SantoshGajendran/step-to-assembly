@@ -24,6 +24,7 @@ export const SequenceTriagePanel: React.FC<{
   onRemoveLearnedRule?: (idx: number) => void;
   forcedPrecedence?: [string, string, string][];
   deadlockSccs?: string[][];
+  advancedMode?: boolean;
 }> = ({
   validationNote,
   actionWarnings = [],
@@ -45,11 +46,13 @@ export const SequenceTriagePanel: React.FC<{
   onRemoveLearnedRule,
   forcedPrecedence = [],
   deadlockSccs = [],
+  advancedMode = false,
 }) => {
   const [showAllDiags, setShowAllDiags] = useState(false);
   const [showRungs, setShowRungs] = useState(false);
   const [showJoints, setShowJoints] = useState(false);
   const [showBlocking, setShowBlocking] = useState(false);
+  const [showAdvDiagnostics, setShowAdvDiagnostics] = useState(false);
 
   const jointGroups = React.useMemo(() => {
     const map = new Map<string, { groupKey: string; partNo: string; hostPartNo: string; count: number; confirmed: boolean }>();
@@ -89,10 +92,16 @@ export const SequenceTriagePanel: React.FC<{
 
   const isClean = unresolved.length === 0 && actionWarnings.length === 0;
   const visibleDiags = showAllDiags ? diagnostics : diagnostics.slice(0, 6);
+  const hasAdvancedData =
+    rungSummary.length > 0 ||
+    learnedRules.length > 0 ||
+    forcedPrecedence.length > 0 ||
+    deadlockSccs.length > 0;
+  const showAdvancedContent = advancedMode || showAdvDiagnostics;
 
   return (
     <div
-      className={`text-[10px] rounded border px-2 py-1.5 space-y-1.5 ${
+      className={`text-[11px] rounded border px-2 py-1.5 space-y-1.5 ${
         isClean
           ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
           : 'bg-amber-50/70 border-amber-300 text-amber-950'
@@ -138,7 +147,7 @@ export const SequenceTriagePanel: React.FC<{
             <button
               type="button"
               onClick={onDismissWarnings}
-              className="px-1 py-0.5 text-[9.5px] text-slate-600 hover:underline"
+              className="px-1.5 py-0.5 text-[11px] text-slate-600 hover:underline"
             >
               Dismiss
             </button>
@@ -147,7 +156,7 @@ export const SequenceTriagePanel: React.FC<{
       </div>
 
       {validationNote && unresolved.length > 0 && (
-        <div className="text-[9.5px] text-slate-700 leading-tight">{validationNote}</div>
+        <div className="text-[11px] text-slate-700 leading-tight">{validationNote}</div>
       )}
 
       {actionWarnings.length > 0 && (
@@ -160,27 +169,7 @@ export const SequenceTriagePanel: React.FC<{
         </div>
       )}
 
-      {rungSummary.length > 0 && (
-        <div className="pt-0.5 border-t border-slate-200/70">
-          <button
-            type="button"
-            onClick={() => setShowRungs((v) => !v)}
-            className="text-[9.5px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-0.5"
-          >
-            {showRungs ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
-            Escalation report ({rungSummary.length} steps)
-          </button>
-          {showRungs && (
-            <div className="mt-0.5 space-y-0.5 text-[9.5px] text-slate-700 bg-white/80 rounded p-1.5 border border-slate-200">
-              {rungSummary.map((line, i) => (
-                <div key={i} className="leading-tight">
-                  • {line}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+
 
       {visibleDiags.length > 0 && (
         <div className="max-h-48 overflow-auto space-y-1 pt-1 border-t border-amber-200/70">
@@ -242,10 +231,10 @@ export const SequenceTriagePanel: React.FC<{
                       <button
                         type="button"
                         onClick={() => onJumpToDiagnostic(d.step_number, d.part_no, d.blocked_by_ids)}
-                        className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 text-[#0B2A4A] text-[9px] font-semibold flex items-center gap-0.5"
+                        className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 text-[#0B2A4A] text-[11px] font-semibold flex items-center gap-0.5"
                         title="Focus part and blocker(s) in 3D viewport"
                       >
-                        <Eye size={9} />
+                        <Eye size={11} />
                         3D
                       </button>
                     )}
@@ -253,7 +242,7 @@ export const SequenceTriagePanel: React.FC<{
                       <button
                         type="button"
                         onClick={() => onAcceptManual(d.step_number, d.unit_id, d.manual_reason)}
-                        className="px-1.5 py-0.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[9px] font-semibold"
+                        className="px-1.5 py-0.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-semibold"
                         title="Accept angled/2-segment manual installation and document in SOP notes"
                       >
                         Accept Manual
@@ -267,7 +256,7 @@ export const SequenceTriagePanel: React.FC<{
                             ? onSaveLearnedRule(d.blocked_by[0], d.part_no)
                             : onSaveLearnedRule(d.part_no, d.blocked_by[0])
                         }
-                        className="px-1.5 py-0.5 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#0B2A4A] text-[9px] font-semibold"
+                        className="px-1.5 py-0.5 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#0B2A4A] text-[11px] font-semibold"
                         title={
                           d.kind === 'joint'
                             ? `Always install ${d.blocked_by[0]} before ${d.part_no} on future Auto-Records`
@@ -280,12 +269,12 @@ export const SequenceTriagePanel: React.FC<{
                   </div>
                 </div>
                 {d.blocked_by && d.blocked_by.length > 0 && (
-                  <div className="text-[9.5px] text-red-700 font-medium">
+                  <div className="text-[11px] text-red-700 font-medium">
                     Blocked by: {d.blocked_by.join(', ')}
                   </div>
                 )}
                 {d.suggestion && (
-                  <div className="text-[9.5px] text-slate-600 leading-tight">{d.suggestion}</div>
+                  <div className="text-[11px] text-slate-600 leading-tight">{d.suggestion}</div>
                 )}
               </div>
             );
@@ -294,7 +283,7 @@ export const SequenceTriagePanel: React.FC<{
             <button
               type="button"
               onClick={() => setShowAllDiags((v) => !v)}
-              className="w-full py-0.5 text-[9.5px] font-semibold text-[#3F7CCB] hover:underline"
+              className="w-full py-0.5 text-[11px] font-semibold text-[#3F7CCB] hover:underline"
             >
               {showAllDiags ? 'Show fewer issues' : `Show all ${diagnostics.length} issues`}
             </button>
@@ -307,22 +296,22 @@ export const SequenceTriagePanel: React.FC<{
           <button
             type="button"
             onClick={() => setShowJoints((v) => !v)}
-            className="text-[9.5px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-1"
+            className="text-[11px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-1"
           >
-            {showJoints ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+            {showJoints ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
             Joints confirmed: {confirmedJointsCount} / {joints.length} ({jointGroups.length} groups)
           </button>
           {showJoints && onConfirmJointGroup && (
             <div className="mt-1 max-h-32 overflow-auto space-y-1 bg-white/80 rounded p-1 border border-slate-200">
               {jointGroups.map((jg) => (
-                <div key={jg.groupKey} className="flex items-center justify-between gap-1 text-[9.5px]">
+                <div key={jg.groupKey} className="flex items-center justify-between gap-1 text-[11px]">
                   <span className="truncate" title={`${jg.partNo} → ${jg.hostPartNo}`}>
                     {jg.count}× {jg.partNo} → {jg.hostPartNo}
                   </span>
                   <button
                     type="button"
                     onClick={() => onConfirmJointGroup(jg.groupKey, !jg.confirmed)}
-                    className={`px-1.5 py-0.2 rounded border text-[9px] font-semibold shrink-0 ${
+                    className={`px-1.5 py-0.5 rounded border text-[11px] font-semibold shrink-0 ${
                       jg.confirmed
                         ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
                         : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-blue-50'
@@ -337,21 +326,58 @@ export const SequenceTriagePanel: React.FC<{
         </div>
       )}
 
-      {learnedRules.length > 0 && (
+      {hasAdvancedData && !advancedMode && (
+        <div className="pt-0.5 border-t border-slate-200/70">
+          <button
+            type="button"
+            onClick={() => setShowAdvDiagnostics((v) => !v)}
+            className="text-[11px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-1"
+            aria-expanded={showAdvDiagnostics}
+          >
+            {showAdvDiagnostics ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+            Advanced Diagnostics &amp; Solver
+          </button>
+        </div>
+      )}
+
+      {showAdvancedContent && rungSummary.length > 0 && (
+        <div className="pt-0.5 border-t border-slate-200/70">
+          <button
+            type="button"
+            onClick={() => setShowRungs((v) => !v)}
+            className="text-[11px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-0.5"
+          >
+            {showRungs ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+            Escalation report ({rungSummary.length} steps)
+          </button>
+          {showRungs && (
+            <div className="mt-0.5 space-y-0.5 text-[11px] text-slate-700 bg-white/80 rounded p-1.5 border border-slate-200">
+              {rungSummary.map((line, i) => (
+                <div key={i} className="leading-tight">
+                  • {line}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {showAdvancedContent && learnedRules.length > 0 && (
         <div className="pt-0.5 border-t border-slate-200/70 space-y-0.5">
-          <div className="text-[9.5px] font-semibold text-[#0B2A4A]">Learned project rules ({learnedRules.length})</div>
+          <div className="text-[11px] font-semibold text-[#0B2A4A]">Learned project rules ({learnedRules.length})</div>
           <div className="flex flex-wrap gap-1">
             {learnedRules.map((lr, i) => (
               <span
                 key={i}
-                className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-white border border-slate-300 text-[9px] text-slate-700"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-300 text-[11px] text-slate-700"
               >
                 {lr.a_part_or_unit} → {lr.b_part_or_unit}
                 {onRemoveLearnedRule && (
                   <button
                     type="button"
                     onClick={() => onRemoveLearnedRule(i)}
-                    className="text-red-600 hover:text-red-800 font-bold"
+                    aria-label={`Remove learned rule ${lr.a_part_or_unit} to ${lr.b_part_or_unit}`}
+                    className="text-red-600 hover:text-red-800 font-bold px-0.5"
                     title="Remove learned rule"
                   >
                     ×
@@ -363,21 +389,21 @@ export const SequenceTriagePanel: React.FC<{
         </div>
       )}
 
-      {(forcedPrecedence.length > 0 || deadlockSccs.length > 0) && (
+      {showAdvancedContent && (forcedPrecedence.length > 0 || deadlockSccs.length > 0) && (
         <div className="pt-0.5 border-t border-slate-200/70">
           <button
             type="button"
             onClick={() => setShowBlocking((v) => !v)}
-            className="text-[9.5px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-1"
+            className="text-[11px] font-semibold text-[#0B2A4A] hover:underline flex items-center gap-1"
           >
-            {showBlocking ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+            {showBlocking ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
             <span>
               Blocking graph (inferred): {forcedPrecedence.length} forced edge{forcedPrecedence.length === 1 ? '' : 's'}
               {deadlockSccs.length > 0 ? ` • ${deadlockSccs.length} deadlock cycle${deadlockSccs.length === 1 ? '' : 's'}` : ''}
             </span>
           </button>
           {showBlocking && (
-            <div className="mt-1 max-h-32 overflow-auto space-y-1 bg-white/80 rounded p-1.5 border border-slate-200 text-[9.5px]">
+            <div className="mt-1 max-h-32 overflow-auto space-y-1 bg-white/80 rounded p-1.5 border border-slate-200 text-[11px]">
               {deadlockSccs.map((scc, i) => (
                 <div key={`scc-${i}`} className="text-red-800 bg-red-50 border border-red-200 rounded px-1.5 py-0.5">
                   <span className="font-bold">Deadlock cycle (inferred):</span> {scc.join(' ↔ ')}
@@ -388,11 +414,11 @@ export const SequenceTriagePanel: React.FC<{
                   <span className="truncate" title={`${beforeId} before ${afterId} (${reason})`}>
                     {beforeId} → {afterId}
                   </span>
-                  <span className="text-[8.5px] text-slate-500 shrink-0">{reason}</span>
+                  <span className="text-[11px] text-slate-500 shrink-0">{reason}</span>
                 </div>
               ))}
               {forcedPrecedence.length > 12 && (
-                <div className="text-[9px] text-slate-500">+{forcedPrecedence.length - 12} more forced edges</div>
+                <div className="text-[11px] text-slate-500">+{forcedPrecedence.length - 12} more forced edges</div>
               )}
             </div>
           )}
@@ -458,6 +484,7 @@ export const StepListEditor: React.FC<{
   onFitSelected?: () => void;
   locateUnitId?: string | null;
   locatedLeafIds?: Set<string>;
+  advancedMode?: boolean;
 }> = ({
   steps,
   activeStepIdx,
@@ -502,8 +529,10 @@ export const StepListEditor: React.FC<{
   onMergeNext,
   onHoverPart,
   onSelectPart,
+  advancedMode = false,
 }) => {
   const [selectedStepNums, setSelectedStepNums] = useState<Set<number>>(new Set());
+  const reviewIssueCount = diagnostics.filter((issue) => issue.severity !== 'info').length;
 
   const unlockedSelectedStepNums = steps
     .filter((s) => !s.locked && selectedStepNums.has(s.step_number))
@@ -519,6 +548,7 @@ export const StepListEditor: React.FC<{
                 <button
                   onClick={onUndo}
                   disabled={!canUndo}
+                  aria-label="Global Undo"
                   className="p-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-35"
                   title="Global Undo (Ctrl+Z)"
                 >
@@ -529,6 +559,7 @@ export const StepListEditor: React.FC<{
                 <button
                   onClick={onRedo}
                   disabled={!canRedo}
+                  aria-label="Global Redo"
                   className="p-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-35"
                   title="Global Redo (Ctrl+Y)"
                 >
@@ -539,10 +570,10 @@ export const StepListEditor: React.FC<{
                 <button
                   onClick={onValidateSequence}
                   disabled={validating || autoFixing || steps.length === 0}
-                  className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] text-[10px] font-semibold flex items-center gap-1 disabled:opacity-45"
+                  className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-45"
                   title="Validate support dependencies & swept collisions without changing step order"
                 >
-                  <ShieldCheck size={11} />
+                  <ShieldCheck size={12} />
                   Validate
                 </button>
               )}
@@ -551,10 +582,10 @@ export const StepListEditor: React.FC<{
                   type="button"
                   onClick={onAutoFixSequence}
                   disabled={autoFixing || validating || steps.length === 0}
-                  className="px-2 py-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[10px] font-semibold flex items-center gap-1 disabled:opacity-45"
+                  className="px-2 py-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-semibold flex items-center gap-1 disabled:opacity-45"
                   title="Diagnose blocked vectors & misordered unlocked steps and auto-fix cleanly"
                 >
-                  <Wrench size={10} />
+                  <Wrench size={11} />
                   Auto-Fix
                 </button>
               )}
@@ -562,10 +593,10 @@ export const StepListEditor: React.FC<{
                 <button
                   type="button"
                   onClick={onResetToAuto}
-                  className="px-1.5 py-1 rounded border border-slate-300 bg-white hover:bg-amber-50 text-slate-700 text-[10px] font-semibold flex items-center gap-1"
+                  className="px-1.5 py-1 rounded border border-slate-300 bg-white hover:bg-amber-50 text-slate-700 text-[11px] font-semibold flex items-center gap-1"
                   title="Restore baseline Auto sequence (undoable with Ctrl+Z)"
                 >
-                  <RotateCcw size={10} />
+                  <RotateCcw size={11} />
                   Reset to Auto
                 </button>
               )}
@@ -573,7 +604,7 @@ export const StepListEditor: React.FC<{
             {onEnterRecordMode && (
               <button
                 onClick={onEnterRecordMode}
-                className="px-2 py-1 rounded bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[10px] font-semibold flex items-center gap-1"
+                className="px-2 py-1 rounded bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[11px] font-semibold flex items-center gap-1"
                 title="Switch to 3D Click-to-Sequence picker"
               >
                 <CircleDot size={11} />
@@ -584,23 +615,29 @@ export const StepListEditor: React.FC<{
           {onRerunSelectedSteps && unlockedSelectedStepNums.length > 0 && (
             <div className="space-y-1 pt-0.5 border-t border-slate-200/80">
               {onChangeStrategy && (
-                <div className="flex items-center gap-1 text-[10px]">
+                <div className="flex items-center gap-1 text-[11px]">
                   <span className="text-slate-600 font-semibold shrink-0">Range strategy:</span>
                   <select
                     value={strategy}
                     onChange={(e) => onChangeStrategy(e.target.value as SequenceStrategyChoice)}
                     aria-label="Step range strategy"
-                    className="flex-1 px-1 py-0.5 rounded border border-slate-300 bg-white text-[10px] font-semibold text-[#0B2A4A]"
+                    className="flex-1 px-1 py-0.5 rounded border border-slate-300 bg-white text-[11px] font-semibold text-[#0B2A4A]"
                   >
                     <option value="auto">Auto (Best)</option>
-                    <option value="beam">Beam Search</option>
-                    <option value="bottom_up">Bottom-Up</option>
-                    <option value="inside_out">Inside-Out</option>
                     <option value="outside_in">Reverse Disassembly</option>
+                    <option value="bottom_up">Bottom-Up</option>
                     <option value="exposure_peel">Exposure Peel</option>
                     <option value="line_sweep">Line Sweep</option>
-                    <option value="subassembly_first">Sub-assembly First</option>
-                    <option value="axial_stack">Axial Stack</option>
+                    {advancedMode && (
+                      <optgroup label="Advanced">
+                        <option value="inside_out">Inside-Out</option>
+                        <option value="subassembly_first">Sub-assembly First</option>
+                        <option value="axial_stack">Axial Stack</option>
+                        <option value="beam">Beam Search</option>
+                        <option value="mounting_tree_dfs">Mounting Tree (DFS)</option>
+                        <option value="mounting_tree_bfs">Mounting Tree (BFS)</option>
+                      </optgroup>
+                    )}
                   </select>
                 </div>
               )}
@@ -612,7 +649,7 @@ export const StepListEditor: React.FC<{
                     onRerunSelectedSteps(unlockedSelectedStepNums, strategy);
                     setSelectedStepNums(new Set());
                   }}
-                  className="flex-1 px-2 py-1 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white text-[10px] font-semibold flex items-center justify-center gap-1 disabled:opacity-50"
+                  className="flex-1 px-2 py-1 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white text-[11px] font-semibold flex items-center justify-center gap-1 disabled:opacity-50"
                 >
                   <Sparkles size={11} />
                   {autoRecordRunning
@@ -622,35 +659,46 @@ export const StepListEditor: React.FC<{
                 <button
                   type="button"
                   onClick={() => setSelectedStepNums(new Set())}
-                  className="px-1.5 py-1 rounded border border-slate-300 bg-white text-[10px] text-slate-600 hover:bg-slate-100"
+                  className="px-1.5 py-1 rounded border border-slate-300 bg-white text-[11px] text-slate-600 hover:bg-slate-100"
                 >
                   Clear
                 </button>
               </div>
             </div>
           )}
-          <SequenceTriagePanel
-            validationNote={validationNote}
-            actionWarnings={actionWarnings}
-            diagnostics={diagnostics}
-            rungSummary={rungSummary}
-            rawWarningsCount={rawWarningsCount}
-            acceptedManualCount={acceptedManualCount}
-            reachableNextCount={reachableNextCount}
-            autoFixing={autoFixing}
-            onHighlightReachable={onHighlightReachable}
-            onAutoFixSequence={onAutoFixSequence}
-            onAcceptManual={onAcceptManual}
-            onJumpToDiagnostic={onJumpToDiagnostic}
-            onDismissWarnings={onDismissWarnings}
-            joints={joints}
-            onConfirmJointGroup={onConfirmJointGroup}
-            learnedRules={learnedRules}
-            onSaveLearnedRule={onSaveLearnedRule}
-            onRemoveLearnedRule={onRemoveLearnedRule}
-            forcedPrecedence={forcedPrecedence}
-            deadlockSccs={deadlockSccs}
-          />
+          <details className="rounded border border-slate-200 bg-white">
+            <summary className="flex min-h-9 cursor-pointer list-none items-center justify-between gap-2 px-2 text-[12px] font-semibold text-slate-700 hover:bg-slate-50">
+              <span>Review &amp; diagnostics</span>
+              <span className={reviewIssueCount > 0 ? 'text-amber-800' : 'text-emerald-700'}>
+                {reviewIssueCount > 0 ? `${reviewIssueCount} issue${reviewIssueCount === 1 ? '' : 's'}` : 'No issues'}
+              </span>
+            </summary>
+            <div className="border-t border-slate-200 p-1.5">
+              <SequenceTriagePanel
+                validationNote={validationNote}
+                actionWarnings={actionWarnings}
+                diagnostics={diagnostics}
+                rungSummary={rungSummary}
+                rawWarningsCount={rawWarningsCount}
+                acceptedManualCount={acceptedManualCount}
+                reachableNextCount={reachableNextCount}
+                autoFixing={autoFixing}
+                onHighlightReachable={onHighlightReachable}
+                onAutoFixSequence={onAutoFixSequence}
+                onAcceptManual={onAcceptManual}
+                onJumpToDiagnostic={onJumpToDiagnostic}
+                onDismissWarnings={onDismissWarnings}
+                joints={joints}
+                onConfirmJointGroup={onConfirmJointGroup}
+                learnedRules={learnedRules}
+                onSaveLearnedRule={onSaveLearnedRule}
+                onRemoveLearnedRule={onRemoveLearnedRule}
+                forcedPrecedence={forcedPrecedence}
+                deadlockSccs={deadlockSccs}
+                advancedMode={advancedMode}
+              />
+            </div>
+          </details>
         </div>
       )}
       {steps.map((s, idx) => {

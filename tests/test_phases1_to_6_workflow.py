@@ -1238,6 +1238,7 @@ def test_e2e_phases1_to_6_browser_workflow():
 
             # Phase 1: Validate button & Unified Triage surface work cleanly
             page.locator("button:has-text('Validate')").first.click()
+            page.locator("summary:has-text('Review & diagnostics')").click()
             page.wait_for_selector("text=/root issue|All checks clear|Validated/", timeout=15000)
 
             # Phase 2 & 3: Select Step 2 checkbox (unlocked) & verify Re-run Selected + Range Strategy appear
@@ -1245,7 +1246,8 @@ def test_e2e_phases1_to_6_browser_workflow():
             page.wait_for_selector("button:has-text('Re-run Selected (1)')", timeout=5000)
 
             # Phase 4: Toggle Live Sheet Preview and wait for iframe sheet-rendered header
-            page.locator("button:has-text('Sheet Preview')").click()
+            page.locator("details.app-header-menu > summary").click()
+            page.locator(".app-header-menu-panel button:has-text('Sheet preview')").click()
             preview = page.locator("[data-testid='live-sheet-preview']")
             preview.wait_for(state="visible", timeout=10000)
             page.wait_for_function(

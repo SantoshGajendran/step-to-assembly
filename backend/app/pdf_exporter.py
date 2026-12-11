@@ -170,12 +170,49 @@ def _build_part_no_resolver(result: ImportResult):
     return _resolve
 
 
+def _build_export_provenance_lines(
+    result: ImportResult,
+    cache_dir: Optional[Path],
+    sequence_source: Literal["automatic", "recorded"],
+    active_steps,
+) -> list[str]:
+    """Build RunSpec, simulation badge, and itemized unchecked list lines for exports."""
+    lines: list[str] = []
+    prov = result.recorded_sequence.provenance if (sequence_source == "recorded" and result.recorded_sequence) else None
+    if prov is not None:
+        rs = prov.run_spec
+        strat_str = (
+            f"{rs.requested_strategy}->{rs.resolved_strategy or rs.requested_strategy}"
+            if rs is not None
+            else "unknown"
+        )
+        prof_str = rs.profile if rs is not None else result.settings.category_profile
+        fast_str = rs.fastener_order if rs is not None else result.settings.fastener_order
+        lines.append(
+            f"RunSpec: strategy={strat_str}, profile={prof_str}, fasteners={fast_str}, "
+            f"conformance={prov.strategy_conformance}, physical={prov.physical_status}."
+        )
+    if cache_dir is not None:
+        sim_rep = load_simulation_report(cache_dir, result.file_hash)
+        badge = compute_simulation_badge(result.tree, active_steps, result.settings, sim_rep)
+        lines.append(f"Simulation: {badge.label} ({badge.step_state_hash or badge.saved_state_hash}).")
+        unchecked_items = getattr(sim_rep, "unchecked_items", []) if sim_rep else []
+        for item in unchecked_items[:20]:
+            uid = item.get("unit_id", "")
+            reason = item.get("reason", "unchecked")
+            lines.append(f"Unchecked: {uid} ({reason})")
+        if len(unchecked_items) > 20:
+            lines.append(f"Unchecked: +{len(unchecked_items) - 20} more item(s) omitted.")
+    return lines
+
+
 def plan_sheets(
     result: ImportResult,
     lock_camera: bool = False,
     sequence_source: Literal["automatic", "recorded"] = "automatic",
     include_subassemblies: Optional[bool] = None,
     included_subassembly_ids: Optional[list[str]] = None,
+    cache_dir: Optional[Path] = None,
 ) -> list[dict]:
     """
     Single canonical sheet layout planner consumed by 2D PDF, 3D cover/instruction pages,
@@ -261,6 +298,9 @@ def plan_sheets(
         )
     for d in result.checks.duplicates:
         overview_notes.append(d.message)
+    overview_notes.extend(
+        _build_export_provenance_lines(result, cache_dir, sequence_source, active_steps)
+    )
 
     specs: list[dict] = []
 
@@ -691,6 +731,7 @@ def export_pdf_and_pngs(
         sequence_source=sequence_source,
         include_subassemblies=include_subassemblies,
         included_subassembly_ids=included_subassembly_ids,
+        cache_dir=cache_dir,
     )
     _, src_label = _resolve_steps_for_export(result, sequence_source)
     if step_number is not None:
@@ -849,6 +890,24 @@ def export_interactive_html(
         f'<div class="{badge_cls}" title="{badge_title}" data-sim-status="{html_lib.escape(sim_badge.status)}">'
         f'{html_lib.escape(sim_badge.label)} ({html_lib.escape(badge_hash)})</div>'
     )
+    prov_lines = _build_export_provenance_lines(result, cache_dir, sequence_source, active_steps)
+    prov_html = (
+        f'<div class="badge" style="display:block;white-space:normal;">{html_lib.escape(prov_lines[0])}</div>'
+        if (sequence_source == "recorded" and result.recorded_sequence and result.recorded_sequence.provenance and prov_lines)
+        else ""
+    )
+    sim_report = load_simulation_report(cache_dir, result.file_hash)
+    unchecked_items = getattr(sim_report, "unchecked_items", []) if sim_report else []
+    unchecked_html = ""
+    if unchecked_items:
+        rows = "".join(
+            "<li>"
+            f"{html_lib.escape(str(item.get('unit_id', '')))}: "
+            f"{html_lib.escape(str(item.get('reason', 'unchecked')))}"
+            "</li>"
+            for item in unchecked_items
+        )
+        unchecked_html = f"<div class='unchecked'><strong>Unchecked items</strong><ul>{rows}</ul></div>"
 
     html = f"""<!doctype html>
 <html lang="{html_lib.escape(result.settings.export_language or 'en')}">
@@ -864,6 +923,8 @@ def export_interactive_html(
     #sopPanel {{ width: 320px; border-left: 1px solid #cbd5e1; background: #fff; padding: 12px; overflow: auto; font-size: 12px; display: flex; flex-direction: column; gap: 10px; }}
     .badge {{ display: inline-block; padding: 2px 6px; border: 1px solid #0B2A4A; border-radius: 4px; background: #f1f5f9; font-size: 10px; font-weight: 700; color: #0B2A4A; margin: 2px 4px 2px 0; }}
     .badge.warn {{ border-color: #991b1b; background: #fef2f2; color: #991b1b; }}
+    .unchecked {{ margin: 6px 0; padding: 6px; border: 1px solid #d97706; background: #fffbeb; border-radius: 4px; font-size: 10px; }}
+    .unchecked ul {{ margin: 4px 0 0 16px; padding: 0; }}
     table.bom {{ width: 100%; border-collapse: collapse; font-size: 11px; }}
     table.bom th {{ background: #0B2A4A; color: #fff; text-align: left; padding: 4px 6px; }}
     table.bom td {{ border-bottom: 1px solid #e2e8f0; padding: 4px 6px; }}
@@ -882,6 +943,8 @@ def export_interactive_html(
     <div id="wrap"><div id="info">Overview — {len(instances)} parts</div><button id="resetBtn">Reset View</button></div>
     <aside id="sopPanel">
       {badge_html}
+      {prov_html}
+      {unchecked_html}
       <div><strong id="sopTitle">Assembly Overview</strong><div id="sopMeta" style="margin-top:4px;"></div></div>
       <div id="sopNotes" style="color:#334155;"></div>
       <table class="bom"><thead><tr><th>Part No.</th><th>Qty</th><th>Material/Spec</th></tr></thead><tbody id="sopBom"></tbody></table>

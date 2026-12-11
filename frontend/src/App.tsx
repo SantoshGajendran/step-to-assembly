@@ -11,8 +11,6 @@ import {
   Save,
   RotateCcw,
   Settings,
-  CircleDot,
-  Clapperboard,
   ChevronDown,
   ChevronRight,
   FolderClock,
@@ -20,9 +18,9 @@ import {
   Copy,
   X,
   Search,
-  Pencil,
   Box,
   Eye,
+  EyeOff,
   GitCompare,
   ShieldCheck,
 } from 'lucide-react';
@@ -30,12 +28,15 @@ import { CadViewer, BuildPlaybackState, RecordViewState } from './components/Cad
 import { AssemblyTree } from './components/AssemblyTree';
 import { SubassemblyPanel } from './components/SubassemblyPanel';
 import { StepTimeline } from './components/StepTimeline';
-import { ActiveStepInspector, StepListEditor } from './components/StepEditorPanel';
+import { ActiveStepInspector, SequenceTriagePanel, StepListEditor } from './components/StepEditorPanel';
 import { ExportPdfModal } from './components/ExportPdfModal';
 import { GlobalLoadingIndicator } from './components/GlobalLoadingIndicator';
 import type { GlobalLoadingTask } from './components/GlobalLoadingIndicator';
 import { LiveSheetPreview } from './components/LiveSheetPreview';
 import { RevisionDiffModal } from './components/RevisionDiffModal';
+import { ConfirmActionModal } from './components/ConfirmActionModal';
+import { CompareBuildsModal } from './components/CompareBuildsModal';
+import { BaseAxisBanner } from './components/recording/BaseAxisBanner';
 import {
   AutoRecordGranularity,
   BaseSuggestion,
@@ -46,8 +47,10 @@ import { BuildPlaybackBar, PlaybackOverlays } from './components/BuildPlaybackBa
 import type {
   AssemblyNode,
   AssemblyStep,
+  BuildVariant,
   CategoryProfileChoice,
   ExportLanguage,
+  ExportReadinessReport,
   HealthInfo,
   ImportResult,
   JobStatus,
@@ -71,12 +74,11 @@ import type {
   UpAxisChoice,
 } from './types';
 import { loadUserPreferences, saveUserPreferences } from './utils/preferences';
-
-interface GlobalUndoEntry {
-  sequenceSource: 'automatic' | 'recorded';
-  autoSteps: AssemblyStep[];
-  recordedSteps: AssemblyStep[];
-}
+import { useAutoRecord } from './hooks/useAutoRecord';
+import { useProjectLifecycle } from './hooks/useProjectLifecycle';
+import { useSimulation } from './hooks/useSimulation';
+import { GlobalUndoEntry, useVariantEditor } from './hooks/useVariantEditor';
+import { useViewportSelection } from './hooks/useViewportSelection';
 
 function gatherLeafNodes(node: AssemblyNode): AssemblyNode[] {
   if (node.node_type === 'part') return [node];
@@ -92,66 +94,70 @@ export function App() {
   const [exportReadinessLoading, setExportReadinessLoading] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
   const [tab, setTab] = useState<'steps' | 'subs' | 'tree'>('steps');
+  const [workflowStage, setWorkflowStage] = useState<'setup' | 'sequence' | 'review' | 'export'>('setup');
+  const [exportInitialMode, setExportInitialMode] = useState<'static' | '3d'>('static');
+  const [stageExportReadiness, setStageExportReadiness] = useState<ExportReadinessReport | null>(null);
+  const [stageExportReadinessError, setStageExportReadinessError] = useState<string | null>(null);
+  const [stageExportReadinessLoading, setStageExportReadinessLoading] = useState(false);
+  const [stageExportReadinessRetryKey, setStageExportReadinessRetryKey] = useState(0);
+  const [setupPanelTab, setSetupPanelTab] = useState<'overview' | 'parts' | 'joints'>('overview');
+  const [settingsSection, setSettingsSection] = useState<'document' | 'assembly' | 'sequence' | 'advanced'>('document');
+  const [stepsPaneWidth, setStepsPaneWidth] = useState(() => {
+    const width = loadUserPreferences().steps_pane_width ?? 360;
+    return Math.max(280, Math.min(460, width));
+  });
+  const [stepsDrawerHeight, setStepsDrawerHeight] = useState(() => {
+    const height = loadUserPreferences().steps_drawer_height ?? 300;
+    return Math.max(260, Math.min(440, height));
+  });
+  const [stepsDrawerOpen, setStepsDrawerOpen] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  const [resizingWorkspace, setResizingWorkspace] = useState(false);
   const [activeSub, setActiveSub] = useState<SubassemblySpec | null>(null);
   const [activeStepIdx, setActiveStepIdx] = useState<number | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [prevMode, setPrevMode] = useState<'grey' | 'transparent'>('grey');
   const [explodeFactor, setExplodeFactor] = useState(1.0);
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  // Bidirectional locate state: single source of truth for "highlight this part everywhere".
-  // Fill color stays owned by selection/verdict; locate renders as an outline/ring only
-  // (see --color-locate token) so a located red collision part is still readable.
-  const [locateUnitId, setLocateUnitId] = useState<string | null>(null);
-  const [locatedLeafIds, setLocatedLeafIds] = useState<Set<string>>(new Set());
-  const [locateStepIdx, setLocateStepIdx] = useState<number | null>(null);
-  const [locateStepTitle, setLocateStepTitle] = useState<string | null>(null);
-  const [locateSource, setLocateSource] = useState<'3d' | 'card' | 'search' | null>(null);
-  const [dirty, setDirty] = useState(false);
   const [pendingUpAxisFrom, setPendingUpAxisFrom] = useState<UpAxisChoice | null>(null);
-  const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [projectFilter, setProjectFilter] = useState('');
-
-  useEffect(() => {
-    if (!saveMsg) return;
-    const t = setTimeout(() => setSaveMsg(null), 3500);
-    return () => clearTimeout(t);
-  }, [saveMsg]);
   const [showSettings, setShowSettings] = useState(false);
-  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [healthHints, setHealthHints] = useState<string[]>([]);
   const [healthData, setHealthData] = useState<HealthInfo | null>(null);
-  const [importError, setImportError] = useState<string | null>(null);
+  const [advancedMode, setAdvancedMode] = useState<boolean>(() => Boolean(loadUserPreferences().advanced_mode));
   const [showAllChecks, setShowAllChecks] = useState(false);
-  const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>([]);
   const [dragOverUpload, setDragOverUpload] = useState(false);
-  const [pendingDraft, setPendingDraft] = useState<{
-    draft: ProjectDraft;
-    savedUpdatedAt: string | null;
-    savedIsNewer?: boolean;
-    isBackup?: boolean;
-  } | null>(null);
-  const [fitSelectedSeq, setFitSelectedSeq] = useState(0);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [showBomMetaModal, setShowBomMetaModal] = useState(false);
+  const [bomPreviewData, setBomPreviewData] = useState<{
+    matched: Array<{ csv_part_no: string; matched_part_no: string; role?: string | null }>;
+    unmatched: Array<{ part_no: string; reason: string }>;
+    proposed_role_overrides: Record<string, 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door' | 'fastener'>;
+    proposed_part_metadata: Record<string, PartMeta>;
+  } | null>(null);
   const [showSheetPreview, setShowSheetPreview] = useState(false);
   const [showRevDiffModal, setShowRevDiffModal] = useState(false);
+  const [showCompareBuildsModal, setShowCompareBuildsModal] = useState(false);
+  const [variantDialog, setVariantDialog] = useState<{
+    mode: 'create' | 'rename';
+    name: string;
+    sourceMode: 'duplicate' | 'baseline' | 'empty';
+  } | null>(null);
+  const [confirmModal, setConfirmModal] = useState<{
+    isOpen: boolean;
+    title: string;
+    scopeSummary: string;
+    consequences: string[];
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => void;
+    secondaryAction?: { label: string; onClick: () => void; icon?: React.ReactNode };
+    showSecondaryAction?: boolean;
+  } | null>(null);
   const [unnamedRenameId, setUnnamedRenameId] = useState<string | null>(null);
   const [unnamedRenameText, setUnnamedRenameText] = useState('');
   const [validatingSeq, setValidatingSeq] = useState(false);
   const [autoFixing, setAutoFixing] = useState(false);
-  const [validationNote, setValidationNote] = useState<string | null>(null);
-  const [sequenceDiagnostics, setSequenceDiagnostics] = useState<SequenceDiagnosticIssue[]>([]);
-  const [strategyScores, setStrategyScores] = useState<StrategyScore[]>([]);
-  const [selectedStrategy, setSelectedStrategy] = useState<Exclude<SequenceStrategyChoice, 'auto'> | null>(null);
-  const [rungSummary, setRungSummary] = useState<string[]>([]);
-  const [rawWarningsCount, setRawWarningsCount] = useState(0);
-  const [acceptedManualCount, setAcceptedManualCount] = useState(0);
-  const [detectedJoints, setDetectedJoints] = useState<JointSpec[]>([]);
-  const [forcedPrecedence, setForcedPrecedence] = useState<[string, string, string][]>([]);
-  const [deadlockSccs, setDeadlockSccs] = useState<string[][]>([]);
-  const [precedenceDag, setPrecedenceDag] = useState<PrecedenceDAG | null>(null);
   const [validatedSequenceFingerprint, setValidatedSequenceFingerprint] = useState<string | null>(null);
   const [reachableNextUnitIds, setReachableNextUnitIds] = useState<string[]>([]);
   const [selectedGizmoUnitId, setSelectedGizmoUnitId] = useState<string | null>(null);
@@ -166,31 +172,200 @@ export function App() {
   const [constraintMembers, setConstraintMembers] = useState<string[]>([]);
   const [carryoverSourceHash, setCarryoverSourceHash] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const workbenchRef = useRef<HTMLDivElement>(null);
   const thumbCapturedRef = useRef<Set<string>>(new Set());
   const captureCameraRef = useRef<(() => StepCamera | null) | null>(null);
   const gizmoCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const uploadTokenRef = useRef(0);
 
-  // Single Sequence Source of Truth for Steps tab, Timeline, Viewer & Exports
-  const [sequenceSource, setSequenceSource] = useState<'automatic' | 'recorded'>('automatic');
+  useEffect(() => {
+    const updateViewportWidth = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', updateViewportWidth);
+    return () => window.removeEventListener('resize', updateViewportWidth);
+  }, []);
+
+  const selectWorkspaceTab = (nextTab: 'steps' | 'subs' | 'tree') => {
+    setTab(nextTab);
+    setWorkflowStage('sequence');
+    if (viewportWidth < 1100) setStepsDrawerOpen(true);
+  };
+
+  const isCompactViewport = viewportWidth < 1100;
+
+  const resizeWorkspace = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizingWorkspace || !workbenchRef.current) return;
+    const bounds = workbenchRef.current.getBoundingClientRect();
+    if (isCompactViewport) {
+      setStepsDrawerHeight(Math.max(260, Math.min(440, bounds.bottom - event.clientY)));
+    } else {
+      setStepsPaneWidth(Math.max(280, Math.min(460, event.clientX - bounds.left)));
+    }
+  };
+
+  const finishWorkspaceResize = () => {
+    setResizingWorkspace(false);
+    saveUserPreferences({
+      steps_pane_width: stepsPaneWidth,
+      steps_drawer_height: stepsDrawerHeight,
+    });
+  };
+
+  const handleWorkspaceResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const amount = event.shiftKey ? 32 : 16;
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    if (isCompactViewport) {
+      const next = event.key === 'Home'
+        ? 260
+        : event.key === 'End'
+          ? 440
+          : stepsDrawerHeight + (event.key === 'ArrowUp' ? amount : event.key === 'ArrowDown' ? -amount : 0);
+      const height = Math.max(260, Math.min(440, next));
+      setStepsDrawerHeight(height);
+      saveUserPreferences({ steps_drawer_height: height });
+    } else {
+      const next = event.key === 'Home'
+        ? 280
+        : event.key === 'End'
+          ? 460
+          : stepsPaneWidth + (event.key === 'ArrowRight' ? amount : event.key === 'ArrowLeft' ? -amount : 0);
+      const width = Math.max(280, Math.min(460, next));
+      setStepsPaneWidth(width);
+      saveUserPreferences({ steps_pane_width: width });
+    }
+  };
+
+  // Extracted lifecycle, variant, viewport, simulation, and auto-record hooks
+  const {
+    recentProjects,
+    setRecentProjects,
+    dirty,
+    setDirty,
+    saveMsg,
+    setSaveMsg,
+    importError,
+    setImportError,
+    lastErrorTelemetry,
+    setLastErrorTelemetry,
+    trashToast,
+    setTrashToast,
+    pendingDraft,
+    setPendingDraft,
+    refreshRecentProjects,
+    setApiError,
+  } = useProjectLifecycle();
+
+  const {
+    sequenceSource,
+    setSequenceSource,
+    recordedSteps,
+    setRecordedSteps,
+    undoStack,
+    setUndoStack,
+    redoStack,
+    setRedoStack,
+    activeVariantId,
+    setActiveVariantId,
+    variantBadges,
+    setVariantBadges,
+    refreshVariants,
+    syncVariantsOnSave,
+  } = useVariantEditor();
+
+  // Build full recursive maps: leafId -> leaf node, leafId -> containing subassembly (or leaf), default StepPart
+  const {
+    allLeaves,
+    nodeById,
+    leafToSubOrUnit,
+    defaultPartByUnitId,
+    modelDiagMm,
+  } = useMemo(() => {
+    const leaves: AssemblyNode[] = [];
+    const byId = new Map<string, AssemblyNode>();
+    const l2sub = new Map<string, AssemblyNode>();
+    const dp = new Map<string, StepPart>();
+    if (!result) {
+      return {
+        allLeaves: leaves,
+        nodeById: byId,
+        leafToSubOrUnit: l2sub,
+        defaultPartByUnitId: dp,
+        modelDiagMm: 1000,
+      };
+    }
+    const walkTree = (node: AssemblyNode, nearestSub: AssemblyNode | null) => {
+      byId.set(node.id, node);
+      const nextSub = node.node_type === 'subassembly' ? node : nearestSub;
+      if (node.node_type === 'part') {
+        leaves.push(node);
+        l2sub.set(node.id, nextSub ?? node);
+      }
+      for (const c of node.children) walkTree(c, nextSub);
+    };
+    for (const u of result.tree.children) walkTree(u, u.node_type === 'subassembly' ? u : null);
+    for (const st of result.steps) {
+      for (const sp of st.parts) dp.set(sp.unit_id, sp);
+    }
+    let diag = 1000;
+    if (result.tree.bbox) {
+      const dx = result.tree.bbox.max[0] - result.tree.bbox.min[0];
+      const dy = result.tree.bbox.max[1] - result.tree.bbox.min[1];
+      const dz = result.tree.bbox.max[2] - result.tree.bbox.min[2];
+      diag = Math.max(100, Math.hypot(dx, dy, dz));
+    }
+    return {
+      allLeaves: leaves,
+      nodeById: byId,
+      leafToSubOrUnit: l2sub,
+      defaultPartByUnitId: dp,
+      modelDiagMm: diag,
+    };
+  }, [result]);
+
+  const {
+    hoveredId,
+    setHoveredId,
+    selectedId,
+    setSelectedId,
+    locateUnitId,
+    setLocateUnitId,
+    locatedLeafIds,
+    setLocatedLeafIds,
+    locateStepIdx,
+    setLocateStepIdx,
+    locateStepTitle,
+    setLocateStepTitle,
+    locateSource,
+    setLocateSource,
+    selectionLevel,
+    setSelectionLevel,
+    matchIdenticalByGeometry,
+    setMatchIdenticalByGeometry,
+    showGhosts,
+    setShowGhosts,
+    xrayMode,
+    setXrayMode,
+    hiddenLeafIds,
+    setHiddenLeafIds,
+    isolatedLeafIds,
+    setIsolatedLeafIds,
+    justAddedUnitIds,
+    setJustAddedUnitIds,
+    highlightedLeafIds,
+    setHighlightedLeafIds,
+    selectedSeqUnitId,
+    setSelectedSeqUnitId,
+    fitSelectedSeq,
+    setFitSelectedSeq,
+    hideUnitLeaves,
+    isolateUnitLeaves,
+    unhideAllLeaves,
+  } = useViewportSelection(nodeById, gatherLeafNodes);
 
   // C1: Click-to-sequence recording state
   const [recordMode, setRecordMode] = useState(false);
-  const [recordedSteps, setRecordedSteps] = useState<AssemblyStep[]>([]);
   const [recStepIdx, setRecStepIdx] = useState(0);
-  const [undoStack, setUndoStack] = useState<GlobalUndoEntry[]>([]);
-  const [redoStack, setRedoStack] = useState<GlobalUndoEntry[]>([]);
-  const [selectionLevel, setSelectionLevel] = useState<SelectionLevel>('part');
-  const [matchIdenticalByGeometry, setMatchIdenticalByGeometry] = useState(true);
-  const [showGhosts, setShowGhosts] = useState(true);
-  const [xrayMode, setXrayMode] = useState(false);
-  const [hiddenLeafIds, setHiddenLeafIds] = useState<Set<string>>(new Set());
-  const [isolatedLeafIds, setIsolatedLeafIds] = useState<Set<string> | null>(null);
-  const [justAddedUnitIds, setJustAddedUnitIds] = useState<Set<string>>(new Set());
-  const [highlightedLeafIds, setHighlightedLeafIds] = useState<Set<string>>(new Set());
-  const [selectedSeqUnitId, setSelectedSeqUnitId] = useState<string | null>(null);
   const [baseSuggestion, setBaseSuggestion] = useState<BaseSuggestion | null>(null);
-  const [autoRecordJob, setAutoRecordJob] = useState<JobStatus | null>(null);
-  const [autoRecordWarnings, setAutoRecordWarnings] = useState<string[]>([]);
 
   // C2: Build-from-scratch playback state
   const [buildPlaybackMode, setBuildPlaybackMode] = useState(false);
@@ -208,18 +383,130 @@ export function App() {
   });
 
   // Phases 3-5: Independent Kinematic/Static Simulation state
-  const [simReport, setSimReport] = useState<SimulationReport | null>(null);
-  const [simBadge, setSimBadge] = useState<SimulationBadge | null>(null);
-  const [simJob, setSimJob] = useState<JobStatus | null>(null);
   const [pauseOnViolation, setPauseOnViolation] = useState(true);
   const [colorByVerdict, setColorByVerdict] = useState(true);
   const [showToleranceAmbers, setShowToleranceAmbers] = useState(false);
-  const [showSimPanel, setShowSimPanel] = useState(false);
-  const simTokenRef = useRef(0);
-  const activeSimulationJobRef = useRef<string | null>(null);
 
-  const uploadTokenRef = useRef(0);
-  const autoRecordTokenRef = useRef(0);
+  const activeSteps = useMemo(() => {
+    if (!result) return [];
+    if (sequenceSource === 'recorded' && recordedSteps.length > 0) return recordedSteps;
+    return result.steps;
+  }, [result, sequenceSource, recordedSteps]);
+
+  useEffect(() => {
+    if (!result || workflowStage !== 'export') return;
+    const controller = new AbortController();
+    setStageExportReadinessLoading(true);
+    setStageExportReadiness(null);
+    setStageExportReadinessError(null);
+    fetch(`/api/export/${result.file_hash}/readiness`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sequence_source: sequenceSource,
+        variant_id: activeVariantId || null,
+        steps: activeSteps,
+      }),
+      signal: controller.signal,
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Readiness check failed (HTTP ${response.status}).`);
+        return response.json() as Promise<ExportReadinessReport>;
+      })
+      .then((report) => setStageExportReadiness(report))
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        setStageExportReadinessError(error instanceof Error ? error.message : 'Could not verify export readiness.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setStageExportReadinessLoading(false);
+      });
+    return () => controller.abort();
+  }, [result, workflowStage, sequenceSource, activeVariantId, activeSteps, stageExportReadinessRetryKey]);
+
+  const {
+    simJob,
+    setSimJob,
+    simReport,
+    setSimReport,
+    simBadge,
+    setSimBadge,
+    showSimPanel,
+    setShowSimPanel,
+    simTokenRef,
+    activeSimulationJobRef,
+    simulatedFileHashRef,
+    handleCancelSimulation,
+    handleRunSimulation,
+  } = useSimulation(result, activeSteps, sequenceSource, activeVariantId, dirty, (vid, b) => {
+    setVariantBadges((prev) => ({ ...prev, [vid]: b }));
+  });
+
+  const pushGlobalSnap = () => {
+    if (!result) return;
+    setUndoStack((prev) => [
+      ...prev.slice(-29),
+      { sequenceSource, autoSteps: result.steps, recordedSteps, settings: result.settings },
+    ]);
+    setRedoStack([]);
+  };
+
+  const pushRecordedSteps = (next: AssemblyStep[], preserveMountingTree = false) => {
+    pushGlobalSnap();
+    setRecordedSteps(next.map((s, i) => ({ ...s, step_number: i + 1 })));
+    setResult((current) =>
+      current
+        ? {
+            ...current,
+            mounting_tree: preserveMountingTree ? current.mounting_tree : null,
+            state_hash: '',
+          }
+        : current
+    );
+    setDirty(true);
+    setSaveMsg(null);
+  };
+
+  const {
+    autoRecordJob,
+    setAutoRecordJob,
+    autoRecordWarnings,
+    setAutoRecordWarnings,
+    sequenceDiagnostics,
+    setSequenceDiagnostics,
+    strategyScores,
+    setStrategyScores,
+    selectedStrategy,
+    setSelectedStrategy,
+    rungSummary,
+    setRungSummary,
+    rawWarningsCount,
+    setRawWarningsCount,
+    acceptedManualCount,
+    setAcceptedManualCount,
+    detectedJoints,
+    setDetectedJoints,
+    forcedPrecedence,
+    setForcedPrecedence,
+    deadlockSccs,
+    setDeadlockSccs,
+    precedenceDag,
+    setPrecedenceDag,
+    validationNote,
+    setValidationNote,
+    autoRecordTokenRef,
+    handleAutoRecord,
+  } = useAutoRecord({
+    result,
+    activeSteps,
+    recordedSteps,
+    uploadTokenRef,
+    onResultUpdated: setResult,
+    onActiveVariantUpdated: setActiveVariantId,
+    onPushRecordedSteps: pushRecordedSteps,
+    onSequenceSourceRecorded: () => setSequenceSource('recorded'),
+    onClearHighlights: () => setJustAddedUnitIds(new Set()),
+  });
   const capturePngRef = useRef<(() => string | null) | null>(null);
 
   const applyImportedResult = (resIn: ImportResult) => {
@@ -241,6 +528,12 @@ export function App() {
     }
 
     setResult(hydrated);
+    setWorkflowStage('setup');
+    setSetupPanelTab('overview');
+    setTab('steps');
+    setStepsDrawerOpen(false);
+    setRecordMode(false);
+    setBuildPlaybackMode(false);
     setActiveSub(null);
     setDirty(false);
     setPendingUpAxisFrom(null);
@@ -262,7 +555,24 @@ export function App() {
 
     const recSteps = hydrated.recorded_sequence?.steps ?? [];
     setRecordedSteps(recSteps);
-    setSequenceSource(recSteps.length > 0 ? 'recorded' : 'automatic');
+    const variants = hydrated.build_variants ?? [];
+    const nextActiveVid = hydrated.active_variant_id ?? variants[0]?.variant_id ?? null;
+    setActiveVariantId(nextActiveVid);
+    const activeBv = variants.find((v) => v.variant_id === nextActiveVid) ?? null;
+    if (activeBv && !activeBv.is_baseline) {
+      setRecordedSteps(activeBv.steps);
+      setSequenceSource('recorded');
+    } else if (activeBv && activeBv.is_baseline) {
+      setSequenceSource('automatic');
+    } else {
+      setSequenceSource(recSteps.length > 0 ? 'recorded' : 'automatic');
+    }
+    fetch(`/api/project/${hydrated.file_hash}/variants`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.badges) setVariantBadges(d.badges);
+      })
+      .catch(() => {});
     setRecStepIdx(0);
     setUndoStack([]);
     setRedoStack([]);
@@ -366,10 +676,31 @@ export function App() {
     }
   };
 
-  const loadSample = async () => {
-    if (dirty && !window.confirm('You have unsaved sequence or setting edits. Discard them and load sample?')) {
-      return;
+  const copyErrorDetails = async () => {
+    const payload = lastErrorTelemetry ?? {
+      error_code: 'UNKNOWN',
+      detail: importError || 'No error recorded',
+      timestamp: new Date().toISOString(),
+    };
+    const text = JSON.stringify(payload, null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      setSaveMsg('Copied error details');
+    } catch {
+      showConfirmModal({
+        title: 'Error Details',
+        scopeSummary: text,
+        consequences: ['Copy the structured error payload above for bug reporting.'],
+        confirmLabel: 'Copy to Clipboard',
+        danger: false,
+        onConfirm: () => {
+          navigator.clipboard.writeText(text).catch(() => {});
+        },
+      });
     }
+  };
+
+  const executeLoadSample = async () => {
     const token = ++uploadTokenRef.current;
     autoRecordTokenRef.current += 1;
     setImportError(null);
@@ -385,31 +716,74 @@ export function App() {
     const res = await fetch('/api/import-sample', { method: 'POST' });
     const data: JobStatus = await res.json();
     if (!res.ok) {
-      setImportError((data as unknown as { detail?: string }).detail || 'Failed to load sample');
+      setApiError('Failed to load sample', data);
       return;
     }
     setJob(data);
     pollJob(data.job_id, token);
   };
 
-  const refreshRecentProjects = () => {
-    fetch('/api/projects')
-      .then((r) => r.json())
-      .then((rows) => {
-        if (Array.isArray(rows)) setRecentProjects(rows);
-      })
-      .catch(() => {});
+  const loadSample = async () => {
+    if (dirty) {
+      showConfirmModal({
+        title: 'Discard Unsaved Changes?',
+        scopeSummary: 'You have unsaved sequence or setting edits.',
+        consequences: [
+          'All unsaved sequence changes will be lost',
+          'Settings changes will be reverted',
+        ],
+        confirmLabel: 'Discard & Load Sample',
+        danger: true,
+        onConfirm: () => {
+          void executeLoadSample();
+        },
+        secondaryAction: {
+          label: 'Save First',
+          onClick: () => {
+            void saveProject();
+          },
+          icon: <Save size={14} />,
+        },
+        showSecondaryAction: true,
+      });
+      return;
+    }
+    await executeLoadSample();
   };
 
-  const uploadFile = async (file: File) => {
-    const ext = file.name.split('.').pop()?.toLowerCase() || '';
-    if (ext !== 'step' && ext !== 'stp' && ext !== 'stepasm') {
-      setImportError('Only .step, .stp, or .stepasm files are supported.');
-      return;
-    }
-    if (dirty && !window.confirm('You have unsaved sequence or setting edits. Discard them and upload a new file?')) {
-      return;
-    }
+  const showConfirmModal = ({
+    title,
+    scopeSummary,
+    consequences,
+    confirmLabel,
+    danger = false,
+    onConfirm,
+    secondaryAction,
+    showSecondaryAction = false,
+  }: {
+    title: string;
+    scopeSummary: string;
+    consequences: string[];
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => void;
+    secondaryAction?: { label: string; onClick: () => void; icon?: React.ReactNode };
+    showSecondaryAction?: boolean;
+  }) => {
+    setConfirmModal({
+      isOpen: true,
+      title,
+      scopeSummary,
+      consequences,
+      confirmLabel,
+      danger,
+      onConfirm,
+      secondaryAction,
+      showSecondaryAction,
+    });
+  };
+
+  const executeUploadFile = async (file: File, ext: string) => {
     const token = ++uploadTokenRef.current;
     autoRecordTokenRef.current += 1;
     setImportError(null);
@@ -435,9 +809,7 @@ export function App() {
         data = {};
       }
       if (!res.ok) {
-        setImportError(
-          (typeof data.detail === 'string' && data.detail) || `Upload rejected (${res.status}).`
-        );
+        setApiError(`Upload rejected (${res.status}).`, data);
         return;
       }
       const jobData = data as unknown as JobStatus;
@@ -448,6 +820,39 @@ export function App() {
     }
   };
 
+  const uploadFile = async (file: File) => {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (ext !== 'step' && ext !== 'stp' && ext !== 'stepasm') {
+      setImportError('Only .step, .stp, or .stepasm files are supported.');
+      return;
+    }
+    if (dirty) {
+      showConfirmModal({
+        title: 'Discard Unsaved Changes?',
+        scopeSummary: 'You have unsaved sequence or setting edits.',
+        consequences: [
+          'All unsaved sequence changes will be lost',
+          'Settings changes will be reverted',
+        ],
+        confirmLabel: 'Discard & Upload',
+        danger: true,
+        onConfirm: () => {
+          void executeUploadFile(file, ext);
+        },
+        secondaryAction: {
+          label: 'Save First',
+          onClick: () => {
+            void saveProject();
+          },
+          icon: <Save size={14} />,
+        },
+        showSecondaryAction: true,
+      });
+      return;
+    }
+    await executeUploadFile(file, ext);
+  };
+
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -455,10 +860,7 @@ export function App() {
     await uploadFile(file);
   };
 
-  const handleOpenRecent = async (fileHash: string) => {
-    if (dirty && !window.confirm('You have unsaved edits. Discard them and open the selected project?')) {
-      return;
-    }
+  const executeOpenRecent = async (fileHash: string) => {
     setImportError(null);
     setSequenceDiagnostics([]);
     setStrategyScores([]);
@@ -478,11 +880,73 @@ export function App() {
     applyImportedResult(data);
   };
 
+  const handleOpenRecent = async (fileHash: string) => {
+    if (dirty) {
+      showConfirmModal({
+        title: 'Discard Unsaved Changes?',
+        scopeSummary: 'You have unsaved sequence or setting edits.',
+        consequences: [
+          'All unsaved sequence changes will be lost',
+          'Settings changes will be reverted',
+        ],
+        confirmLabel: 'Discard & Open Project',
+        danger: true,
+        onConfirm: () => {
+          void executeOpenRecent(fileHash);
+        },
+        secondaryAction: {
+          label: 'Save First',
+          onClick: () => {
+            void saveProject();
+          },
+          icon: <Save size={14} />,
+        },
+        showSecondaryAction: true,
+      });
+      return;
+    }
+    await executeOpenRecent(fileHash);
+  };
+
   const handleDeleteRecent = async (fileHash: string) => {
-    const res = await fetch(`/api/projects/${fileHash}`, { method: 'DELETE' });
+    const project = recentProjects.find((p) => p.file_hash === fileHash);
+    if (!project) return;
+
+    showConfirmModal({
+      title: 'Delete Project?',
+      scopeSummary: `This will move "${project.assembly_name}" (${project.filename}) to trash.`,
+      consequences: [
+        'Project cache will be moved to trash folder',
+        'Uploaded STEP file will be moved to trash',
+        'Can be restored with "Undo Delete" for 10 seconds',
+        'Will be permanently deleted on next cache prune',
+      ],
+      confirmLabel: 'Move to Trash',
+      danger: true,
+      onConfirm: async () => {
+        const res = await fetch(`/api/projects/${fileHash}`, { method: 'DELETE' });
+        if (res.ok) {
+          setRecentProjects((prev) => prev.filter((p) => p.file_hash !== fileHash));
+          thumbCapturedRef.current.delete(fileHash);
+          setTrashToast({
+            fileHash,
+            assemblyName: project.assembly_name,
+            filename: project.filename,
+          });
+        }
+      },
+    });
+  };
+
+  const restoreTrashedProject = async (fileHash: string) => {
+    const res = await fetch(`/api/projects/${fileHash}/restore`, { method: 'POST' });
     if (res.ok) {
-      setRecentProjects((prev) => prev.filter((p) => p.file_hash !== fileHash));
-      thumbCapturedRef.current.delete(fileHash);
+      setTrashToast(null);
+      refreshRecentProjects();
+      setSaveMsg('Project restored from trash');
+    } else {
+      const payload = await res.json().catch(() => null);
+      setApiError('Failed to restore project from trash', payload);
     }
   };
 
@@ -499,8 +963,11 @@ export function App() {
             base_unit_id: baseUnit?.unit_id ?? null,
             base_instance_path: baseUnit?.instance_path ?? null,
             updated_at: new Date().toISOString(),
+            raw_steps: nextResult.recorded_sequence?.raw_steps ?? [],
+            provenance: nextResult.recorded_sequence?.provenance ?? null,
           }
         : null;
+    const syncedVariants: BuildVariant[] = syncVariantsOnSave(nextResult, nextRecorded);
     try {
       const res = await fetch(`/api/project/${nextResult.file_hash}`, {
         method: 'PUT',
@@ -511,6 +978,8 @@ export function App() {
           filename: nextResult.filename,
           steps: nextResult.steps,
           recorded_sequence: recPayload,
+          build_variants: syncedVariants,
+          active_variant_id: activeVariantId ?? nextResult.active_variant_id ?? null,
           settings: nextResult.settings,
           up_axis_at_save:
             overrideUpAxisAtSave ?? pendingUpAxisFrom ?? nextResult.settings.up_axis,
@@ -519,6 +988,7 @@ export function App() {
       if (res.ok) {
         const updated: ImportResult = await res.json();
         setResult(updated);
+        setActiveVariantId(updated.active_variant_id ?? activeVariantId);
         setRecordedSteps(updated.recorded_sequence?.steps ?? nextRecorded);
         setDirty(false);
         setPendingUpAxisFrom(null);
@@ -546,10 +1016,11 @@ export function App() {
     }
   };
 
-  const saveProject = async (): Promise<boolean> => {
+  const saveProject = async (): Promise<boolean | string> => {
     if (!result) return false;
     const updated = await saveProjectPayload(result, recordedSteps);
-    return updated !== null;
+    if (!updated) return false;
+    return updated.state_hash || true;
   };
 
   const handleUpgradeValidationRules = async () => {
@@ -568,27 +1039,100 @@ export function App() {
 
   const resetProject = async () => {
     if (!result) return;
-    const res = await fetch(`/api/project/${result.file_hash}/reset`, { method: 'POST' });
-    if (res.ok) {
-      const updated: ImportResult = await res.json();
-      setResult(updated);
-      setRecordedSteps([]);
-      setSequenceSource('automatic');
-      setActiveSub(null);
-      setActiveStepIdx(null);
-      setSelectedId(null);
-      setHoveredId(null);
-      setHighlightedLeafIds(new Set());
-      setHiddenLeafIds(new Set());
-      setIsolatedLeafIds(null);
-      setJustAddedUnitIds(new Set());
-      setSelectedSeqUnitId(null);
-      setAutoRecordWarnings([]);
-      setUndoStack([]);
-      setRedoStack([]);
-      setDirty(false);
-      setSaveMsg('Reset');
-    }
+    showConfirmModal({
+      title: 'Reset Full Project?',
+      scopeSummary: 'This will permanently delete the project file and all custom settings.',
+      consequences: [
+        'project.json will be deleted',
+        'All role_overrides, joints, learned_rules will be lost',
+        'Draft will be deleted',
+        'Settings will be reset to defaults',
+        'Auto sequence will be regenerated from scratch',
+        'This action CANNOT be undone',
+      ],
+      confirmLabel: 'Reset Full Project',
+      danger: true,
+      onConfirm: async () => {
+        if (!result) return;
+        const res = await fetch(`/api/project/${result.file_hash}/reset`, { method: 'POST' });
+        if (res.ok) {
+          const updated: ImportResult = await res.json();
+          setResult(updated);
+          setRecordedSteps([]);
+          setSequenceSource('automatic');
+          setActiveSub(null);
+          setActiveStepIdx(null);
+          setSelectedId(null);
+          setHoveredId(null);
+          setHighlightedLeafIds(new Set());
+          setHiddenLeafIds(new Set());
+          setIsolatedLeafIds(null);
+          setJustAddedUnitIds(new Set());
+          setSelectedSeqUnitId(null);
+          setAutoRecordWarnings([]);
+          setUndoStack([]);
+          setRedoStack([]);
+          setDirty(false);
+          setSaveMsg('Reset');
+        }
+      },
+      secondaryAction: {
+        label: 'Save Snapshot First',
+        onClick: () => saveProject(),
+        icon: <Save size={14} />,
+      },
+      showSecondaryAction: true,
+    });
+  };
+
+  const resetSequenceOnly = async () => {
+    if (!result) return;
+    showConfirmModal({
+      title: 'Reset Sequence Only?',
+      scopeSummary: 'This will clear the recorded sequence while preserving all project settings and metadata.',
+      consequences: [
+        'Recorded sequence steps will be cleared',
+        'Role overrides, joints, learned rules, and BOM metadata stay intact',
+        'Active view will switch back to the auto-inferred baseline',
+      ],
+      confirmLabel: 'Reset Sequence',
+      danger: true,
+      onConfirm: async () => {
+        if (!result) return;
+        const res = await fetch(`/api/project/${result.file_hash}/reset-sequence`, { method: 'POST' });
+        if (res.ok) {
+          const updated: ImportResult = await res.json();
+          setResult(updated);
+          setRecordedSteps([]);
+          setSequenceSource('automatic');
+          setActiveStepIdx(null);
+          setRecStepIdx(0);
+          setJustAddedUnitIds(new Set());
+          setHighlightedLeafIds(new Set());
+          setAutoRecordWarnings([]);
+          setSequenceDiagnostics([]);
+          setStrategyScores([]);
+          setSelectedStrategy(null);
+          setRungSummary([]);
+          setRawWarningsCount(0);
+          setAcceptedManualCount(0);
+          setValidationNote(null);
+          setDirty(false);
+          setSaveMsg('Sequence reset (settings preserved)');
+        } else {
+          const payload = await res.json().catch(() => null);
+          setApiError('Failed to reset sequence', payload);
+        }
+      },
+      secondaryAction: {
+        label: 'Save First',
+        onClick: () => {
+          void saveProject();
+        },
+        icon: <Save size={14} />,
+      },
+      showSecondaryAction: true,
+    });
   };
 
   const handleQuickRotateUpAxis = async (nextAxis: UpAxisChoice) => {
@@ -669,11 +1213,19 @@ export function App() {
       sequenceSource,
       autoSteps: result.steps,
       recordedSteps,
+      settings: result.settings,
     };
     setRedoStack((r) => [...r.slice(-29), curSnap]);
     setUndoStack((u) => u.slice(0, -1));
     setSequenceSource(prevSnap.sequenceSource);
-    setResult({ ...result, steps: prevSnap.autoSteps });
+    const nextSettings = prevSnap.settings ?? result.settings;
+    setResult({
+      ...result,
+      steps: prevSnap.autoSteps,
+      settings: nextSettings,
+      units: nextSettings.units,
+      assembly_name: nextSettings.assembly_name_override || result.raw_assembly_name || result.assembly_name,
+    });
     setRecordedSteps(prevSnap.recordedSteps);
     setDirty(true);
     setSaveMsg(null);
@@ -686,11 +1238,19 @@ export function App() {
       sequenceSource,
       autoSteps: result.steps,
       recordedSteps,
+      settings: result.settings,
     };
     setUndoStack((u) => [...u.slice(-29), curSnap]);
     setRedoStack((r) => r.slice(0, -1));
     setSequenceSource(nxtSnap.sequenceSource);
-    setResult({ ...result, steps: nxtSnap.autoSteps });
+    const nextSettings = nxtSnap.settings ?? result.settings;
+    setResult({
+      ...result,
+      steps: nxtSnap.autoSteps,
+      settings: nextSettings,
+      units: nextSettings.units,
+      assembly_name: nextSettings.assembly_name_override || result.raw_assembly_name || result.assembly_name,
+    });
     setRecordedSteps(nxtSnap.recordedSteps);
     setDirty(true);
     setSaveMsg(null);
@@ -772,8 +1332,8 @@ export function App() {
         steps: result.steps,
         recorded_steps: recordedSteps,
         settings: result.settings,
-        undo_stack: undoStack.slice(-25).map((s) => ({ ...s })),
-        redo_stack: redoStack.slice(-25).map((s) => ({ ...s })),
+        undo_stack: undoStack.slice(-30).map((s) => ({ ...s })),
+        redo_stack: redoStack.slice(-30).map((s) => ({ ...s })),
       };
       fetch(`/api/project/${targetHash}/draft`, {
         method: 'PUT',
@@ -809,11 +1369,33 @@ export function App() {
           }
         : null,
     };
+    const json = JSON.stringify(payload, null, 2);
     try {
-      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      await navigator.clipboard.writeText(json);
       setSaveMsg('Copied diagnostics');
     } catch {
-      window.prompt('Copy diagnostics JSON:', JSON.stringify(payload, null, 2));
+      // Fallback: show a modal with the JSON that can be copied
+      showConfirmModal({
+        title: 'Copy Diagnostics',
+        scopeSummary: 'Click the button below to copy the diagnostics JSON to clipboard.',
+        consequences: [
+          'JSON will be selected for easy copying',
+          'Press Ctrl+C (Cmd+C on Mac) to copy',
+        ],
+        confirmLabel: 'Copy to Clipboard',
+        danger: false,
+        onConfirm: () => {
+          navigator.clipboard.writeText(json).then(
+            () => setSaveMsg('Copied diagnostics'),
+            () => setSaveMsg('Failed to copy')
+          );
+        },
+        secondaryAction: {
+          label: 'Close',
+          onClick: () => {},
+        },
+        showSecondaryAction: true,
+      });
     }
   };
 
@@ -832,34 +1414,136 @@ export function App() {
     }
   }, []);
 
-  // Single activeSteps derived from sequenceSource (or recordedSteps when in Record Mode)
-  const activeSteps = useMemo(() => {
-    if (!result) return [];
-    if (sequenceSource === 'recorded' && recordedSteps.length > 0) return recordedSteps;
-    return result.steps;
-  }, [result, sequenceSource, recordedSteps]);
   const activeStepsFingerprint = useMemo(() => JSON.stringify(activeSteps), [activeSteps]);
+  const isExportRunning = Boolean(
+    exportJob && exportJob.status !== 'done' && exportJob.status !== 'error' && exportJob.status !== 'cancelled'
+  );
+  const variantsList = result?.build_variants ?? [];
+  const activeVariant = variantsList.find((v) => v.variant_id === activeVariantId) ?? variantsList[0] ?? null;
 
-  useEffect(() => {
-    simTokenRef.current += 1;
-    if (activeSimulationJobRef.current) {
-      fetch(`/api/jobs/${activeSimulationJobRef.current}/cancel`, { method: 'POST' }).catch(() => {});
-      activeSimulationJobRef.current = null;
+  const handleSelectVariant = async (nextVid: string) => {
+    if (!result || isExportRunning) return;
+    const bv = (result.build_variants ?? []).find((v) => v.variant_id === nextVid);
+    if (!bv) return;
+    const applyVariantLocally = (hydratedRes: ImportResult) => {
+      const targetBv = (hydratedRes.build_variants ?? []).find((v) => v.variant_id === nextVid) ?? bv;
+      setResult(hydratedRes);
+      setActiveVariantId(nextVid);
+      if (targetBv.is_baseline) {
+        setSequenceSource('automatic');
+      } else {
+        setRecordedSteps(targetBv.steps);
+        setSequenceSource('recorded');
+      }
+      if (Array.isArray(targetBv.strategy_alternatives) && targetBv.strategy_alternatives.length > 0) {
+        setStrategyScores(targetBv.strategy_alternatives);
+      }
+      setActiveStepIdx(null);
+      setRecStepIdx(0);
+    };
+    if (!dirty) {
+      const res = await fetch(`/api/project/${result.file_hash}/variants/${encodeURIComponent(nextVid)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ set_active: true }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        applyVariantLocally(data.result as ImportResult);
+        void refreshVariants(result.file_hash);
+        const badgeRes = await fetch(
+          `/api/project/${result.file_hash}/simulation-badge?variant_id=${encodeURIComponent(nextVid)}`
+        );
+        if (badgeRes.ok) setSimBadge(await badgeRes.json());
+        return;
+      }
     }
-    setSimReport(null);
-    setSimBadge({
-      status: 'not_simulated',
-      label: 'Not simulated for the current project state',
-      step_state_hash: '',
-      saved_state_hash: '',
-      simulator_version: '',
-      assumptions: [],
-    });
-    setSimJob(null);
-  }, [result?.file_hash, result?.tree, result?.settings, activeSteps, sequenceSource]);
+    applyVariantLocally({ ...result, active_variant_id: nextVid });
+  };
 
-  const sequenceReviewed =
-    activeSteps.length > 0 && validatedSequenceFingerprint === activeStepsFingerprint;
+  const handleCreateVariant = async (name: string, sourceMode: 'duplicate' | 'baseline' | 'empty') => {
+    if (!result || isExportRunning) return;
+    if (dirty) await saveProject();
+    const res = await fetch(`/api/project/${result.file_hash}/variants`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        source_mode: sourceMode,
+        source_variant_id: activeVariantId,
+        set_active: true,
+      }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const updated = data.result as ImportResult;
+      const created = data.variant as BuildVariant;
+      setResult(updated);
+      setActiveVariantId(created.variant_id);
+      setRecordedSteps(created.steps);
+      setSequenceSource(created.is_baseline ? 'automatic' : 'recorded');
+      setDirty(false);
+      setSaveMsg(`Created build "${created.name}"`);
+      void refreshVariants(result.file_hash);
+    } else {
+      setApiError('Failed to create build variant', await res.json().catch(() => null));
+    }
+  };
+
+  const handleRenameVariant = async (vid: string, name: string) => {
+    if (!result || !name.trim() || isExportRunning) return;
+    const res = await fetch(`/api/project/${result.file_hash}/variants/${encodeURIComponent(vid)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name.trim() }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setResult(data.result as ImportResult);
+      setSaveMsg(`Renamed build to "${name.trim()}"`);
+    } else {
+      setApiError('Failed to rename build variant', await res.json().catch(() => null));
+    }
+  };
+
+  const handleDeleteVariant = (vid: string) => {
+    if (!result || isExportRunning) return;
+    const target = (result.build_variants ?? []).find((v) => v.variant_id === vid);
+    if (!target || (result.build_variants ?? []).length <= 1) return;
+    showConfirmModal({
+      title: 'Delete Build Variant?',
+      scopeSummary: `Delete "${target.name}" (${target.steps.length} steps)?`,
+      consequences: [
+        'This variant and its isolated simulation report will be removed',
+        'Other build variants and the shared CAD model remain intact',
+      ],
+      confirmLabel: 'Delete Build',
+      danger: true,
+      onConfirm: async () => {
+        const res = await fetch(`/api/project/${result.file_hash}/variants/${encodeURIComponent(vid)}`, {
+          method: 'DELETE',
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const updated = data.result as ImportResult;
+          const nextVid = updated.active_variant_id ?? updated.build_variants?.[0]?.variant_id ?? null;
+          const nextBv = (updated.build_variants ?? []).find((v) => v.variant_id === nextVid);
+          setResult(updated);
+          setActiveVariantId(nextVid);
+          if (nextBv && !nextBv.is_baseline) {
+            setRecordedSteps(nextBv.steps);
+            setSequenceSource('recorded');
+          } else {
+            setSequenceSource('automatic');
+          }
+          setSaveMsg(`Deleted build "${target.name}"`);
+          void refreshVariants(result.file_hash);
+        } else {
+          setApiError('Failed to delete build variant', await res.json().catch(() => null));
+        }
+      },
+    });
+  };
 
   useEffect(() => {
     if (!isPlaying || activeSteps.length === 0) return;
@@ -892,56 +1576,6 @@ export function App() {
     return ids;
   }, [activeSteps, activeStepIdx]);
 
-  // Build full recursive maps: leafId -> leaf node, leafId -> containing subassembly (or leaf), default StepPart
-  const {
-    allLeaves,
-    nodeById,
-    leafToSubOrUnit,
-    defaultPartByUnitId,
-    modelDiagMm,
-  } = useMemo(() => {
-    const leaves: AssemblyNode[] = [];
-    const byId = new Map<string, AssemblyNode>();
-    const l2sub = new Map<string, AssemblyNode>();
-    const dp = new Map<string, StepPart>();
-    if (!result) {
-      return {
-        allLeaves: leaves,
-        nodeById: byId,
-        leafToSubOrUnit: l2sub,
-        defaultPartByUnitId: dp,
-        modelDiagMm: 1000,
-      };
-    }
-    const walkTree = (node: AssemblyNode, nearestSub: AssemblyNode | null) => {
-      byId.set(node.id, node);
-      const nextSub = node.node_type === 'subassembly' ? node : nearestSub;
-      if (node.node_type === 'part') {
-        leaves.push(node);
-        l2sub.set(node.id, nextSub ?? node);
-      }
-      for (const c of node.children) walkTree(c, nextSub);
-    };
-    for (const u of result.tree.children) walkTree(u, u.node_type === 'subassembly' ? u : null);
-    for (const st of result.steps) {
-      for (const sp of st.parts) dp.set(sp.unit_id, sp);
-    }
-    let diag = 1000;
-    if (result.tree.bbox) {
-      const dx = result.tree.bbox.max[0] - result.tree.bbox.min[0];
-      const dy = result.tree.bbox.max[1] - result.tree.bbox.min[1];
-      const dz = result.tree.bbox.max[2] - result.tree.bbox.min[2];
-      diag = Math.max(100, Math.hypot(dx, dy, dz));
-    }
-    return {
-      allLeaves: leaves,
-      nodeById: byId,
-      leafToSubOrUnit: l2sub,
-      defaultPartByUnitId: dp,
-      modelDiagMm: diag,
-    };
-  }, [result]);
-
   const constraintOptions = useMemo(() => {
     const options = new Map<string, string>();
     for (const leaf of allLeaves) {
@@ -953,18 +1587,10 @@ export function App() {
     );
   }, [allLeaves]);
 
-  const pushGlobalSnap = () => {
-    if (!result) return;
-    setUndoStack((prev) => [
-      ...prev.slice(-29),
-      { sequenceSource, autoSteps: result.steps, recordedSteps },
-    ]);
-    setRedoStack([]);
-  };
-
   const updateActiveSteps = (nextSteps: AssemblyStep[], recordUndo = true) => {
     if (!result) return;
     const renumbered = nextSteps.map((s, idx) => ({ ...s, step_number: idx + 1 }));
+    setResult((current) => current ? { ...current, mounting_tree: null, state_hash: '' } : current);
     if (sequenceSource === 'recorded' && recordedSteps.length > 0) {
       pushRecordedSteps(renumbered);
     } else {
@@ -1034,7 +1660,6 @@ export function App() {
     const leafIds: string[] = node ? gatherLeafNodes(node).map((n) => n.id) : [unitId];
     const lidSet = new Set(leafIds);
     setLocatedLeafIds(lidSet);
-    setHighlightedLeafIds(lidSet);
     setSelectedSeqUnitId(null);
     // Find which step (if any) this part belongs to in the active sequence.
     let foundStep: number | null = null;
@@ -1070,10 +1695,16 @@ export function App() {
     setValidatedSequenceFingerprint(null);
     setRungSummary([]);
     try {
+      const currentRecProv = result.recorded_sequence?.provenance ?? null;
       const res = await fetch(`/api/project/${result.file_hash}/validate-sequence`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ steps: activeSteps, settings: result.settings }),
+        body: JSON.stringify({
+          steps: activeSteps,
+          settings: result.settings,
+          run_spec: currentRecProv?.run_spec ?? null,
+          is_manual_edit: Boolean(currentRecProv),
+        }),
       });
       if (!res.ok) {
         let detail = `Sequence validation failed (HTTP ${res.status}).`;
@@ -1091,6 +1722,19 @@ export function App() {
         step_number: index + 1,
       }));
       updateActiveSteps(normalizedSteps);
+      if (data.provenance) {
+        setResult((prev) =>
+          prev && prev.recorded_sequence
+            ? {
+                ...prev,
+                recorded_sequence: {
+                  ...prev.recorded_sequence,
+                  provenance: data.provenance,
+                },
+              }
+            : prev
+        );
+      }
       setValidatedSequenceFingerprint(JSON.stringify(normalizedSteps));
       const sup = data.support_warnings ?? [];
       const ilk = data.interlock_warnings ?? [];
@@ -1145,6 +1789,19 @@ export function App() {
         step_number: index + 1,
       }));
       updateActiveSteps(normalizedSteps);
+      if (data.provenance) {
+        setResult((prev) =>
+          prev && prev.recorded_sequence
+            ? {
+                ...prev,
+                recorded_sequence: {
+                  ...prev.recorded_sequence,
+                  provenance: data.provenance,
+                },
+              }
+            : prev
+        );
+      }
       setValidatedSequenceFingerprint(JSON.stringify(normalizedSteps));
       const sup = data.support_warnings ?? [];
       const ilk = data.interlock_warnings ?? [];
@@ -1272,12 +1929,15 @@ export function App() {
     updateSettings({ learned_rules: prev.filter((_, i) => i !== idx) });
   };
 
-  const updateSettings = (patch: Partial<ProjectSettings>) => {
+  const updateSettings = (patch: Partial<ProjectSettings>, recordUndo = true) => {
     if (!result) return;
+    if (recordUndo) pushGlobalSnap();
     const nextSettings = { ...result.settings, ...patch };
     setResult({
       ...result,
       units: nextSettings.units,
+      mounting_tree: null,
+      state_hash: '',
       assembly_name: nextSettings.assembly_name_override || result.raw_assembly_name || result.assembly_name,
       settings: nextSettings,
     });
@@ -1286,13 +1946,6 @@ export function App() {
     if (patch.include_subassemblies !== undefined) {
       saveUserPreferences({ include_subassemblies: patch.include_subassemblies });
     }
-    setDirty(true);
-    setSaveMsg(null);
-  };
-
-  const pushRecordedSteps = (next: AssemblyStep[]) => {
-    pushGlobalSnap();
-    setRecordedSteps(next.map((s, i) => ({ ...s, step_number: i + 1 })));
     setDirty(true);
     setSaveMsg(null);
   };
@@ -1382,148 +2035,53 @@ export function App() {
 
   const handleResetToAutoBaseline = async () => {
     if (!result) return;
-    pushGlobalSnap();
-    try {
-      const res = await fetch(`/api/project/${result.file_hash}/auto-baseline`);
-      if (res.ok) {
-        const data = await res.json();
-        const baselineSteps = Array.isArray(data.steps) ? data.steps : result.steps;
-        setResult((prev) =>
-          prev ? { ...prev, steps: baselineSteps, recorded_sequence: undefined } : prev
-        );
-      } else {
-        setResult((prev) => (prev ? { ...prev, recorded_sequence: undefined } : prev));
-      }
-    } catch {
-      setResult((prev) => (prev ? { ...prev, recorded_sequence: undefined } : prev));
-    }
-    setRecordedSteps([]);
-    setSequenceSource('automatic');
-    setActiveStepIdx(null);
-    setRecStepIdx(0);
-    setJustAddedUnitIds(new Set());
-    setHighlightedLeafIds(new Set());
-    setAutoRecordWarnings([]);
-    setSequenceDiagnostics([]);
-    setStrategyScores([]);
-    setSelectedStrategy(null);
-    setRungSummary([]);
-    setRawWarningsCount(0);
-    setAcceptedManualCount(0);
-    setDetectedJoints([]);
-    setValidationNote(null);
-    setDirty(true);
-    setSaveMsg('Reset to auto baseline (Undo with Ctrl+Z)');
-  };
-
-  const handleAutoRecord = async (
-    mode: 'full' | 'remaining' | 'selection',
-    granularity: AutoRecordGranularity,
-    selectedStepNumbers?: number[],
-    overrideResult?: ImportResult,
-    overrideStrategy?: SequenceStrategyChoice,
-    overrideProfile?: CategoryProfileChoice,
-    overrideFastenerOrder?: 'after_host' | 'batch_end'
-  ) => {
-    const targetResult = overrideResult ?? result;
-    if (!targetResult) return;
-    const baseSteps = overrideResult
-      ? overrideResult.recorded_sequence?.steps ?? []
-      : mode === 'selection'
-      ? activeSteps
-      : recordedSteps;
-    if (mode === 'full' && baseSteps.some((step) => step.locked)) {
-      setAutoRecordWarnings(['Full Auto-Record would overwrite locked steps. Unlock them or choose Auto-Record Remaining.']);
-      return;
-    }
-    const effStrategy = overrideStrategy ?? targetResult.settings.sequence_strategy ?? 'auto';
-    const effProfile = overrideProfile ?? targetResult.settings.category_profile ?? 'generic';
-    const effFastenerOrder = overrideFastenerOrder ?? targetResult.settings.fastener_order ?? 'after_host';
-    const uploadTok = uploadTokenRef.current;
-    const recTok = ++autoRecordTokenRef.current;
-    const targetHash = targetResult.file_hash;
-    let res: Response;
-    try {
-      res = await fetch(`/api/project/${targetHash}/auto-record`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode,
-          granularity,
-          existing_steps: baseSteps,
-          selected_step_numbers: selectedStepNumbers ?? [],
-          strategy: effStrategy,
-          category_profile: effProfile,
-          fastener_order: effFastenerOrder,
-          settings: targetResult.settings,
-        }),
-      });
-    } catch (error) {
-      if (uploadTokenRef.current === uploadTok && autoRecordTokenRef.current === recTok) {
-        setAutoRecordWarnings([
-          error instanceof Error ? `Auto-Record request failed: ${error.message}` : 'Auto-Record request failed.',
-        ]);
-      }
-      return;
-    }
-    if (uploadTokenRef.current !== uploadTok || autoRecordTokenRef.current !== recTok) return;
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({}));
-      setAutoRecordWarnings([
-        typeof error?.detail === 'string' ? error.detail : `Auto-Record was rejected (HTTP ${res.status}).`,
-      ]);
-      return;
-    }
-    const jobInit: JobStatus = await res.json();
-    if (uploadTokenRef.current !== uploadTok || autoRecordTokenRef.current !== recTok) return;
-    setAutoRecordJob(jobInit);
-
-    while (uploadTokenRef.current === uploadTok && autoRecordTokenRef.current === recTok) {
-      const jr = await fetch(`/api/jobs/${jobInit.job_id}`);
-      const jd: JobStatus = await jr.json();
-      if (uploadTokenRef.current !== uploadTok || autoRecordTokenRef.current !== recTok) break;
-      setAutoRecordJob(jd);
-      if (jd.status === 'done' && jd.result?.recorded_sequence) {
-        const metaResp = await fetch(`/api/jobs/${jobInit.job_id}/auto-record-meta`);
-        if (uploadTokenRef.current !== uploadTok || autoRecordTokenRef.current !== recTok) break;
-        if (metaResp.ok) {
-          const meta = await metaResp.json();
-          const diags: SequenceDiagnosticIssue[] = Array.isArray(meta.diagnostics) ? meta.diagnostics : [];
-          setSequenceDiagnostics(diags);
-          setAutoRecordWarnings([]);
-          setRungSummary(Array.isArray(meta.rung_summary) ? meta.rung_summary : []);
-          setSelectedStrategy((meta.selected_strategy as Exclude<SequenceStrategyChoice, 'auto'>) ?? null);
-          setStrategyScores(Array.isArray(meta.strategy_scores) ? meta.strategy_scores : []);
-          setRawWarningsCount(
-            Number(
-              meta.raw_warnings_count ??
-                ((meta.support_warnings?.length ?? 0) + (meta.interlock_warnings?.length ?? 0))
-            )
-          );
-          setAcceptedManualCount(Number(meta.accepted_manual_count ?? 0));
-          if (Array.isArray(meta.joints)) setDetectedJoints(meta.joints);
-          setForcedPrecedence(Array.isArray(meta.forced_precedence) ? meta.forced_precedence : []);
-          setDeadlockSccs(Array.isArray(meta.deadlock_sccs) ? meta.deadlock_sccs : []);
-          setPrecedenceDag(meta.precedence_dag ?? null);
-          const unres = Number(meta.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
-          setValidationNote(
-            unres === 0
-              ? `Auto-Recorded (${meta.selected_strategy || effStrategy}): 0 unresolved issues.`
-              : `Auto-Recorded (${meta.selected_strategy || effStrategy}): ${unres} unresolved root issue(s).`
-          );
+    showConfirmModal({
+      title: 'Reset to Auto Baseline?',
+      scopeSummary: 'This will replace your recorded sequence with the auto-generated baseline.',
+      consequences: [
+        'Recorded sequence will be cleared',
+        'Auto sequence will be restored as the active sequence',
+        'Can be undone with Ctrl+Z',
+        'Custom directions and manual insertions will be lost',
+      ],
+      confirmLabel: 'Reset to Auto',
+      danger: true,
+      onConfirm: async () => {
+        if (!result) return;
+        pushGlobalSnap();
+        try {
+          const res = await fetch(`/api/project/${result.file_hash}/auto-baseline`);
+          if (res.ok) {
+            const data = await res.json();
+            const baselineSteps = Array.isArray(data.steps) ? data.steps : result.steps;
+            setResult((prev) =>
+              prev ? { ...prev, steps: baselineSteps, recorded_sequence: undefined } : prev
+            );
+          } else {
+            setResult((prev) => (prev ? { ...prev, recorded_sequence: undefined } : prev));
+          }
+        } catch {
+          setResult((prev) => (prev ? { ...prev, recorded_sequence: undefined } : prev));
         }
-        pushRecordedSteps(jd.result.recorded_sequence.steps);
-        setSequenceSource('recorded');
+        setRecordedSteps([]);
+        setSequenceSource('automatic');
+        setActiveStepIdx(null);
+        setRecStepIdx(0);
         setJustAddedUnitIds(new Set());
-        break;
-      }
-      if (jd.status === 'error') {
-        setAutoRecordWarnings([jd.error || 'Auto-Record failed. Review sequence rules and try again.']);
-        break;
-      }
-      if (jd.status === 'cancelled') break;
-      await new Promise((r) => setTimeout(r, 250));
-    }
+        setHighlightedLeafIds(new Set());
+        setAutoRecordWarnings([]);
+        setSequenceDiagnostics([]);
+        setStrategyScores([]);
+        setSelectedStrategy(null);
+        setRungSummary([]);
+        setRawWarningsCount(0);
+        setAcceptedManualCount(0);
+        setDetectedJoints([]);
+        setValidationNote(null);
+        setDirty(true);
+        setSaveMsg('Reset to auto baseline (Undo with Ctrl+Z)');
+      },
+    });
   };
 
   const jumpToWarningTarget = (stepNumber: number, partNo?: string, blockedByIds?: string[]) => {
@@ -1540,6 +2098,7 @@ export function App() {
     setBuildPlaybackMode(false);
     setBuildPlaying(false);
     setTab('steps');
+    if (viewportWidth < 1100) setStepsDrawerOpen(true);
     setActiveSub(null);
     setActiveStepIdx(stepIdx);
     if (targetPart) {
@@ -1680,78 +2239,6 @@ export function App() {
     }
     return { totalPlaybackParts: acc, stepBoundaries: bounds };
   }, [playbackSteps]);
-
-  const handleCancelSimulation = async () => {
-    simTokenRef.current += 1;
-    if (simJob?.job_id) {
-      await fetch(`/api/jobs/${simJob.job_id}/cancel`, { method: 'POST' }).catch(() => {});
-    }
-    activeSimulationJobRef.current = null;
-    setSimJob(null);
-  };
-
-  const handleRunSimulation = async () => {
-    if (!result || activeSteps.length === 0) return;
-    const token = ++simTokenRef.current;
-    setSimReport(null);
-    setSimBadge(null);
-    setShowSimPanel(true);
-    setSimJob({ job_id: '', status: 'queued', progress: 0, stage: 'Starting simulation...' });
-    try {
-      const initRes = await fetch(`/api/project/${result.file_hash}/simulate-job`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          steps: activeSteps,
-          settings: result.settings,
-          use_saved: !dirty,
-          sequence_source: sequenceSource,
-        }),
-      });
-      if (!initRes.ok) throw new Error(`Simulation start failed (HTTP ${initRes.status})`);
-      let job: JobStatus = await initRes.json();
-      if (simTokenRef.current !== token) {
-        fetch(`/api/jobs/${job.job_id}/cancel`, { method: 'POST' }).catch(() => {});
-        return;
-      }
-      activeSimulationJobRef.current = job.job_id;
-      setSimJob(job);
-
-      while (job.status === 'queued' || job.status === 'checking' || job.status === 'parsing') {
-        await new Promise((r) => setTimeout(r, 450));
-        if (simTokenRef.current !== token) return;
-        const pollRes = await fetch(`/api/jobs/${job.job_id}`);
-        if (!pollRes.ok) break;
-        job = await pollRes.json();
-        setSimJob(job);
-      }
-      if (simTokenRef.current !== token) return;
-      if (job.status === 'done') {
-        const repRes = await fetch(`/api/jobs/${job.job_id}/simulate-report`);
-        if (repRes.ok) {
-          const rep: SimulationReport = await repRes.json();
-          setSimReport(rep);
-        }
-        const badgeRes = await fetch(`/api/project/${result.file_hash}/simulation-badge`);
-        if (badgeRes.ok) {
-          setSimBadge(await badgeRes.json());
-        }
-        activeSimulationJobRef.current = null;
-        setSimJob(null);
-      }
-    } catch (err) {
-      if (simTokenRef.current === token) {
-        activeSimulationJobRef.current = null;
-        setSimJob({
-          job_id: '',
-          status: 'error',
-          progress: 0,
-          stage: 'Simulation failed',
-          error: err instanceof Error ? err.message : 'Simulation failed',
-        });
-      }
-    }
-  };
 
   const simVerdictByUnitId = useMemo(() => {
     const map: Record<string, 'green' | 'amber' | 'red'> = {};
@@ -2060,6 +2547,76 @@ export function App() {
     globalLoadingTasks.push({ id: 'sequence-auto-fix', label: 'Auto-fixing sequence' });
   }
 
+  const reviewIssueCount = sequenceDiagnostics.filter((issue) => issue.severity !== 'info').length;
+  const setupJoints = detectedJoints.length > 0 ? detectedJoints : result?.settings.joints ?? [];
+  const sequenceReviewed =
+    activeSteps.length > 0 &&
+    reviewIssueCount === 0 &&
+    (simBadge?.status === 'passed' ||
+      simBadge?.status === 'passed_with_unchecked' ||
+      validationNote !== null);
+  const nextActionLabel = isJobActive(job)
+    ? 'Importing assembly'
+    : isJobActive(autoRecordJob)
+      ? 'Generating sequence'
+      : isJobActive(exportJob)
+        ? 'Preparing export'
+        : validatingSeq
+          ? 'Validating sequence'
+          : autoFixing
+            ? 'Repairing sequence'
+        : result && !result.settings.anchor_unit_id
+          ? 'Confirm the base and up-axis'
+          : activeSteps.length === 0
+            ? 'Create a sequence'
+            : reviewIssueCount > 0
+              ? `Review ${reviewIssueCount} issue${reviewIssueCount === 1 ? '' : 's'}`
+              : validationNote === null
+                ? 'Run sequence validation'
+                : simBadge?.status === 'stale' || simBadge?.status === 'not_simulated'
+                  ? 'Run simulation'
+                  : 'Preview and export';
+  const strategyConformance = result?.recorded_sequence?.provenance?.strategy_conformance;
+  const strategyStatusLabel = strategyConformance
+    ? {
+        honored: 'Honored',
+        repaired_not_honored: 'Repaired',
+        modified: 'Modified',
+        conflict: 'Conflict',
+        legacy_unknown: 'Unknown',
+      }[strategyConformance]
+    : activeSteps.length > 0
+      ? 'Automatic'
+      : 'Not generated';
+  const physicalStatusLabel = reviewIssueCount > 0
+    ? `${reviewIssueCount} issue${reviewIssueCount === 1 ? '' : 's'}`
+    : validationNote
+      ? validationNote
+      : 'Not checked';
+  const stageItems: Array<{ id: 'setup' | 'sequence' | 'review' | 'export'; label: string; detail: string; complete?: boolean; attention?: boolean }> = [
+    {
+      id: 'setup',
+      label: 'Setup',
+      detail: result?.settings.anchor_unit_id ? 'Confirmed' : 'Needs setup',
+      complete: !!result?.settings.anchor_unit_id,
+      attention: !!result && !result.settings.anchor_unit_id,
+    },
+    {
+      id: 'sequence',
+      label: 'Sequence',
+      detail: activeSteps.length ? `${activeSteps.length} steps` : 'Not started',
+      complete: activeSteps.length > 0,
+    },
+    {
+      id: 'review',
+      label: 'Review',
+      detail: reviewIssueCount ? `${reviewIssueCount} issues` : sequenceReviewed ? 'Reviewed' : 'Run checks',
+      complete: sequenceReviewed,
+      attention: reviewIssueCount > 0,
+    },
+    { id: 'export', label: 'Export', detail: 'PDF · 3D · BOM' },
+  ];
+
   const cancelGlobalJob = async (jobId: string) => {
     try {
       const response = await fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
@@ -2068,6 +2625,60 @@ export function App() {
       setImportError(error instanceof Error ? error.message : 'Could not cancel the background task.');
     }
   };
+
+  const confirmBaseAndAxis = async (axis: UpAxisChoice) => {
+    if (!result || !baseSuggestion?.unit_id) return;
+    const unit = nodeById.get(baseSuggestion.unit_id);
+    if (axis !== result.settings.up_axis) await handleQuickRotateUpAxis(axis);
+    updateSettings({
+      anchor_unit_id: baseSuggestion.unit_id,
+      anchor_instance_path: baseSuggestion.instance_path ?? unit?.instance_path ?? null,
+      anchor_part_no: baseSuggestion.part_no ?? unit?.part_no ?? null,
+      up_axis: axis,
+    });
+    if (unit && recordedSteps.length === 0) addNodesToRecorded([unit], 0);
+    setSaveMsg(`Confirmed Base ${baseSuggestion.part_no || baseSuggestion.unit_id} & ${axis} up-axis`);
+  };
+
+  const confirmSuggestedBase = () => {
+    if (!baseSuggestion?.unit_id) return;
+    const unit = nodeById.get(baseSuggestion.unit_id);
+    if (unit) addNodesToRecorded([unit], 0);
+  };
+
+  const downloadProjectExport = async (kind: 'bom' | 'pngs') => {
+    if (!result || (dirty && !(await saveProject()))) return;
+    const url =
+      kind === 'bom'
+        ? `/api/export/${result.file_hash}/bom.xlsx?state_hash=${encodeURIComponent(result.state_hash ?? '')}`
+        : `/api/export/${result.file_hash}/pngs?sequence_source=${sequenceSource}&include_subassemblies=${result.settings.include_subassemblies}${
+            result.settings.included_subassembly_ids
+              ? `&included_subassembly_ids=${encodeURIComponent(result.settings.included_subassembly_ids.join(','))}`
+              : ''
+          }&state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
+    const link = document.createElement('a');
+    link.href = url;
+    link.download =
+      kind === 'bom' ? `${result.assembly_name}_BOM.xlsx` : `${result.assembly_name}_Sheets_PNG.zip`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
+  const openExportModal = (mode: 'static' | '3d') => {
+    setWorkflowStage('export');
+    setExportInitialMode(mode);
+    setShowExportModal(true);
+  };
+
+  const filteredRecentProjects = recentProjects.filter((project) => {
+    const query = projectFilter.trim().toLowerCase();
+    return (
+      !query ||
+      project.assembly_name.toLowerCase().includes(query) ||
+      project.filename.toLowerCase().includes(query)
+    );
+  });
 
   return (
     <div
@@ -2105,7 +2716,7 @@ export function App() {
           </div>
         </div>
       )}
-      <header className="h-12 bg-[#0B2A4A] text-white px-4 flex items-center justify-between shrink-0 shadow-sm">
+      <header className="app-header min-h-12 bg-[#0B2A4A] text-white px-3 py-1 flex flex-nowrap items-center justify-between gap-2 shrink-0 shadow-sm">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="flex items-center gap-2 shrink-0">
             <div className="w-6 h-6 rounded-md bg-white/15 flex items-center justify-center">
@@ -2124,22 +2735,47 @@ export function App() {
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="app-header-actions flex items-center gap-1.5 flex-nowrap min-w-0">
           {result && (
             <>
               <button
+                type="button"
                 onClick={() => {
-                  if (dirty && !window.confirm('Discard unsaved edits and return to Recent Projects?')) return;
-                  setRecordMode(false);
-                  setBuildPlaybackMode(false);
-                  setBuildPlaying(false);
-                  setActiveStepIdx(null);
-                  setActiveSub(null);
-                  setSaveMsg(null);
-                  setResult(null);
-                  setDirty(false);
-                  setPendingDraft(null);
-                  refreshRecentProjects();
+                  const returnToProjects = () => {
+                    setRecordMode(false);
+                    setBuildPlaybackMode(false);
+                    setBuildPlaying(false);
+                    setActiveStepIdx(null);
+                    setActiveSub(null);
+                    setSaveMsg(null);
+                    setResult(null);
+                    setDirty(false);
+                    setPendingDraft(null);
+                    refreshRecentProjects();
+                  };
+                  if (dirty) {
+                    showConfirmModal({
+                      title: 'Discard Unsaved Changes?',
+                      scopeSummary: 'Discard unsaved edits and return to Recent Projects?',
+                      consequences: [
+                        'All unsaved sequence edits will be lost',
+                        'Unsaved settings edits will be reverted',
+                      ],
+                      confirmLabel: 'Discard & Return',
+                      danger: true,
+                      onConfirm: returnToProjects,
+                      secondaryAction: {
+                        label: 'Save First',
+                        onClick: () => {
+                          void saveProject();
+                        },
+                        icon: <Save size={14} />,
+                      },
+                      showSecondaryAction: true,
+                    });
+                    return;
+                  }
+                  returnToProjects();
                 }}
                 className="px-2.5 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
                 title="Recent Projects"
@@ -2147,88 +2783,6 @@ export function App() {
                 <FolderClock size={13} />
                 Projects
               </button>
-              <div className="flex items-center bg-white/10 p-0.5 rounded-lg border border-white/15">
-                <button
-                  onClick={() => {
-                    setRecordMode(false);
-                    setBuildPlaybackMode(false);
-                    setBuildPlaying(false);
-                    setIsPlaying(false);
-                    setActiveSub(null);
-                    setHighlightedLeafIds(new Set());
-                  }}
-                  className={`px-2 py-1 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                    !recordMode && !buildPlaybackMode
-                      ? 'bg-white text-[#0B2A4A] shadow-sm'
-                      : 'text-slate-200 hover:text-white'
-                  }`}
-                >
-                  <Pencil size={12} />
-                  Edit Steps
-                </button>
-                <button
-                  onClick={() => {
-                    setRecordMode((r) => {
-                      const next = !r;
-                      if (!next) setHighlightedLeafIds(new Set());
-                      return next;
-                    });
-                    setBuildPlaybackMode(false);
-                    setBuildPlaying(false);
-                    setIsPlaying(false);
-                    setActiveSub(null);
-                  }}
-                  className={`px-2 py-1 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                    recordMode
-                      ? 'bg-[#E4572E] text-white shadow-sm'
-                      : 'text-slate-200 hover:text-white'
-                  }`}
-                >
-                  <CircleDot size={12} />
-                  {recordMode ? 'Recording...' : 'Record Sequence'}
-                </button>
-                <button
-                  onClick={() => {
-                    setRecordMode(false);
-                    setIsPlaying(false);
-                    setActiveSub(null);
-                    setBuildPlaybackMode((b) => {
-                      const nxt = !b;
-                      if (nxt) {
-                        setBuildCursor(0);
-                        setBuildPlaying(false);
-                      }
-                      return nxt;
-                    });
-                  }}
-                  className={`px-2 py-1 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                    buildPlaybackMode
-                      ? 'bg-emerald-500 text-white shadow-sm'
-                      : 'text-slate-200 hover:text-white'
-                  }`}
-                >
-                  <Clapperboard size={12} />
-                  {buildPlaybackMode ? 'Exit Playback' : 'Build Playback'}
-                </button>
-                <button
-                  onClick={handleRunSimulation}
-                  disabled={!result || activeSteps.length === 0 || (simJob !== null && simJob.status !== 'error')}
-                  className={`px-2 py-1 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                    simReport?.verdict === 'red'
-                      ? 'bg-red-600 text-white'
-                      : simReport?.verdict === 'amber'
-                        ? 'bg-amber-600 text-white'
-                        : simReport?.verdict === 'green'
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-slate-200 hover:text-white'
-                  } disabled:opacity-50`}
-                  title="Run independent full-resolution kinematic & static build simulation"
-                >
-                  <ShieldCheck size={12} />
-                  {simJob && simJob.status !== 'error' ? `Sim ${Math.round(simJob.progress)}%` : 'Simulate'}
-                </button>
-              </div>
-              <div className="w-px h-5 bg-white/20 mx-0.5" />
               <button
                 onClick={saveProject}
                 className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
@@ -2238,92 +2792,168 @@ export function App() {
                 <Save size={13} />
                 {dirty ? 'Save Edits*' : 'Save'}
               </button>
+              <details className="app-header-menu">
+                <summary aria-label="More project actions">
+                  More <ChevronDown size={12} />
+                </summary>
+                <div className="app-header-menu-panel">
+                  <button
+                    type="button"
+                    data-testid="workbench-mode-toggle"
+                    onClick={() => {
+                      const next = !advancedMode;
+                      setAdvancedMode(next);
+                      saveUserPreferences({ advanced_mode: next });
+                    }}
+                    title="Toggle Simple vs. Advanced workbench controls"
+                  >
+                    {advancedMode ? 'Use Simple controls' : 'Use Advanced controls'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="reset-sequence-btn"
+                    onClick={resetSequenceOnly}
+                    title="Reset recorded sequence only (preserves settings & role overrides)"
+                  >
+                    <RotateCcw size={14} /> Reset sequence
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="reset-project-btn"
+                    onClick={resetProject}
+                    className="danger"
+                    title="Reset full project (deletes project.json & custom settings)"
+                  >
+                    Reset project
+                  </button>
+                  <button type="button" onClick={() => setShowSettings(true)} title="Project settings">
+                    <Settings size={14} /> Project settings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSheetPreview((v) => !v)}
+                    aria-pressed={showSheetPreview}
+                    title="Toggle live 2D PDF sheet preview beside 3D viewport"
+                  >
+                    <Eye size={14} /> {showSheetPreview ? 'Hide sheet preview' : 'Sheet preview'}
+                  </button>
+                  {recentProjects.filter((rp) => rp.file_hash !== result.file_hash).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowRevDiffModal(true)}
+                      title="Compare and carry over sequence from another revision"
+                    >
+                      <GitCompare size={14} /> Compare revisions
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (dirty && !(await saveProject())) return;
+                      const idsParam = result.settings.included_subassembly_ids
+                        ? `&included_subassembly_ids=${encodeURIComponent(result.settings.included_subassembly_ids.join(','))}`
+                        : '';
+                      const a = document.createElement('a');
+                      a.href = `/api/export/${result.file_hash}/pngs?sequence_source=${sequenceSource}&include_subassemblies=${result.settings.include_subassemblies}${idsParam}&state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
+                      a.download = `${result.assembly_name}_Sheets_PNG.zip`;
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                    }}
+                    title="Export step PNG snapshots"
+                  >
+                    <ImageDown size={14} /> Export PNGs
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (dirty && !(await saveProject())) return;
+                      const a = document.createElement('a');
+                      a.href = `/api/export/${result.file_hash}/bom.xlsx?state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
+                      a.download = `${result.assembly_name}_BOM.xlsx`;
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                    }}
+                    title="Download Excel BOM"
+                  >
+                    <FileSpreadsheet size={14} /> Export BOM
+                  </button>
+                </div>
+              </details>
               <button
-                onClick={resetProject}
-                className="px-2 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                title="Reset sequence to auto-inferred"
-              >
-                <RotateCcw size={13} />
-              </button>
-              <button
-                onClick={() => setShowSettings(true)}
-                className="px-2 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                title="Project Settings"
-              >
-                <Settings size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowSheetPreview((v) => !v)}
-                className={`px-2 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                  showSheetPreview
-                    ? 'bg-[#3F7CCB] text-white'
-                    : 'bg-white/10 hover:bg-white/20'
-                }`}
-                title="Toggle Live 2D PDF Sheet Preview beside 3D viewport"
-              >
-                <Eye size={13} />
-                Sheet Preview
-              </button>
-              {recentProjects.filter((rp) => rp.file_hash !== result.file_hash).length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowRevDiffModal(true)}
-                  className="px-2 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                  title="Compare & carry over sequence from another revision"
-                >
-                  <GitCompare size={13} />
-                  Rev Diff
-                </button>
-              )}
-              <div className="w-px h-5 bg-white/20 mx-0.5" />
-              <button
-                onClick={() => setShowExportModal(true)}
+                onClick={() => openExportModal('static')}
                 className="px-2.5 py-1.5 rounded-md bg-[#E4572E] hover:bg-[#cc4a23] text-xs font-semibold flex items-center gap-1 cursor-pointer shadow-sm transition-colors"
               >
                 <FileDown size={13} />
                 Export PDF
               </button>
-              <button
-                onClick={async () => {
-                  if (dirty && !(await saveProject())) return;
-                  const idsParam = result.settings.included_subassembly_ids
-                    ? `&included_subassembly_ids=${encodeURIComponent(result.settings.included_subassembly_ids.join(','))}`
-                    : '';
-                  const a = document.createElement('a');
-                  a.href = `/api/export/${result.file_hash}/pngs?sequence_source=${sequenceSource}&include_subassemblies=${result.settings.include_subassemblies}${idsParam}`;
-                  a.download = `${result.assembly_name}_Sheets_PNG.zip`;
-                  document.body.appendChild(a);
-                  a.click();
-                  a.remove();
-                }}
-                className="px-2 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                title="Export step PNG snapshots"
-              >
-                <ImageDown size={13} />
-                PNGs
-              </button>
-              <button
-                onClick={async () => {
-                  if (dirty && !(await saveProject())) return;
-                  const a = document.createElement('a');
-                  a.href = `/api/export/${result.file_hash}/bom.xlsx`;
-                  a.download = `${result.assembly_name}_BOM.xlsx`;
-                  document.body.appendChild(a);
-                  a.click();
-                  a.remove();
-                }}
-                className="px-2 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                title="Download Excel BOM"
-              >
-                <FileSpreadsheet size={13} />
-                BOM
-              </button>
-              <div className="w-px h-5 bg-white/20 mx-0.5" />
             </>
           )}
         </div>
       </header>
+
+      {result && (
+        <div className="workbench-stage-strip shrink-0">
+          <nav aria-label="Assembly workflow stages" className="workbench-stage-nav">
+            {stageItems.map((stage, index) => {
+              const isActive = workflowStage === stage.id;
+              return (
+                <button
+                  key={stage.id}
+                  type="button"
+                  data-testid={`stage-${stage.id}`}
+                  aria-current={isActive ? 'step' : undefined}
+                  onClick={() => {
+                    setWorkflowStage(stage.id);
+                    if (stage.id === 'sequence' || stage.id === 'review') {
+                      setTab('steps');
+                    }
+                    if (viewportWidth < 1100) setStepsDrawerOpen(true);
+                  }}
+                  className={`workbench-stage-button ${isActive ? 'active' : ''} ${
+                    stage.attention ? 'attention' : ''
+                  }`}
+                >
+                  <span className="workbench-stage-number">{stage.complete ? '✓' : index + 1}</span>
+                  <span className="min-w-0 text-left">
+                    <span className="workbench-stage-label">{stage.label}</span>
+                    <span className="workbench-stage-detail">{stage.detail}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+          <div className="workbench-next-action" role="status" aria-live="polite">
+            <span className="workbench-next-label">Next</span>
+            <span className="truncate">{nextActionLabel}</span>
+            <span className="workbench-mini-status" title={`Sequence conformance: ${strategyStatusLabel}`}>
+              Route <strong>{strategyStatusLabel}</strong>
+            </span>
+            <span className="workbench-mini-status" title={`Physical checks: ${physicalStatusLabel}`}>
+              Checks <strong>{physicalStatusLabel}</strong>
+            </span>
+            {simBadge && (
+              <button
+                type="button"
+                data-testid="sim-state-badge"
+                onClick={() => {
+                  setWorkflowStage('review');
+                  setTab('steps');
+                  setShowSimPanel((visible) => !visible);
+                  if (viewportWidth < 1100) setStepsDrawerOpen(true);
+                }}
+                className={`workbench-sim-status ${simBadge.status}`}
+                title={simBadge.label}
+              >
+                {simBadge.status === 'passed_with_unchecked'
+                  ? `Passed · ${simBadge.unchecked_items?.length ?? 0} unchecked`
+                  : simBadge.label}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {healthHints.length > 0 && (
         <div className="bg-amber-50 border-b border-amber-200 px-4 py-1.5 flex items-center justify-between gap-3 text-xs text-amber-900">
@@ -2348,6 +2978,13 @@ export function App() {
           </div>
           <div className="flex items-center gap-2">
             <button
+              onClick={copyErrorDetails}
+              className="text-[11px] font-semibold px-2 py-0.5 rounded border border-red-300 bg-white hover:bg-red-100 flex items-center gap-1"
+            >
+              <Copy size={11} />
+              Copy Error Details
+            </button>
+            <button
               onClick={copyDiagnostics}
               className="text-[11px] font-semibold px-2 py-0.5 rounded border border-red-300 bg-white hover:bg-red-100 flex items-center gap-1"
             >
@@ -2355,7 +2992,10 @@ export function App() {
               Copy Diagnostics
             </button>
             <button
-              onClick={() => setImportError(null)}
+              onClick={() => {
+                setImportError(null);
+                setLastErrorTelemetry(null);
+              }}
               className="text-[11px] font-semibold px-2 py-0.5 rounded hover:bg-red-100"
             >
               Dismiss
@@ -2416,7 +3056,12 @@ export function App() {
                       const rec = (u.recordedSteps as AssemblyStep[] | undefined) ?? [];
                       const autoS = (u.autoSteps as AssemblyStep[] | undefined) ?? d.steps;
                       const src = (u.sequenceSource as 'automatic' | 'recorded' | undefined) ?? d.sequence_source;
-                      return { sequenceSource: src, autoSteps: autoS, recordedSteps: rec };
+                      return {
+                        sequenceSource: src,
+                        autoSteps: autoS,
+                        recordedSteps: rec,
+                        settings: u.settings as ProjectSettings | undefined,
+                      };
                     })
                     .filter((x) => Array.isArray(x.recordedSteps) && Array.isArray(x.autoSteps));
                 setUndoStack(parseSnapList(d.undo_stack ?? []));
@@ -2442,68 +3087,535 @@ export function App() {
         </div>
       )}
 
-      <div className="flex-1 flex min-h-0">
+      <div
+        ref={workbenchRef}
+        className={`flex-1 min-h-0 min-w-0 workbench-layout ${resizingWorkspace ? 'is-resizing' : ''}`}
+        data-drawer-open={stepsDrawerOpen}
+        style={{ '--steps-drawer-height': `${stepsDrawerHeight}px` } as React.CSSProperties}
+      >
         {result && (
-        <aside className="w-80 bg-white border-r border-slate-200 flex flex-col shrink-0">
-          <div className="flex border-b border-slate-200 text-xs font-semibold">
-            <button
-              onClick={() => setTab('steps')}
-              className={`flex-1 py-2 flex items-center justify-center gap-1 border-b-2 ${
-                tab === 'steps'
-                  ? 'border-[#0B2A4A] text-[#0B2A4A] bg-slate-50'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <ListOrdered size={13} />
-              Steps ({activeSteps.length})
-            </button>
-            <button
-              onClick={() => setTab('subs')}
-              className={`flex-1 py-2 flex items-center justify-center gap-1 border-b-2 ${
-                tab === 'subs'
-                  ? 'border-[#0B2A4A] text-[#0B2A4A] bg-slate-50'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <Layers size={13} />
-              Subs ({result?.subassemblies.length ?? 0})
-            </button>
-            <button
-              onClick={() => setTab('tree')}
-              className={`flex-1 py-2 flex items-center justify-center gap-1 border-b-2 ${
-                tab === 'tree'
-                  ? 'border-[#0B2A4A] text-[#0B2A4A] bg-slate-50'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <FolderTree size={13} />
-              Tree
-            </button>
-          </div>
-
-          {result && !recordMode && tab === 'steps' && (
-            <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-slate-600 flex items-center gap-1.5">
-                Active Sequence
-                <span
-                  className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase ${
-                    sequenceSource === 'recorded' && recordedSteps.length > 0
-                      ? 'bg-[#3F7CCB] text-white'
-                      : 'bg-[#0B2A4A] text-white'
-                  }`}
-                >
-                  {sequenceSource === 'recorded' && recordedSteps.length > 0 ? 'Edited' : 'Auto'}
-                </span>
-              </span>
-              {sequenceSource === 'recorded' && recordedSteps.length > 0 && (
+          <section
+            className="steps-workspace-panel bg-white border-r border-slate-200 flex flex-col shrink-0"
+            aria-label={`${workflowStage} workspace`}
+            data-testid="stage-workspace"
+            hidden={workflowStage === 'sequence'}
+            style={isCompactViewport ? { height: stepsDrawerHeight } : { width: stepsPaneWidth }}
+          >
+            <div className="steps-workspace-heading">
+              <div className="min-w-0">
+                <div className="font-bold text-sm capitalize text-[#0B2A4A] truncate">{workflowStage}</div>
+                <div className="text-[11px] text-slate-500 truncate">{result.assembly_name}</div>
+              </div>
+              <button
+                type="button"
+                className="steps-drawer-close"
+                aria-label="Close workflow panel"
+                title="Close workflow panel"
+                onClick={() => setStepsDrawerOpen(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            {workflowStage === 'setup' && (
+              <nav className="workbench-panel-tabs" aria-label="Setup sections">
                 <button
                   type="button"
-                  onClick={handleResetToAutoBaseline}
-                  className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-amber-50 text-slate-700 font-semibold text-[10px]"
-                  title="Restore baseline Auto sequence (undoable)"
+                  aria-current={setupPanelTab === 'overview' ? 'page' : undefined}
+                  onClick={() => setSetupPanelTab('overview')}
+                  className={setupPanelTab === 'overview' ? 'active' : ''}
                 >
-                  Reset to Auto
+                  Overview
                 </button>
+                <button
+                  type="button"
+                  aria-current={setupPanelTab === 'parts' ? 'page' : undefined}
+                  onClick={() => setSetupPanelTab('parts')}
+                  className={setupPanelTab === 'parts' ? 'active' : ''}
+                >
+                  Parts &amp; roles
+                </button>
+                <button
+                  type="button"
+                  aria-current={setupPanelTab === 'joints' ? 'page' : undefined}
+                  onClick={() => setSetupPanelTab('joints')}
+                  className={setupPanelTab === 'joints' ? 'active' : ''}
+                >
+                  Joints <span>{setupJoints.filter((joint) => !joint.confirmed).length || ''}</span>
+                </button>
+              </nav>
+            )}
+            <div className="stage-panel-content">
+              {workflowStage === 'setup' && (
+                setupPanelTab === 'overview' ? (
+                <div className="space-y-3">
+                  <p className="text-xs leading-relaxed text-slate-600">
+                    Confirm the assembly assumptions that affect step order and export quality.
+                  </p>
+                  <section className="stage-task-card">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3>Orientation</h3>
+                        <p>
+                          Base: {result.settings.anchor_part_no || baseSuggestion?.part_no || 'Needs confirmation'}
+                        </p>
+                        <p>Up axis: {result.settings.up_axis}</p>
+                      </div>
+                      <span className={`stage-status-chip ${result.settings.anchor_unit_id ? 'complete' : 'attention'}`}>
+                        {result.settings.anchor_unit_id ? 'Confirmed' : baseSuggestion ? 'Suggested' : 'Needs setup'}
+                      </span>
+                    </div>
+                    <BaseAxisBanner
+                      anchorConfirmed={Boolean(result.settings.anchor_unit_id)}
+                      baseSuggestion={baseSuggestion}
+                      upAxis={result.settings.up_axis}
+                      upAxisSuggested={result.settings.up_axis_suggested ?? null}
+                      onConfirmBaseAndAxis={confirmBaseAndAxis}
+                      onConfirmBase={confirmSuggestedBase}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsSection('assembly');
+                        setShowSettings(true);
+                      }}
+                      className="stage-secondary-action"
+                    >
+                      Edit orientation settings
+                    </button>
+                  </section>
+                  <section className="stage-task-card">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3>Part roles</h3>
+                        <p>{Object.keys(result.settings.role_overrides ?? {}).length} role overrides · {result.top_level_bom.length} BOM items</p>
+                      </div>
+                      <span className="stage-status-chip">{Object.keys(result.settings.role_overrides ?? {}).length ? 'Reviewed' : 'Automatic'}</span>
+                    </div>
+                    <button type="button" onClick={() => setShowBomMetaModal(true)} className="stage-primary-action">
+                      Review parts &amp; roles
+                    </button>
+                  </section>
+                  <section className="stage-task-card">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3>Joints &amp; relationships</h3>
+                        <p>
+                          {setupJoints.filter((joint) => joint.confirmed).length}
+                          {' of '}
+                          {setupJoints.length} confirmed
+                        </p>
+                      </div>
+                      <span className="stage-status-chip">
+                        {setupJoints.some((joint) => !joint.confirmed)
+                          ? 'Needs review'
+                          : 'Ready'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setWorkflowStage('review')}
+                      className="stage-secondary-action"
+                    >
+                      Review joint checks
+                    </button>
+                  </section>
+                  <button
+                    type="button"
+                    onClick={() => setShowSettings(true)}
+                    className="text-xs font-semibold text-[#2563a6] hover:underline"
+                  >
+                    More project settings
+                  </button>
+                </div>
+                ) : setupPanelTab === 'parts' ? (
+                  <div className="space-y-3">
+                    <section className="stage-task-card">
+                      <div>
+                        <h3>Parts &amp; roles</h3>
+                        <p>{result.top_level_bom.length} BOM lines · {Object.keys(result.settings.role_overrides ?? {}).length} custom role assignments</p>
+                      </div>
+                      <button type="button" onClick={() => setShowBomMetaModal(true)} className="stage-primary-action">
+                        Edit part roles
+                      </button>
+                    </section>
+                    <div className="stage-empty-state">
+                      Role changes and part metadata are saved with this project and flow through to the BOM export.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <section className="stage-task-card">
+                      <div>
+                        <h3>Joints &amp; relationships</h3>
+                        <p>{setupJoints.filter((joint) => joint.confirmed).length} confirmed · {setupJoints.filter((joint) => !joint.confirmed).length} unchecked</p>
+                      </div>
+                      <span className={`stage-status-chip ${setupJoints.some((joint) => !joint.confirmed) ? 'attention' : 'complete'}`}>
+                        {setupJoints.some((joint) => !joint.confirmed) ? 'Needs confirmation' : 'Ready'}
+                      </span>
+                    </section>
+                    {setupJoints.length > 0 ? (
+                      <div className="space-y-2">
+                        {setupJoints.map((joint) => (
+                          <div key={joint.joint_id} className="stage-status-card">
+                            <div className="min-w-0">
+                              <strong className="block truncate">{joint.part_no} → {joint.host_part_no}</strong>
+                              <span>{joint.kind} · {joint.count} item{joint.count === 1 ? '' : 's'}</span>
+                            </div>
+                            {joint.confirmed ? (
+                              <span className="stage-status-chip complete">Confirmed</span>
+                            ) : (
+                              <button type="button" onClick={() => handleConfirmJointGroup(joint.group_key, true)} className="stage-secondary-action">
+                                Confirm
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="stage-empty-state">No joint relationships have been detected for this assembly.</div>
+                    )}
+                    <button type="button" onClick={() => setWorkflowStage('review')} className="stage-secondary-action">
+                      Open review checks
+                    </button>
+                  </div>
+                )
+              )}
+              {workflowStage === 'review' && (
+                <div className="space-y-3">
+                  <div className="stage-status-grid">
+                    <div className="stage-status-card">
+                      <span>Conformance</span>
+                      <strong>{strategyStatusLabel}</strong>
+                    </div>
+                    <div className="stage-status-card">
+                      <span>Physical checks</span>
+                      <strong>{physicalStatusLabel}</strong>
+                    </div>
+                    <div className="stage-status-card">
+                      <span>Simulation</span>
+                      <strong>{simBadge?.label ?? 'Not simulated'}</strong>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleValidateSequence()}
+                      disabled={validatingSeq || activeSteps.length === 0}
+                      className="stage-primary-action"
+                    >
+                      {validatingSeq ? 'Checking…' : 'Run validation'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRunSimulation()}
+                      disabled={activeSteps.length === 0 || (simJob !== null && simJob.status !== 'error')}
+                      title="Run independent full-resolution kinematic & static build simulation"
+                      className="stage-secondary-action"
+                    >
+                      {simJob && simJob.status !== 'error' ? `Simulating ${Math.round(simJob.progress)}%` : 'Run simulation'}
+                    </button>
+                  </div>
+                  {reviewIssueCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleAutoFixSequence()}
+                      disabled={autoFixing || validatingSeq}
+                      className="stage-secondary-action"
+                    >
+                      {autoFixing ? 'Repairing…' : 'Auto-fix eligible issues'}
+                    </button>
+                  )}
+                  {sequenceDiagnostics.length > 0 || autoRecordWarnings.length > 0 || (result.settings.joints?.length ?? 0) > 0 ? (
+                    <SequenceTriagePanel
+                      validationNote={validationNote}
+                      actionWarnings={autoRecordWarnings}
+                      diagnostics={sequenceDiagnostics}
+                      rungSummary={rungSummary}
+                      rawWarningsCount={rawWarningsCount}
+                      acceptedManualCount={acceptedManualCount}
+                      autoFixing={autoFixing}
+                      onAutoFixSequence={handleAutoFixSequence}
+                      onAcceptManual={handleAcceptManualInsertion}
+                      onJumpToDiagnostic={jumpToWarningTarget}
+                      onDismissWarnings={() => {
+                        setAutoRecordWarnings([]);
+                        setRungSummary([]);
+                      }}
+                      joints={detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? []}
+                      onConfirmJointGroup={handleConfirmJointGroup}
+                      learnedRules={result.settings.learned_rules ?? []}
+                      onSaveLearnedRule={handleSaveLearnedRule}
+                      onRemoveLearnedRule={handleRemoveLearnedRule}
+                      forcedPrecedence={forcedPrecedence}
+                      deadlockSccs={deadlockSccs}
+                      advancedMode={advancedMode}
+                    />
+                  ) : (
+                    <div className="stage-empty-state">Run validation to check support, clearance, and sequence coverage.</div>
+                  )}
+                </div>
+              )}
+              {workflowStage === 'export' && (
+                <div className="space-y-3">
+                  <p className="text-xs leading-relaxed text-slate-600">
+                    Choose an output. Readiness and warning acknowledgement are checked before export.
+                  </p>
+                  <section className="stage-output-card">
+                    <div>
+                      <h3>Instruction PDF</h3>
+                      <p>Printable step-by-step assembly instructions with drawing sheets and a bill of materials.</p>
+                      <span className={`stage-status-chip ${stageExportReadiness?.ready ? 'complete' : stageExportReadiness?.can_export === false ? 'attention' : ''}`}>
+                        {stageExportReadinessLoading ? 'Checking readiness' : stageExportReadiness?.ready ? 'Ready' : stageExportReadiness?.can_export === false ? 'Blocked' : 'Readiness unknown'}
+                      </span>
+                    </div>
+                    <button type="button" onClick={() => openExportModal('static')} className="stage-primary-action">Configure PDF</button>
+                  </section>
+                  <section className="stage-output-card">
+                    <div><h3>Interactive 3D SOP</h3><p>Rotatable 3D model with step views; opens in Adobe Acrobat or Reader.</p></div>
+                    <button type="button" onClick={() => openExportModal('3d')} className="stage-secondary-action">Configure 3D SOP</button>
+                  </section>
+                  <section className="stage-output-card">
+                    <div><h3>Bill of materials</h3><p>Download an Excel workbook for this assembly.</p></div>
+                    <button type="button" onClick={() => void downloadProjectExport('bom')} className="stage-secondary-action">Download BOM</button>
+                  </section>
+                  <section className="stage-output-card">
+                    <div><h3>PNG instruction sheets</h3><p>Export page images for review or sharing.</p></div>
+                    <button type="button" onClick={() => void downloadProjectExport('pngs')} className="stage-secondary-action">Download PNGs</button>
+                  </section>
+                  {stageExportReadinessError ? (
+                    <div className="stage-empty-state" role="alert">
+                      <strong>Could not check export readiness.</strong>
+                      <span>{stageExportReadinessError}</span>
+                      <button type="button" onClick={() => setStageExportReadinessRetryKey((key) => key + 1)} className="stage-secondary-action">
+                        Retry readiness check
+                      </button>
+                    </div>
+                  ) : stageExportReadinessLoading ? (
+                    <div className="stage-empty-state" role="status">Checking export readiness for this build…</div>
+                  ) : stageExportReadiness ? (
+                    <div className={`stage-readiness-card ${stageExportReadiness.can_export === false ? 'blocked' : stageExportReadiness.ready ? 'ready' : 'warning'}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <strong>{stageExportReadiness.can_export === false ? 'Export blocked' : stageExportReadiness.ready ? 'Ready to export' : 'Review before export'}</strong>
+                        <span>{stageExportReadiness.sequenced_leaf_count}/{stageExportReadiness.active_leaf_count} parts sequenced</span>
+                      </div>
+                      {(stageExportReadiness.blockers ?? []).map((blocker, index) => (
+                        <p key={`blocker-${index}`}>Blocker: {blocker}</p>
+                      ))}
+                      {stageExportReadiness.unsequenced_leaf_ids.length > 0 && (
+                        <p>{stageExportReadiness.unsequenced_leaf_ids.length} unsequenced part(s).</p>
+                      )}
+                      {stageExportReadiness.collision_warning_steps.length > 0 && (
+                        <p>{stageExportReadiness.collision_warning_steps.length} step(s) have clearance warnings.</p>
+                      )}
+                      {stageExportReadiness.unchecked_steps.length > 0 && (
+                        <p>{stageExportReadiness.unchecked_steps.length} step(s) need fresh validation.</p>
+                      )}
+                      <p>Warnings and acknowledgements are handled in PDF options before export.</p>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {result && (
+        <section
+          className="steps-workspace-panel bg-white border-r border-slate-200 flex flex-col shrink-0"
+          aria-label="Steps workspace"
+          data-testid="steps-workspace"
+          hidden={workflowStage !== 'sequence'}
+          style={
+            isCompactViewport
+              ? { height: stepsDrawerHeight }
+              : { width: stepsPaneWidth }
+          }
+        >
+          <div className="steps-workspace-heading">
+            <div className="min-w-0">
+              <div className="font-bold text-sm text-[#0B2A4A] truncate">
+                {tab === 'steps' ? (recordMode ? 'Record sequence' : 'Sequence') : tab === 'subs' ? 'Subassemblies' : 'Assembly tree'}
+              </div>
+              <div className="text-[11px] text-slate-500 truncate">
+                {tab === 'steps' ? `${activeSteps.length} steps · ${result.total_instances} parts` : result.assembly_name}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="steps-drawer-close"
+              aria-label="Close Steps workspace"
+              title="Close Steps workspace"
+              onClick={() => setStepsDrawerOpen(false)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <nav className="workbench-panel-tabs" aria-label="Sequence views">
+            <button type="button" data-testid="workspace-nav-steps" aria-current={tab === 'steps' ? 'page' : undefined} onClick={() => selectWorkspaceTab('steps')} className={tab === 'steps' ? 'active' : ''}>
+              Steps <span>{activeSteps.length}</span>
+            </button>
+            <button type="button" data-testid="workspace-nav-subs" aria-current={tab === 'subs' ? 'page' : undefined} onClick={() => selectWorkspaceTab('subs')} className={tab === 'subs' ? 'active' : ''}>
+              Subassemblies <span>{result.subassemblies.length}</span>
+            </button>
+            <button type="button" data-testid="workspace-nav-tree" aria-current={tab === 'tree' ? 'page' : undefined} onClick={() => selectWorkspaceTab('tree')} className={tab === 'tree' ? 'active' : ''}>
+              Tree <span>{result.tree.children.length}</span>
+            </button>
+          </nav>
+
+          {result && tab === 'steps' && (
+            <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                  <span className="font-semibold text-slate-600 shrink-0">Working Build:</span>
+                  {variantsList.length > 0 ? (
+                    <select
+                      data-testid="variant-selector"
+                      value={activeVariant?.variant_id ?? ''}
+                      disabled={isExportRunning}
+                      onChange={(e) => void handleSelectVariant(e.target.value)}
+                      aria-label="Working build variant"
+                      className="min-w-0 flex-1 px-1.5 py-0.5 rounded border border-slate-300 bg-white font-semibold text-[#0B2A4A] disabled:opacity-50"
+                    >
+                      {variantsList.map((v) => {
+                        const vb = variantBadges[v.variant_id];
+                        const statusLabel = vb ? ` • ${vb.status === 'passed' ? 'Verified' : vb.status === 'stale' ? 'Stale' : vb.status}` : '';
+                        return (
+                          <option key={v.variant_id} value={v.variant_id}>
+                            {v.name} ({v.steps.length} steps{statusLabel})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  ) : (
+                    <span className="px-1.5 py-0.5 rounded bg-[#0B2A4A] text-white font-bold uppercase">
+                      {sequenceSource === 'recorded' && recordedSteps.length > 0 ? 'Edited' : 'Auto'}
+                    </span>
+                  )}
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0 ${
+                      dirty ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {dirty ? 'Unsaved*' : 'Saved'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 flex-wrap">
+                <button
+                  type="button"
+                  data-testid="create-build-variant"
+                  disabled={isExportRunning}
+                  onClick={() =>
+                    setVariantDialog({
+                      mode: 'create',
+                      name: `Build Option ${variantsList.length + 1}`,
+                      sourceMode: 'duplicate',
+                    })
+                  }
+                  className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] font-semibold disabled:opacity-45"
+                >
+                  New build
+                </button>
+                <details className="variant-actions-menu">
+                  <summary>Manage builds</summary>
+                  <div className="variant-actions-panel">
+                    {activeVariant && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isExportRunning}
+                          onClick={() => void handleCreateVariant(`${activeVariant.name} (Copy)`, 'duplicate')}
+                        >
+                          Duplicate active build
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isExportRunning}
+                          onClick={() =>
+                            setVariantDialog({
+                              mode: 'rename',
+                              name: activeVariant.name,
+                              sourceMode: 'duplicate',
+                            })
+                          }
+                        >
+                          Rename active build
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isExportRunning || variantsList.length <= 1}
+                          onClick={() => handleDeleteVariant(activeVariant.variant_id)}
+                          className="danger"
+                        >
+                          Delete active build
+                        </button>
+                      </>
+                    )}
+                    {variantsList.length >= 2 && (
+                      <button type="button" onClick={() => setShowCompareBuildsModal(true)}>
+                        <GitCompare size={13} /> Compare builds
+                      </button>
+                    )}
+                  </div>
+                </details>
+              </div>
+              {variantDialog && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (variantDialog.mode === 'create') {
+                      void handleCreateVariant(variantDialog.name, variantDialog.sourceMode);
+                    } else if (activeVariant) {
+                      void handleRenameVariant(activeVariant.variant_id, variantDialog.name);
+                    }
+                    setVariantDialog(null);
+                  }}
+                  className="p-2 rounded border border-blue-200 bg-blue-50/70 space-y-1.5"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={variantDialog.name}
+                      onChange={(e) =>
+                        setVariantDialog((prev) => (prev ? { ...prev, name: e.target.value } : prev))
+                      }
+                      aria-label="Build variant name"
+                      className="flex-1 px-2 py-1 rounded border border-slate-300 bg-white text-[#0B2A4A]"
+                      autoFocus
+                    />
+                    {variantDialog.mode === 'create' && (
+                      <select
+                        value={variantDialog.sourceMode}
+                        onChange={(e) =>
+                          setVariantDialog((prev) =>
+                            prev
+                              ? { ...prev, sourceMode: e.target.value as 'duplicate' | 'baseline' | 'empty' }
+                              : prev
+                          )
+                        }
+                        aria-label="New build source"
+                        className="px-1.5 py-1 rounded border border-slate-300 bg-white text-slate-700"
+                      >
+                        <option value="duplicate">Clone Active</option>
+                        <option value="baseline">From Baseline</option>
+                        <option value="empty">Empty</option>
+                      </select>
+                    )}
+                    <button
+                      type="submit"
+                      className="px-2.5 py-1 rounded bg-[#0B2A4A] text-white font-semibold"
+                    >
+                      {variantDialog.mode === 'create' ? 'Create' : 'Save'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVariantDialog(null)}
+                      className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
               )}
             </div>
           )}
@@ -2530,6 +3642,7 @@ export function App() {
             {recordMode ? (
               <RecordSequencePanel
                 rootTree={result.tree}
+                mountingTree={result.mounting_tree ?? null}
                 totalLeafCount={allLeaves.length}
                 suppressedLeafIds={suppressedLeafSet}
                 validating={validatingSeq}
@@ -2548,10 +3661,17 @@ export function App() {
                 units={result.settings.units}
                 modelDiagMm={modelDiagMm}
                 baseSuggestion={baseSuggestion}
+                anchorConfirmed={Boolean(result.settings.anchor_unit_id)}
+                upAxis={result.settings.up_axis}
+                upAxisSuggested={result.settings.up_axis_suggested ?? null}
+                onConfirmBaseAndAxis={confirmBaseAndAxis}
+                onOpenBomRoles={() => setShowBomMetaModal(true)}
                 matchReport={result.sequence_match_report ?? null}
                 autoRecordJob={autoRecordJob}
                 autoRecordWarnings={autoRecordWarnings}
                 validationNote={validationNote}
+                provenance={result.recorded_sequence?.provenance ?? null}
+                simBadge={simBadge}
                 diagnostics={sequenceDiagnostics}
                 rungSummary={rungSummary}
                 rawWarningsCount={rawWarningsCount}
@@ -2564,6 +3684,13 @@ export function App() {
                 onChangeStrategy={(s) => updateSettings({ sequence_strategy: s })}
                 onChangeCategoryProfile={(p) => updateSettings({ category_profile: p })}
                 onChangeFastenerOrder={(f) => updateSettings({ fastener_order: f })}
+                onStopUseBestAutoRecord={
+                  autoRecordJob?.job_id
+                    ? () => {
+                        fetch(`/api/jobs/${autoRecordJob.job_id}/stop-use-best`, { method: 'POST' }).catch(() => {});
+                      }
+                    : undefined
+                }
                 onJumpToDiagnostic={jumpToWarningTarget}
                 onAcceptManual={handleAcceptManualInsertion}
                 joints={detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? []}
@@ -2584,30 +3711,14 @@ export function App() {
                 hardwareClusters={hardwareClusters}
                 onChangeSelectionLevel={setSelectionLevel}
                 onToggleMatchGeometry={() => setMatchIdenticalByGeometry((v) => !v)}
-                onToggleGhosts={() => setShowGhosts((g) => !g)}
-                onToggleXray={() => setXrayMode((x) => !x)}
-                onHideSelected={() => {
-                  if (!selectedSeqUnitId) return;
-                  const sp = recordedSteps.flatMap((s) => s.parts).find((p) => p.unit_id === selectedSeqUnitId);
-                  if (sp) setHiddenLeafIds((prev) => new Set([...prev, ...sp.leaf_ids]));
-                }}
-                onIsolateSelected={() => {
-                  if (!selectedSeqUnitId) return;
-                  const sp = recordedSteps.flatMap((s) => s.parts).find((p) => p.unit_id === selectedSeqUnitId);
-                  if (sp) setIsolatedLeafIds(new Set(sp.leaf_ids));
-                }}
-                onUnhideAll={() => {
-                  setHiddenLeafIds(new Set());
-                  setIsolatedLeafIds(null);
-                  setHighlightedLeafIds(new Set());
-                }}
+                onToggleGhosts={() => setShowGhosts((v) => !v)}
+                onToggleXray={() => setXrayMode((v) => !v)}
+                onHideSelected={() => hideUnitLeaves(selectedSeqUnitId)}
+                onIsolateSelected={() => isolateUnitLeaves(selectedSeqUnitId)}
+                onUnhideAll={unhideAllLeaves}
                 onUndo={performUndo}
                 onRedo={performRedo}
-                onConfirmBase={() => {
-                  if (!baseSuggestion?.unit_id) return;
-                  const u = nodeById.get(baseSuggestion.unit_id);
-                  if (u) addNodesToRecorded([u], 0);
-                }}
+                onConfirmBase={confirmSuggestedBase}
                 onSelectStep={setRecStepIdx}
                 onStartNewStep={() => {
                   const n = recordedSteps.length + 1;
@@ -2721,6 +3832,32 @@ export function App() {
                   setAcceptedManualCount(0);
                   setValidationNote(null);
                 }}
+                onRequestClearSequence={() => {
+                  showConfirmModal({
+                    title: 'Clear Sequence?',
+                    scopeSummary: 'This will clear all recorded steps and reset the sequence.',
+                    consequences: [
+                      'All recorded steps will be removed',
+                      'Can be undone with Ctrl+Z',
+                    ],
+                    confirmLabel: 'Clear Sequence',
+                    danger: true,
+                    onConfirm: () => {
+                      pushRecordedSteps([]);
+                      setRecStepIdx(0);
+                      setJustAddedUnitIds(new Set());
+                      setHighlightedLeafIds(new Set());
+                      setAutoRecordWarnings([]);
+                      setSequenceDiagnostics([]);
+                      setStrategyScores([]);
+                      setSelectedStrategy(null);
+                      setRungSummary([]);
+                      setRawWarningsCount(0);
+                      setAcceptedManualCount(0);
+                      setValidationNote(null);
+                    },
+                  });
+                }}
                 onHighlightIn3D={(node) => {
                   const lids = gatherLeafNodes(node).map((l) => l.id);
                   setHighlightedLeafIds(new Set(lids));
@@ -2730,9 +3867,11 @@ export function App() {
                 locatedLeafIds={locatedLeafIds}
                 onLocatePart={(id) => handleLocatePart(id, false, 'card')}
                 onFitSelected={handleFitSelected}
+                advancedMode={advancedMode}
               />
             ) : tab === 'steps' ? (
               <StepListEditor
+                advancedMode={advancedMode}
                 steps={activeSteps}
                 activeStepIdx={buildPlaybackMode ? (playbackCounterInfo?.stepIdx ?? 0) : activeStepIdx}
                 canUndo={undoStack.length > 0}
@@ -3173,14 +4312,192 @@ export function App() {
               )}
             </div>
           )}
-        </aside>
+        </section>
         )}
 
-        <div className="flex-1 flex flex-col min-w-0">
+        {result && (
+          <div
+            className="workbench-resizer"
+            role="separator"
+            aria-label="Resize Steps workspace"
+            aria-orientation={isCompactViewport ? 'horizontal' : 'vertical'}
+            aria-valuemin={isCompactViewport ? 260 : 280}
+            aria-valuemax={isCompactViewport ? 440 : 460}
+            aria-valuenow={isCompactViewport ? stepsDrawerHeight : stepsPaneWidth}
+            aria-valuetext={`${isCompactViewport ? stepsDrawerHeight + ' pixels high' : stepsPaneWidth + ' pixels wide'}`}
+            tabIndex={0}
+            onPointerDown={(event) => {
+              event.currentTarget.setPointerCapture(event.pointerId);
+              setResizingWorkspace(true);
+            }}
+            onPointerMove={resizeWorkspace}
+            onPointerUp={finishWorkspaceResize}
+            onLostPointerCapture={finishWorkspaceResize}
+            onDoubleClick={() => {
+              setStepsPaneWidth(360);
+              setStepsDrawerHeight(300);
+              saveUserPreferences({ steps_pane_width: 360, steps_drawer_height: 300 });
+            }}
+            onKeyDown={handleWorkspaceResizeKeyDown}
+            title="Drag to resize; use arrow keys to adjust; double-click to reset"
+            style={isCompactViewport ? { bottom: stepsDrawerHeight } : undefined}
+          />
+        )}
+
+        <div className="workbench-main-shell flex-1 flex flex-col min-w-0">
           <div className="flex-1 flex min-h-0 min-w-0">
           <main className="flex-1 relative min-h-0 min-w-0">
+            {result && (
+              <div className="workbench-canvas-mode-bar" role="group" aria-label="3D interaction mode" data-testid="canvas-mode-bar">
+                <button
+                  type="button"
+                  data-testid="canvas-mode-edit"
+                  aria-pressed={!recordMode && !buildPlaybackMode}
+                  onClick={() => {
+                    setWorkflowStage('sequence');
+                    selectWorkspaceTab('steps');
+                    setRecordMode(false);
+                    setBuildPlaybackMode(false);
+                    setBuildPlaying(false);
+                    setIsPlaying(false);
+                    setActiveSub(null);
+                    setHighlightedLeafIds(new Set());
+                    if (viewportWidth < 1100) setStepsDrawerOpen(true);
+                  }}
+                  title="Select and edit the sequence; double-click or press F to fit the selected part"
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  data-testid="canvas-mode-record"
+                  aria-pressed={recordMode}
+                  onClick={() => {
+                    setWorkflowStage('sequence');
+                    setTab('steps');
+                    setBuildPlaybackMode(false);
+                    setBuildPlaying(false);
+                    setIsPlaying(false);
+                    setActiveSub(null);
+                    setRecordMode((recording) => {
+                      const next = !recording;
+                      if (!next) setHighlightedLeafIds(new Set());
+                      return next;
+                    });
+                    if (viewportWidth < 1100) setStepsDrawerOpen(true);
+                  }}
+                  title="Click parts in 3D to add them to the active step"
+                >
+                  {recordMode ? 'Stop recording' : 'Record'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="canvas-mode-playback"
+                  aria-pressed={buildPlaybackMode}
+                  onClick={() => {
+                    setRecordMode(false);
+                    setIsPlaying(false);
+                    setActiveSub(null);
+                    setWorkflowStage('sequence');
+                    setTab('steps');
+                    setBuildPlaybackMode((playing) => {
+                      const next = !playing;
+                      if (next) {
+                        setBuildCursor(0);
+                        setBuildPlaying(false);
+                      }
+                      return next;
+                    });
+                    if (viewportWidth < 1100) setStepsDrawerOpen(true);
+                  }}
+                  title="Play through the assembly sequence"
+                >
+                  {buildPlaybackMode ? 'Exit playback' : 'Playback'}
+                </button>
+                <span className="workbench-mode-help">
+                  {recordMode ? 'Click a part to add it' : buildPlaybackMode ? 'Review the sequence in 3D' : 'Select parts in 3D'}
+                </span>
+              </div>
+            )}
             {result ? (
               <>
+                {recordMode && (
+                  <div className="absolute top-3 left-3 z-10 rounded-lg border border-slate-200 bg-white/95 p-2 shadow-sm">
+                    <div className="mb-1 px-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      View
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowGhosts((ghosts) => !ghosts)}
+                        aria-pressed={showGhosts}
+                        title="Toggle ghosted parts"
+                        className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold ${
+                          showGhosts
+                            ? 'border-[#3F7CCB] bg-blue-50 text-[#0B2A4A]'
+                            : 'border-slate-300 bg-white text-slate-600'
+                        }`}
+                      >
+                        {showGhosts ? <Eye size={12} /> : <EyeOff size={12} />}
+                        Ghosts
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setXrayMode((xray) => !xray)}
+                        aria-pressed={xrayMode}
+                        title="Toggle X-Ray view"
+                        className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold ${
+                          xrayMode
+                            ? 'border-[#3F7CCB] bg-blue-50 text-[#0B2A4A]'
+                            : 'border-slate-300 bg-white text-slate-600'
+                        }`}
+                      >
+                        <Layers size={12} />
+                        X-Ray
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!selectedSeqUnitId) return;
+                          const part = recordedSteps.flatMap((step) => step.parts)
+                            .find((item) => item.unit_id === selectedSeqUnitId);
+                          if (part) setHiddenLeafIds((hidden) => new Set([...hidden, ...part.leaf_ids]));
+                        }}
+                        disabled={!selectedSeqUnitId}
+                        title="Hide selected part"
+                        className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 disabled:opacity-40"
+                      >
+                        Hide
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!selectedSeqUnitId) return;
+                          const part = recordedSteps.flatMap((step) => step.parts)
+                            .find((item) => item.unit_id === selectedSeqUnitId);
+                          if (part) setIsolatedLeafIds(new Set(part.leaf_ids));
+                        }}
+                        disabled={!selectedSeqUnitId}
+                        title="Isolate selected part"
+                        className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 disabled:opacity-40"
+                      >
+                        Isolate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHiddenLeafIds(new Set());
+                          setIsolatedLeafIds(null);
+                          setHighlightedLeafIds(new Set());
+                        }}
+                        title="Show all parts"
+                        className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700"
+                      >
+                        Show All
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <CadViewer
                   fileHash={result.file_hash}
                   upAxis={result.settings.up_axis}
@@ -3256,7 +4573,7 @@ export function App() {
                   }}
                   onLocateInTree={(id) => {
                     setRecordMode(false);
-                    setTab('tree');
+                    selectWorkspaceTab('tree');
                     setSelectedId(id);
                   }}
                   onShowHelp={() => setShowHelpModal(true)}
@@ -3372,24 +4689,33 @@ export function App() {
                 )}
               </>
             ) : (
-              <div className="w-full h-full overflow-auto p-6 sm:p-8 bg-gradient-to-b from-slate-50 to-slate-100">
-                <div className="max-w-5xl mx-auto space-y-6">
-                  <div className="bg-white border-2 border-dashed border-slate-300 hover:border-[#3F7CCB] rounded-2xl p-7 shadow-sm transition-colors">
+              <div className="home-page w-full h-full overflow-auto p-6 sm:p-8">
+                <div className="home-page-content max-w-5xl mx-auto space-y-6">
+                  <div className="home-page-heading">
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#3F7CCB]">STEP-to-Assembly</p>
+                      <h1 className="mt-1 text-2xl font-bold tracking-tight text-[#0B2A4A]">Build clear assembly instructions</h1>
+                      <p className="mt-1 text-sm text-slate-600">Import a STEP assembly or continue a recent project.</p>
+                    </div>
+                  </div>
+
+                  <div className="home-import-card bg-white border border-slate-200 rounded-xl p-6 shadow-sm transition-colors">
                     <div className="flex flex-col md:flex-row items-center justify-between gap-6">
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
                         className="flex-1 flex items-center gap-4 text-left cursor-pointer group"
+                        data-testid="import-dropzone"
                       >
                         <div className="w-12 h-12 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center shrink-0 group-hover:bg-sky-100 transition-colors">
                           <Upload size={22} className="text-[#3F7CCB]" />
                         </div>
                         <div>
-                          <div className="text-base font-bold text-[#0B2A4A] group-hover:text-[#3F7CCB] transition-colors">
-                            Drop a .step / .stp / .stepasm file here or click to import
+                          <div className="text-sm font-bold text-[#0B2A4A] group-hover:text-[#3F7CCB] transition-colors">
+                            Import a STEP assembly
                           </div>
                           <div className="text-xs text-slate-500 mt-1">
-                            AP203 &amp; AP214 CAD assemblies • geometry collision solver • interactive 3D SOP &amp; vector A3/A4 PDF
+                            Drop a .step, .stp, or .stepasm file here, or choose it from your device.
                           </div>
                         </div>
                       </button>
@@ -3398,6 +4724,7 @@ export function App() {
                           type="button"
                           onClick={() => fileInputRef.current?.click()}
                           className="px-3.5 py-2 rounded-lg bg-[#0B2A4A] hover:bg-[#133b66] text-white text-xs font-semibold cursor-pointer shadow-sm"
+                          data-testid="choose-step-file"
                         >
                           Choose File
                         </button>
@@ -3405,32 +4732,19 @@ export function App() {
                           type="button"
                           onClick={loadSample}
                           className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0B2A4A] text-xs font-semibold cursor-pointer"
+                          data-testid="load-sample-assembly"
                         >
-                          Try Sample Assembly
+                          Try sample
                         </button>
-                      </div>
-                    </div>
-                    <div className="mt-5 pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-600">
-                      <div className="flex items-center gap-2 bg-slate-50 rounded-lg px-3 py-1.5">
-                        <span className="w-5 h-5 rounded-full bg-[#0B2A4A] text-white font-bold text-[10px] flex items-center justify-center shrink-0">1</span>
-                        <span>Import STEP or open a cached assembly</span>
-                      </div>
-                      <div className="flex items-center gap-2 bg-slate-50 rounded-lg px-3 py-1.5">
-                        <span className="w-5 h-5 rounded-full bg-[#3F7CCB] text-white font-bold text-[10px] flex items-center justify-center shrink-0">2</span>
-                        <span>Auto-sequence, drag 3D arrows &amp; validate</span>
-                      </div>
-                      <div className="flex items-center gap-2 bg-slate-50 rounded-lg px-3 py-1.5">
-                        <span className="w-5 h-5 rounded-full bg-[#E4572E] text-white font-bold text-[10px] flex items-center justify-center shrink-0">3</span>
-                        <span>Export shop-floor PDF, BOM XLSX &amp; 3D SOP</span>
                       </div>
                     </div>
                   </div>
 
-                  <div>
+                  <section className="home-projects-section">
                     <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
                       <h2 className="text-xs font-bold uppercase tracking-wide text-slate-600 flex items-center gap-1.5">
                         <FolderClock size={14} />
-                        Recent Cached Projects ({recentProjects.length})
+                        Recent projects <span className="font-normal normal-case">({recentProjects.length})</span>
                       </h2>
                       <div className="flex items-center gap-2">
                         {recentProjects.length > 0 && (
@@ -3454,28 +4768,25 @@ export function App() {
                       </div>
                     </div>
                     {recentProjects.length === 0 ? (
-                      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-xs text-slate-500">
-                        No cached projects yet — drop a STEP file above or click Try Sample Assembly.
+                      <div className="home-empty-state">
+                        <strong>No projects yet</strong>
+                        <span>Import a STEP assembly above or try the sample to get started.</span>
+                      </div>
+                    ) : filteredRecentProjects.length === 0 ? (
+                      <div className="home-empty-state">
+                        <strong>No matching projects</strong>
+                        <span>Try another project name or source filename.</span>
+                        <button type="button" onClick={() => setProjectFilter('')}>Clear search</button>
                       </div>
                     ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                        {recentProjects
-                          .filter((p) => {
-                            const q = projectFilter.trim().toLowerCase();
-                            if (!q) return true;
-                            return (
-                              p.assembly_name.toLowerCase().includes(q) ||
-                              p.filename.toLowerCase().includes(q)
-                            );
-                          })
-                          .map((p) => (
+                      <div className="home-project-grid">
+                        {filteredRecentProjects.map((p) => (
                             <div
                               key={p.file_hash}
-                              className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm hover:shadow-md hover:border-[#3F7CCB] transition-all flex flex-col"
+                              className="home-project-card"
                             >
                               <div
-                                onClick={() => handleOpenRecent(p.file_hash)}
-                                className="h-32 bg-gradient-to-br from-slate-50 to-slate-100 flex items-center justify-center cursor-pointer overflow-hidden border-b border-slate-100 relative"
+                                className="home-project-thumbnail"
                               >
                                 {p.thumb_url ? (
                                   <img
@@ -3525,23 +4836,26 @@ export function App() {
                                   <button
                                     onClick={() => handleOpenRecent(p.file_hash)}
                                     className="px-3 py-1 rounded-md bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[11px] font-semibold cursor-pointer"
+                                    data-testid={`open-project-${p.file_hash}`}
                                   >
-                                    Open
+                                    {p.has_draft ? 'Resume draft' : 'Open project'}
                                   </button>
-                                  <button
-                                    onClick={() => handleDeleteRecent(p.file_hash)}
-                                    className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
-                                    title="Remove cached project"
-                                  >
-                                    <Trash2 size={13} />
-                                  </button>
+                                  <details className="project-card-menu">
+                                    <summary aria-label={`More actions for ${p.assembly_name}`}>More</summary>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteRecent(p.file_hash)}
+                                    >
+                                      <Trash2 size={13} /> Remove from recent
+                                    </button>
+                                  </details>
                                 </div>
                               </div>
                             </div>
                           ))}
                       </div>
                     )}
-                  </div>
+                  </section>
                 </div>
               </div>
             )}
@@ -3587,7 +4901,7 @@ export function App() {
                   {simBadge && (
                     <span
                       className={`px-2 py-0.5 rounded font-semibold ${
-                        simBadge.status === 'passed'
+                        simBadge.status === 'passed' || simBadge.status === 'passed_with_unchecked'
                           ? 'bg-emerald-100 text-emerald-800'
                           : simBadge.status === 'stale'
                             ? 'bg-amber-100 text-amber-800'
@@ -3784,9 +5098,12 @@ export function App() {
       {showExportModal && result && (
         <ExportPdfModal
           result={result}
+      initialMode={exportInitialMode}
           activeStep={activeStep}
           activeSequenceSource={sequenceSource}
           recordedSteps={recordedSteps}
+          buildVariants={result.build_variants}
+          activeVariantId={activeVariantId}
           dirty={dirty}
           onUpdateSettings={updateSettings}
           onBeforeExport={saveProject}
@@ -3795,6 +5112,17 @@ export function App() {
           onJobChange={setExportJob}
           onReadinessLoadingChange={setExportReadinessLoading}
           onClose={() => setShowExportModal(false)}
+        />
+      )}
+
+      {showCompareBuildsModal && result && (result.build_variants?.length ?? 0) >= 2 && (
+        <CompareBuildsModal
+          fileHash={result.file_hash}
+          variants={result.build_variants ?? []}
+          activeVariantId={activeVariantId}
+          onActivateVariant={(vid) => void handleSelectVariant(vid)}
+          onLocatePart={(uid) => handleLocatePart(uid, true, 'search')}
+          onClose={() => setShowCompareBuildsModal(false)}
         />
       )}
 
@@ -3818,11 +5146,57 @@ export function App() {
         />
       )}
 
+      {confirmModal && (
+        <ConfirmActionModal
+          isOpen={confirmModal.isOpen}
+          onClose={() => setConfirmModal(null)}
+          onConfirm={confirmModal.onConfirm}
+          title={confirmModal.title}
+          scopeSummary={confirmModal.scopeSummary}
+          consequences={confirmModal.consequences}
+          confirmLabel={confirmModal.confirmLabel}
+          danger={confirmModal.danger}
+          secondaryAction={confirmModal.secondaryAction}
+          showSecondaryAction={confirmModal.showSecondaryAction}
+        />
+      )}
+
       {showSettings && result && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-white rounded-lg border border-slate-200 shadow-xl w-[420px] p-4 text-xs space-y-3">
-            <div className="font-bold text-sm text-[#0B2A4A]">Project Settings</div>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="project-settings-title"
+            className="bg-white rounded-lg border border-slate-200 shadow-xl w-[min(560px,calc(100vw-24px))] max-h-[90vh] overflow-y-auto p-4 text-xs space-y-3"
+          >
+            <div id="project-settings-title" className="font-bold text-sm text-[#0B2A4A]">Project Settings</div>
+            <nav className="flex gap-1 border-b border-slate-200" aria-label="Project settings sections">
+              {([
+                ['document', 'Document'],
+                ['assembly', 'Assembly'],
+                ['sequence', 'Sequence'],
+                ['advanced', 'Advanced'],
+              ] as const).map(([section, label]) => (
+                <button
+                  key={section}
+                  type="button"
+                  aria-current={settingsSection === section ? 'page' : undefined}
+                  onClick={() => {
+                    setSettingsSection(section);
+                  }}
+                  className={`min-h-9 border-b-2 px-3 font-semibold ${
+                    settingsSection === section
+                      ? 'border-[#0B2A4A] text-[#0B2A4A]'
+                      : 'border-transparent text-slate-500 hover:text-[#0B2A4A]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </nav>
 
+            {settingsSection === 'assembly' && (
+              <>
             <label className="flex items-center justify-between">
               <span>Up-Axis (Canonical Rotation)</span>
               <select
@@ -3849,7 +5223,11 @@ export function App() {
                 <option value="m">m (Meters)</option>
               </select>
             </label>
+              </>
+            )}
 
+            {settingsSection === 'document' && (
+              <>
             <label className="flex items-center justify-between">
               <span>Page Size</span>
               <select
@@ -4029,62 +5407,101 @@ export function App() {
                 </div>
               )}
             </div>
+              </>
+            )}
 
-            {/* Progressive Disclosure: Advanced Settings */}
-            <div className="border-t border-slate-200 pt-2">
-              <button
-                onClick={() => setShowAdvancedSettings((v) => !v)}
-                className="flex items-center gap-1 font-semibold text-slate-600 hover:text-[#0B2A4A]"
-              >
-                {showAdvancedSettings ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                Advanced Settings
-              </button>
-              {showAdvancedSettings && (
-                <div className="mt-2 space-y-2 pl-2 border-l-2 border-slate-200">
-                  <label className="flex items-center justify-between">
-                    <span>Lock Camera Across Steps</span>
-                    <input
-                      type="checkbox"
-                      checked={result.settings.lock_camera}
-                      onChange={(e) => updateSettings({ lock_camera: e.target.checked })}
-                    />
-                  </label>
-                  <label className="flex items-center justify-between">
-                    <span>Contact Tolerance (mm)</span>
-                    <input
-                      type="number"
-                      min={0.2}
-                      max={20}
-                      step={0.5}
-                      value={result.settings.tolerance_mm}
-                      onChange={(e) =>
-                        updateSettings({ tolerance_mm: Math.max(0.2, parseFloat(e.target.value) || 2.0) })
-                      }
-                      className="border border-slate-300 rounded px-2 py-1 w-20"
-                    />
-                  </label>
-                  <label className="flex items-center justify-between">
-                    <span>Max Parts Per Step</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={30}
-                      value={result.settings.max_parts_per_step}
-                      onChange={(e) =>
-                        updateSettings({ max_parts_per_step: Math.max(1, parseInt(e.target.value, 10) || 8) })
-                      }
-                      className="border border-slate-300 rounded px-2 py-1 w-20"
-                    />
-                  </label>
-                  <button
-                    onClick={handleRecomputeDirections}
-                    className="w-full py-1.5 rounded border border-slate-300 hover:bg-slate-50 font-semibold text-[#0B2A4A]"
-                  >
-                    Recompute Auto Directions (preserve overrides)
-                  </button>
-                </div>
-              )}
-            </div>
+            {(settingsSection === 'sequence' || settingsSection === 'advanced') && (
+              <div className="space-y-3">
+                {settingsSection === 'sequence' ? (
+                  <>
+                    <label className="flex items-center justify-between gap-3">
+                      <span>Default generation strategy</span>
+                      <select
+                        value={result.settings.sequence_strategy ?? 'auto'}
+                        onChange={(e) => updateSettings({ sequence_strategy: e.target.value as SequenceStrategyChoice })}
+                        className="max-w-56 border border-slate-300 rounded px-2 py-1"
+                      >
+                        <option value="auto">Automatic (recommended)</option>
+                        <option value="outside_in">Outside-in</option>
+                        <option value="bottom_up">Bottom-up</option>
+                        <option value="exposure_peel">Exposure peel</option>
+                        <option value="subassembly_first">Subassembly first</option>
+                        <option value="mounting_tree_dfs">Mounting tree (depth-first)</option>
+                        <option value="mounting_tree_bfs">Mounting tree (breadth-first)</option>
+                      </select>
+                    </label>
+                    <label className="flex items-center justify-between gap-3">
+                      <span>Part profile</span>
+                      <select
+                        value={result.settings.category_profile ?? 'generic'}
+                        onChange={(e) => updateSettings({ category_profile: e.target.value as CategoryProfileChoice })}
+                        className="max-w-56 border border-slate-300 rounded px-2 py-1"
+                      >
+                        <option value="generic">General assembly</option>
+                        <option value="enclosure">Enclosure</option>
+                        <option value="mechanical_frame">Mechanical frame</option>
+                        <option value="electrical_panel">Electrical panel</option>
+                      </select>
+                    </label>
+                    <label className="flex items-center justify-between gap-3">
+                      <span>Fastener placement</span>
+                      <select
+                        value={result.settings.fastener_order ?? 'after_host'}
+                        onChange={(e) => updateSettings({ fastener_order: e.target.value as 'after_host' | 'batch_end' })}
+                        className="max-w-56 border border-slate-300 rounded px-2 py-1"
+                      >
+                        <option value="after_host">After each host part</option>
+                        <option value="batch_end">At the end of each group</option>
+                      </select>
+                    </label>
+                    <label className="flex items-center justify-between">
+                      <span>Contact tolerance (mm)</span>
+                      <input
+                        type="number"
+                        min={0.2}
+                        max={20}
+                        step={0.5}
+                        value={result.settings.tolerance_mm}
+                        onChange={(e) => updateSettings({ tolerance_mm: Math.max(0.2, parseFloat(e.target.value) || 2.0) })}
+                        className="border border-slate-300 rounded px-2 py-1 w-20"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between">
+                      <span>Max parts per step</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={result.settings.max_parts_per_step}
+                        onChange={(e) => updateSettings({ max_parts_per_step: Math.max(1, parseInt(e.target.value, 10) || 8) })}
+                        className="border border-slate-300 rounded px-2 py-1 w-20"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleRecomputeDirections}
+                      className="w-full min-h-9 rounded border border-slate-300 hover:bg-slate-50 font-semibold text-[#0B2A4A]"
+                    >
+                      Recompute directions (preserve overrides)
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <label className="flex items-center justify-between">
+                      <span>Lock camera across steps</span>
+                      <input
+                        type="checkbox"
+                        checked={result.settings.lock_camera}
+                        onChange={(e) => updateSettings({ lock_camera: e.target.checked })}
+                      />
+                    </label>
+                    <p className="text-slate-500">
+                      Advanced display and solver tuning stays here so the everyday setup remains focused.
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
               <button
@@ -4112,16 +5529,90 @@ export function App() {
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
           <div className="bg-white rounded-lg border border-slate-200 shadow-xl w-[640px] max-h-[82vh] flex flex-col p-4 text-xs space-y-3">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-sm text-[#0B2A4A]">BOM Enrichment (Material / Finish / Vendor / Make-Buy)</span>
-              <button onClick={() => setShowBomMetaModal(false)} className="text-slate-400 hover:text-slate-700">
-                <X size={16} />
-              </button>
+              <span className="font-bold text-sm text-[#0B2A4A]">BOM Enrichment &amp; Part Roles</span>
+              <div className="flex items-center gap-2">
+                <label className="px-2 py-1 rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 text-[11px] font-semibold text-[#0B2A4A] cursor-pointer">
+                  Import CSV/XLSX
+                  <input
+                    type="file"
+                    accept=".csv,.tsv,.xlsx"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f || !result) return;
+                      const fd = new FormData();
+                      fd.append('file', f);
+                      const resp = await fetch(`/api/project/${result.file_hash}/bom-import-preview-file`, {
+                        method: 'POST',
+                        body: fd,
+                      });
+                      if (resp.ok) {
+                        setBomPreviewData(await resp.json());
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                <button
+                  onClick={() => {
+                    setBomPreviewData(null);
+                    setShowBomMetaModal(false);
+                  }}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X size={16} />
+                </button>
+              </div>
             </div>
+            {bomPreviewData && (
+              <div className="p-2 rounded border border-blue-200 bg-blue-50/70 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[#0B2A4A]">
+                    BOM Preview: {bomPreviewData.matched.length} matched, {bomPreviewData.unmatched.length} unmatched
+                  </span>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSettings({
+                          role_overrides: {
+                            ...(result.settings.role_overrides ?? {}),
+                            ...bomPreviewData.proposed_role_overrides,
+                          },
+                          part_metadata: {
+                            ...(result.settings.part_metadata ?? {}),
+                            ...Object.fromEntries(
+                              Object.entries(bomPreviewData.proposed_part_metadata).map(([k, patch]) => [
+                                k,
+                                { ...(result.settings.part_metadata?.[k] ?? {}), ...patch },
+                              ])
+                            ),
+                          },
+                        });
+                        setBomPreviewData(null);
+                        setSaveMsg(`Applied ${bomPreviewData.matched.length} confirmed BOM updates`);
+                      }}
+                      className="px-2 py-0.5 rounded bg-[#0B2A4A] text-white font-semibold"
+                    >
+                      Apply Confirmed
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBomPreviewData(null)}
+                      className="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-700"
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="flex-1 overflow-auto border border-slate-200 rounded">
               <table className="w-full text-left border-collapse text-[11px]">
                 <thead className="bg-slate-100 sticky top-0 text-[#0B2A4A]">
                   <tr>
                     <th className="p-1.5 border-b">Part No.</th>
+                    <th className="p-1.5 border-b">Role</th>
                     <th className="p-1.5 border-b">Material</th>
                     <th className="p-1.5 border-b">Finish</th>
                     <th className="p-1.5 border-b">Vendor</th>
@@ -4131,6 +5622,7 @@ export function App() {
                 <tbody>
                   {result.top_level_bom.map((b) => {
                     const pm: PartMeta = (result.settings.part_metadata ?? {})[b.part_no] ?? {};
+                    const currentRole = (result.settings.role_overrides ?? {})[b.part_no] ?? '';
                     const setMeta = (patch: Partial<PartMeta>) =>
                       updateSettings({
                         part_metadata: {
@@ -4141,6 +5633,32 @@ export function App() {
                     return (
                       <tr key={`${b.part_no}-${b.step_name}`} className="border-b border-slate-100">
                         <td className="p-1.5 font-semibold text-[#0B2A4A]">{b.part_no}</td>
+                        <td className="p-1">
+                          <select
+                            value={currentRole}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              const nextRoles = { ...(result.settings.role_overrides ?? {}) };
+                              if (!val) {
+                                delete nextRoles[b.part_no];
+                              } else {
+                                nextRoles[b.part_no] = val as 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door' | 'fastener';
+                              }
+                              updateSettings({ role_overrides: nextRoles });
+                            }}
+                            aria-label={`Role for ${b.part_no}`}
+                            className="px-1 py-0.5 border border-slate-200 rounded bg-white"
+                          >
+                            <option value="">(Auto)</option>
+                            <option value="base">Base</option>
+                            <option value="upright">Upright / Frame</option>
+                            <option value="deck">Deck / Shelf</option>
+                            <option value="inner">Inner / Core</option>
+                            <option value="panel">Panel / Cover</option>
+                            <option value="door">Door / Closure</option>
+                            <option value="fastener">Fastener</option>
+                          </select>
+                        </td>
                         <td className="p-1">
                           <input
                             type="text"
@@ -4235,6 +5753,32 @@ export function App() {
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {trashToast && (
+        <div
+          role="status"
+          className="fixed bottom-4 right-4 z-50 bg-[#0B2A4A] text-white px-3.5 py-2.5 rounded-lg shadow-lg border border-white/15 flex items-center gap-3 text-xs"
+        >
+          <span>
+            Moved <strong>{trashToast.assemblyName}</strong> to trash.
+          </span>
+          <button
+            type="button"
+            onClick={() => void restoreTrashedProject(trashToast.fileHash)}
+            className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-white font-semibold text-[11px]"
+          >
+            Undo Delete
+          </button>
+          <button
+            type="button"
+            onClick={() => setTrashToast(null)}
+            aria-label="Dismiss trash notification"
+            className="text-slate-300 hover:text-white p-0.5"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
 

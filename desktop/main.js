@@ -101,24 +101,36 @@ ipcMain.handle('select-folder', async () => {
   return res.canceled ? null : res.filePaths[0];
 });
 
-app.whenReady().then(async () => {
-  serverPort = await findFreePort();
-  startBackend(serverPort);
-  await waitForHealth(serverPort);
-
-  mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 920,
-    title: 'STEP-to-Assembly',
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
   });
-  mainWindow.setMenuBarVisibility(false);
-  mainWindow.loadURL(`http://127.0.0.1:${serverPort}/`);
-});
+
+  app.whenReady().then(async () => {
+    serverPort = await findFreePort();
+    startBackend(serverPort);
+    await waitForHealth(serverPort);
+
+    mainWindow = new BrowserWindow({
+      width: 1440,
+      height: 920,
+      title: 'STEP-to-Assembly',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    mainWindow.setMenuBarVisibility(false);
+    mainWindow.loadURL(`http://127.0.0.1:${serverPort}/`);
+  });
+}
 
 app.on('before-quit', stopBackend);
 app.on('window-all-closed', () => {
