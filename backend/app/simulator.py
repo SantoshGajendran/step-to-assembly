@@ -17,6 +17,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal, Optional
@@ -48,6 +49,10 @@ _PREFIX_CACHE_LOCKS_GUARD = threading.Lock()
 _PREFIX_CACHE_LOCKS: dict[str, threading.Lock] = {}
 _PREFIX_CACHE_ACCESS_ORDER: "OrderedDict[str, int]" = OrderedDict()
 _PREFIX_CACHE_ACCESS_SEQ = 0
+
+_UNIT_DATA_CACHE_LOCK = threading.Lock()
+_UNIT_DATA_CACHE: "OrderedDict[tuple, tuple[dict[str, dict], dict[str, tuple[str, str]], dict[str, str]]]" = OrderedDict()
+_UNIT_DATA_CACHE_MAX = 8
 
 
 def _prefix_cache_lock(cache_dir: Path, file_hash: str) -> threading.Lock:
@@ -281,6 +286,8 @@ def _triangles_intersect(
     bounds_b: tuple[np.ndarray, np.ndarray],
     offset_a: Optional[np.ndarray] = None,
     eps: float = 1e-5,
+    tri_bounds_a: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    tri_bounds_b: Optional[tuple[np.ndarray, np.ndarray]] = None,
 ) -> bool:
     """Exact triangle-triangle overlap test between two triangle arrays (with optional translation on A)."""
     bmin_a = bounds_a[0] + offset_a if offset_a is not None else bounds_a[0]
@@ -291,19 +298,25 @@ def _triangles_intersect(
     if len(tris_a) == 0 or len(tris_b) == 0:
         return False
 
-    ta = tris_a + offset_a if offset_a is not None else tris_a
-    # Filter triangles to mutual AABB overlap
-    ta_min, ta_max = ta.min(axis=1), ta.max(axis=1)
+    if tri_bounds_a is not None:
+        ta_min = tri_bounds_a[0] + offset_a if offset_a is not None else tri_bounds_a[0]
+        ta_max = tri_bounds_a[1] + offset_a if offset_a is not None else tri_bounds_a[1]
+    else:
+        ta_raw = tris_a + offset_a if offset_a is not None else tris_a
+        ta_min, ta_max = ta_raw.min(axis=1), ta_raw.max(axis=1)
     mask_a = np.all((ta_max >= bmin_b - eps) & (ta_min <= bmax_b + eps), axis=1)
-    ta_sub = ta[mask_a]
-    if len(ta_sub) == 0:
+    if not np.any(mask_a):
         return False
+    ta_sub = (tris_a[mask_a] + offset_a) if offset_a is not None else tris_a[mask_a]
 
-    tb_min, tb_max = tris_b.min(axis=1), tris_b.max(axis=1)
+    if tri_bounds_b is not None:
+        tb_min, tb_max = tri_bounds_b
+    else:
+        tb_min, tb_max = tris_b.min(axis=1), tris_b.max(axis=1)
     mask_b = np.all((tb_max >= bmin_a - eps) & (tb_min <= bmax_a + eps), axis=1)
-    tb_sub = tris_b[mask_b]
-    if len(tb_sub) == 0:
+    if not np.any(mask_b):
         return False
+    tb_sub = tris_b[mask_b]
 
     # Edges of A vs faces of B
     p0, p1, p2 = ta_sub[:, 0, :], ta_sub[:, 1, :], ta_sub[:, 2, :]
@@ -942,120 +955,166 @@ def _simulate_sequence_impl(
                     units.append(cand_u)
                     unit_by_id[cand_u.id] = cand_u
     mesh_dir = cache_dir / file_hash / "meshes"
-    raw_meshes: dict[str, trimesh.Trimesh] = {}
-    mesh_load_errors: dict[str, tuple[str, str]] = {}
-    if unit_meshes_override is None:
-        for mid in glb_files:
-            p = mesh_dir / f"{mid}.glb"
-            if p.exists():
-                try:
-                    file_bytes = p.stat().st_size
-                    if file_bytes > _MAX_SIM_MESH_BYTES:
-                        mesh_load_errors[mid] = (
-                            "corrupt",
-                            f"Mesh exceeds size limit ({file_bytes} > {_MAX_SIM_MESH_BYTES} bytes).",
-                        )
-                        continue
-                    tm = trimesh.load(str(p), force="mesh")
-                    if isinstance(tm, trimesh.Trimesh):
-                        if len(tm.faces) > _MAX_SIM_MESH_FACES:
-                            mesh_load_errors[mid] = (
-                                "corrupt",
-                                f"Mesh face count exceeds limit ({len(tm.faces)} > {_MAX_SIM_MESH_FACES}).",
-                            )
-                            continue
-                        raw_meshes[mid] = tm
-                    else:
-                        mesh_load_errors[mid] = ("corrupt", "Mesh loader returned unsupported geometry.")
-                except Exception as exc:
-                    mesh_load_errors[mid] = ("corrupt", f"Mesh could not be loaded: {exc}")
-                    logger.warning("Could not load simulation mesh %s: %s", mid, exc)
-
     unit_data: dict[str, dict] = {}
     geometry_status: dict[str, tuple[str, str]] = {}
     geometry_exemptions: dict[str, str] = {}
-    for u in units:
-        leaves = _collect_leaves(u)
-        if unit_meshes_override is not None:
-            cm = unit_meshes_override.get(u.id)
-            if cm is None:
-                status, reason = "missing", "No mesh was supplied for this unit."
-            elif not isinstance(cm, trimesh.Trimesh):
-                status, reason = "corrupt", "Supplied mesh is not triangular geometry."
-                cm = None
-            else:
-                status, reason = "checked", ""
-        else:
-            parts = []
-            missing_leaf_meshes = [lf for lf in leaves if not lf.mesh_id]
-            unavailable_meshes = [lf for lf in leaves if lf.mesh_id and lf.mesh_id not in raw_meshes]
-            if missing_leaf_meshes:
-                status, reason = "missing", "One or more leaves have no mesh reference."
-            elif unavailable_meshes:
-                failed_ids = sorted({lf.mesh_id for lf in unavailable_meshes if lf.mesh_id})
-                corrupt_ids = [mid for mid in failed_ids if mid in mesh_load_errors]
-                if corrupt_ids:
-                    status = "corrupt"
-                    reason = f"Mesh data could not be read for: {', '.join(corrupt_ids[:3])}."
-                else:
-                    status = "missing"
-                    reason = f"Mesh files are missing for: {', '.join(failed_ids[:3])}."
-            elif not leaves:
-                status, reason = "empty", "Unit has no geometry leaves."
-            else:
-                status, reason = "checked", ""
-            for lf in leaves:
-                if lf.mesh_id and lf.mesh_id in raw_meshes:
-                    mat = np.array(lf.transform, dtype=np.float64).reshape(4, 4) if getattr(lf, "transform", None) else np.eye(4)
-                    mc = raw_meshes[lf.mesh_id].copy()
-                    mc.apply_transform(mat)
-                    parts.append(mc)
-            cm = trimesh.util.concatenate(parts) if parts else trimesh.Trimesh()
 
-        if status == "checked" and (cm is None or len(cm.faces) == 0):
-            status, reason = "empty", "Triangular mesh contains no faces."
-        exemption = (eff_settings.geometry_exemptions.get(u.id) or "").strip()
-        if status != "checked" and exemption:
-            status, reason = "exempt", exemption
-            geometry_exemptions[u.id] = exemption
-        elif status != "checked":
-            logger.warning("Simulation geometry unavailable for unit %s: %s", u.id, reason)
-        geometry_status[u.id] = (status, reason)
-
-        if status == "checked" and cm is not None:
+    ud_cache_key = None
+    if unit_meshes_override is None:
+        mtimes_sig = []
+        for mid in sorted(glb_files):
+            p = mesh_dir / f"{mid}.glb"
             try:
-                n_samp = min(1500, max(200, len(cm.faces)))
-                pts = cm.sample(n_samp, seed=42) if "seed" in cm.sample.__code__.co_varnames else cm.sample(n_samp)
-                bmin, bmax = np.asarray(cm.bounds[0], dtype=np.float64), np.asarray(cm.bounds[1], dtype=np.float64)
-                min_thick = max(0.5, float(np.min(np.maximum(0.5, bmax - bmin))))
+                st_m = p.stat()
+                mtimes_sig.append((mid, st_m.st_mtime_ns, st_m.st_size))
+            except OSError:
+                mtimes_sig.append((mid, -1, -1))
+        ud_cache_key = (
+            str(cache_dir.resolve()),
+            file_hash,
+            tuple(mtimes_sig),
+            tuple(
+                (u.id, tuple(round(float(x), 5) for x in (u.transform or ())), tuple(lf.mesh_id or "" for lf in _collect_leaves(u)))
+                for u in units
+            ),
+            tuple(sorted((k, (v or "").strip()) for k, v in (eff_settings.geometry_exemptions or {}).items())),
+        )
+        with _UNIT_DATA_CACHE_LOCK:
+            cached_ud = _UNIT_DATA_CACHE.get(ud_cache_key)
+            if cached_ud is not None:
+                _UNIT_DATA_CACHE.move_to_end(ud_cache_key)
+                unit_data, geometry_status, geometry_exemptions = cached_ud
+
+    if not unit_data and units:
+        raw_meshes: dict[str, trimesh.Trimesh] = {}
+        mesh_load_errors: dict[str, tuple[str, str]] = {}
+        if unit_meshes_override is None:
+            def _load_sim_mesh(mid: str) -> tuple[str, Optional[trimesh.Trimesh], Optional[tuple[str, str]]]:
+                p = mesh_dir / f"{mid}.glb"
+                if not p.exists():
+                    return mid, None, None
+                try:
+                    file_bytes = p.stat().st_size
+                    if file_bytes > _MAX_SIM_MESH_BYTES:
+                        return mid, None, ("corrupt", f"Mesh exceeds size limit ({file_bytes} > {_MAX_SIM_MESH_BYTES} bytes).")
+                    tm = trimesh.load(str(p), force="mesh")
+                    if isinstance(tm, trimesh.Trimesh):
+                        if len(tm.faces) > _MAX_SIM_MESH_FACES:
+                            return mid, None, ("corrupt", f"Mesh face count exceeds limit ({len(tm.faces)} > {_MAX_SIM_MESH_FACES}).")
+                        return mid, tm, None
+                    return mid, None, ("corrupt", "Mesh loader returned unsupported geometry.")
+                except Exception as exc:
+                    logger.warning("Could not load simulation mesh %s: %s", mid, exc)
+                    return mid, None, ("corrupt", f"Mesh could not be loaded: {exc}")
+
+            if len(glb_files) >= 4:
+                workers = min(8, max(2, os.cpu_count() or 4), len(glb_files))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for mid, tm, err in pool.map(_load_sim_mesh, glb_files):
+                        if tm is not None:
+                            raw_meshes[mid] = tm
+                        elif err is not None:
+                            mesh_load_errors[mid] = err
+            else:
+                for mid in glb_files:
+                    _mid, tm, err = _load_sim_mesh(mid)
+                    if tm is not None:
+                        raw_meshes[_mid] = tm
+                    elif err is not None:
+                        mesh_load_errors[_mid] = err
+
+        for u in units:
+            leaves = _collect_leaves(u)
+            if unit_meshes_override is not None:
+                cm = unit_meshes_override.get(u.id)
+                if cm is None:
+                    status, reason = "missing", "No mesh was supplied for this unit."
+                elif not isinstance(cm, trimesh.Trimesh):
+                    status, reason = "corrupt", "Supplied mesh is not triangular geometry."
+                    cm = None
+                else:
+                    status, reason = "checked", ""
+            else:
+                parts = []
+                missing_leaf_meshes = [lf for lf in leaves if not lf.mesh_id]
+                unavailable_meshes = [lf for lf in leaves if lf.mesh_id and lf.mesh_id not in raw_meshes]
+                if missing_leaf_meshes:
+                    status, reason = "missing", "One or more leaves have no mesh reference."
+                elif unavailable_meshes:
+                    failed_ids = sorted({lf.mesh_id for lf in unavailable_meshes if lf.mesh_id})
+                    corrupt_ids = [mid for mid in failed_ids if mid in mesh_load_errors]
+                    if corrupt_ids:
+                        status = "corrupt"
+                        reason = f"Mesh data could not be read for: {', '.join(corrupt_ids[:3])}."
+                    else:
+                        status = "missing"
+                        reason = f"Mesh files are missing for: {', '.join(failed_ids[:3])}."
+                elif not leaves:
+                    status, reason = "empty", "Unit has no geometry leaves."
+                else:
+                    status, reason = "checked", ""
+                for lf in leaves:
+                    if lf.mesh_id and lf.mesh_id in raw_meshes:
+                        mat = np.array(lf.transform, dtype=np.float64).reshape(4, 4) if getattr(lf, "transform", None) else np.eye(4)
+                        mc = raw_meshes[lf.mesh_id].copy()
+                        mc.apply_transform(mat)
+                        parts.append(mc)
+                cm = trimesh.util.concatenate(parts) if parts else trimesh.Trimesh()
+
+            if status == "checked" and (cm is None or len(cm.faces) == 0):
+                status, reason = "empty", "Triangular mesh contains no faces."
+            exemption = (eff_settings.geometry_exemptions.get(u.id) or "").strip()
+            if status != "checked" and exemption:
+                status, reason = "exempt", exemption
+                geometry_exemptions[u.id] = exemption
+            elif status != "checked":
+                logger.warning("Simulation geometry unavailable for unit %s: %s", u.id, reason)
+            geometry_status[u.id] = (status, reason)
+
+            if status == "checked" and cm is not None:
+                try:
+                    n_samp = min(1500, max(200, len(cm.faces)))
+                    pts = cm.sample(n_samp, seed=42) if "seed" in cm.sample.__code__.co_varnames else cm.sample(n_samp)
+                    tris_arr = np.asarray(cm.triangles, dtype=np.float64)
+                    tri_bounds = (tris_arr.min(axis=1), tris_arr.max(axis=1)) if len(tris_arr) > 0 else (np.zeros((0, 3)), np.zeros((0, 3)))
+                    bmin, bmax = np.asarray(cm.bounds[0], dtype=np.float64), np.asarray(cm.bounds[1], dtype=np.float64)
+                    min_thick = max(0.5, float(np.min(np.maximum(0.5, bmax - bmin))))
+                    unit_data[u.id] = {
+                        "mesh": cm,
+                        "tris": tris_arr,
+                        "tri_bounds": tri_bounds,
+                        "bounds": (bmin, bmax),
+                        "pts": np.asarray(pts, dtype=np.float64),
+                        "tree": cKDTree(pts) if len(pts) else None,
+                        "min_thick": min_thick,
+                    }
+                except Exception as exc:
+                    geometry_status[u.id] = ("corrupt", f"Mesh sampling failed: {exc}")
+                    logger.warning("Could not prepare simulation geometry for unit %s: %s", u.id, exc)
+                    unit_data[u.id] = {
+                        "mesh": trimesh.Trimesh(),
+                        "tris": np.zeros((0, 3, 3), dtype=np.float64),
+                        "tri_bounds": (np.zeros((0, 3)), np.zeros((0, 3))),
+                        "bounds": (np.zeros(3), np.zeros(3)),
+                        "pts": np.zeros((0, 3), dtype=np.float64),
+                        "tree": None,
+                        "min_thick": 2.0,
+                    }
+            else:
                 unit_data[u.id] = {
-                    "mesh": cm,
-                    "tris": np.asarray(cm.triangles, dtype=np.float64),
-                    "bounds": (bmin, bmax),
-                    "pts": np.asarray(pts, dtype=np.float64),
-                    "tree": cKDTree(pts) if len(pts) else None,
-                    "min_thick": min_thick,
-                }
-            except Exception as exc:
-                geometry_status[u.id] = ("corrupt", f"Mesh sampling failed: {exc}")
-                logger.warning("Could not prepare simulation geometry for unit %s: %s", u.id, exc)
-                unit_data[u.id] = {
-                    "mesh": trimesh.Trimesh(),
+                    "mesh": cm if cm is not None else trimesh.Trimesh(),
                     "tris": np.zeros((0, 3, 3), dtype=np.float64),
+                    "tri_bounds": (np.zeros((0, 3)), np.zeros((0, 3))),
                     "bounds": (np.zeros(3), np.zeros(3)),
                     "pts": np.zeros((0, 3), dtype=np.float64),
                     "tree": None,
                     "min_thick": 2.0,
                 }
-        else:
-            unit_data[u.id] = {
-                "mesh": cm if cm is not None else trimesh.Trimesh(),
-                "tris": np.zeros((0, 3, 3), dtype=np.float64),
-                "bounds": (np.zeros(3), np.zeros(3)),
-                "pts": np.zeros((0, 3), dtype=np.float64),
-                "tree": None,
-                "min_thick": 2.0,
-            }
+        if ud_cache_key is not None:
+            with _UNIT_DATA_CACHE_LOCK:
+                _UNIT_DATA_CACHE[ud_cache_key] = (unit_data, geometry_status, geometry_exemptions)
+                while len(_UNIT_DATA_CACHE) > _UNIT_DATA_CACHE_MAX:
+                    _UNIT_DATA_CACHE.popitem(last=False)
 
     p_rt = rtree_index.Property()
     p_rt.dimension = 3
@@ -1307,15 +1366,19 @@ def _simulate_sequence_impl(
             total_pairs_checked += len(placed_ids)
             kept_pairs_checked += len(cand_uids)
 
+            intended_map = {cuid: _intended_joint_pair(uid, cuid, eff_settings) for cuid in cand_uids}
             # Check if start of explode_dist is already colliding -> explode_too_short
             start_off = np.array(segs[0].start_offset, dtype=np.float64)
             explode_too_short = False
             for cuid in cand_uids:
-                intended_pair, _, _ = _intended_joint_pair(uid, cuid, eff_settings)
+                intended_pair, _, _ = intended_map[cuid]
                 if intended_pair:
                     continue
                 cud = unit_data[cuid]
-                hit_start = _triangles_intersect(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=start_off)
+                hit_start = _triangles_intersect(
+                    ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=start_off,
+                    tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
+                )
                 if not hit_start and len(ud["pts"]) > 0:
                     pt_c = 0.5 * (ud["bounds"][0] + ud["bounds"][1]) + start_off
                     hit_start = _is_point_inside_mesh(pt_c, cud["mesh"], cud["tris"], cud["bounds"])
@@ -1334,87 +1397,99 @@ def _simulate_sequence_impl(
             hit_uids: list[str] = []
             samples_checked = 0
 
-            for seg_i, seg in enumerate(segs):
-                if cancel_check and cancel_check():
-                    raise RuntimeError("Simulation cancelled by user.")
-                p_start = np.array(seg.start_offset, dtype=np.float64)
-                p_end = np.array(seg.end_offset, dtype=np.float64)
-                seg_vec = p_end - p_start
-                seg_len = float(np.linalg.norm(seg_vec))
-                seg_dir = (-seg_vec / seg_len) if seg_len > 1e-8 else rdir
-                # Adaptive step: at most half the thinness of moving/obstacle near contact, capped at 25mm
-                min_cand_thick = min([ud["min_thick"], *(unit_data[c]["min_thick"] for c in cand_uids)], default=ud["min_thick"])
-                fine_step = max(0.5, 0.45 * min_cand_thick)
-
-                t_pos = 0.0
-                while t_pos <= 1.0 + 1e-9:
+            if not cand_uids:
+                samples_checked = len(segs) * 2
+            else:
+                for seg_i, seg in enumerate(segs):
                     if cancel_check and cancel_check():
                         raise RuntimeError("Simulation cancelled by user.")
-                    t_clamped = min(1.0, t_pos)
-                    off = p_start + seg_vec * t_clamped
-                    samples_checked += 1
-                    is_final_seated = (seg_i == len(segs) - 1) and (t_clamped >= 1.0 - 1e-6)
+                    p_start = np.array(seg.start_offset, dtype=np.float64)
+                    p_end = np.array(seg.end_offset, dtype=np.float64)
+                    seg_vec = p_end - p_start
+                    seg_len = float(np.linalg.norm(seg_vec))
+                    seg_dir = (-seg_vec / seg_len) if seg_len > 1e-8 else rdir
+                    # Adaptive step: at most half the thinness of moving/obstacle near contact, capped at 50mm
+                    min_cand_thick = min([ud["min_thick"], *(unit_data[c]["min_thick"] for c in cand_uids)], default=ud["min_thick"])
+                    fine_step = max(0.5, 0.45 * min_cand_thick)
 
-                    # Mid-phase unsigned distance + exact triangle check on near-misses
-                    step_clr = 999.0
-                    for cuid in cand_uids:
-                        cud = unit_data[cuid]
-                        intended_pair, confirmed_joint, joint_kind = _intended_joint_pair(uid, cuid, eff_settings)
-                        if cud["tree"] is not None and len(ud["pts"]) > 0:
-                            d_c = float(cud["tree"].query(ud["pts"] + off, k=1)[0].min())
-                            step_clr = min(step_clr, d_c)
-                            near_miss = d_c <= max(2.0, 2.0 * fine_step)
-                        else:
-                            near_miss = True
-                        hit_now = near_miss and _triangles_intersect(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=off)
-                        if not hit_now and near_miss and not is_final_seated:
-                            hit_now = _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off, seg_dir)
-                        if not hit_now and near_miss and len(ud["pts"]) > 0:
-                            pt_c = 0.5 * (ud["bounds"][0] + ud["bounds"][1]) + off
-                            hit_now = _is_point_inside_mesh(pt_c, cud["mesh"], cud["tris"], cud["bounds"])
-                        if hit_now:
-                            step_clr = 0.0
-                            lpen = _local_interference_depth(ud["pts"], off, cud["mesh"], cud["tree"], seg_dir)
-                            if intended_pair:
-                                intended_joint_hit = True
-                                intended_joint_pen = max(intended_joint_pen, lpen)
-                                intended_joint_confirmed = intended_joint_confirmed or confirmed_joint
-                                intended_joint_kind = joint_kind or intended_joint_kind
-                                continue
-                            if cuid not in hit_uids:
-                                hit_uids.append(cuid)
-                            max_local_pen = max(max_local_pen, lpen)
-                            if not is_final_seated and not (0.0 < lpen <= fit_tol):
-                                # Bisection refinement (< 0.02mm resolution) along seg_dir to clear obstacle
-                                hi = max(fit_tol, seg_len * 0.25)
-                                for _ in range(12):
-                                    if (
-                                        not _triangles_intersect(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=off + seg_dir * hi)
-                                        and not _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off + seg_dir * hi, seg_dir)
-                                    ):
-                                        break
-                                    hi *= 2.0
-                                lo = 0.0
-                                for _ in range(14):
-                                    mid = 0.5 * (lo + hi)
-                                    if (
-                                        _triangles_intersect(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=off + seg_dir * mid)
-                                        or _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off + seg_dir * mid, seg_dir)
-                                    ):
-                                        lo = mid
-                                    else:
-                                        hi = mid
-                                    if hi - lo <= 0.02:
-                                        break
-                                max_retract = max(max_retract, hi)
+                    t_pos = 0.0
+                    while t_pos <= 1.0 + 1e-9:
+                        if cancel_check and cancel_check():
+                            raise RuntimeError("Simulation cancelled by user.")
+                        t_clamped = min(1.0, t_pos)
+                        off = p_start + seg_vec * t_clamped
+                        samples_checked += 1
+                        is_final_seated = (seg_i == len(segs) - 1) and (t_clamped >= 1.0 - 1e-6)
 
-                    min_clr = min(min_clr, step_clr)
-                    if t_clamped >= 1.0:
-                        break
-                    # Step size adapts to measured clearance so thin plates cannot be tunneled
-                    ds = fine_step if step_clr <= max(4.0, 2.0 * fine_step) else min(25.0, max(fine_step, 0.5 * step_clr))
-                    next_t = t_pos + ds / max(1e-6, seg_len)
-                    t_pos = 1.0 if (t_pos < 1.0 and next_t > 1.0) else next_t
+                        # Mid-phase unsigned distance + exact triangle check on near-misses
+                        step_clr = 999.0
+                        for cuid in cand_uids:
+                            cud = unit_data[cuid]
+                            intended_pair, confirmed_joint, joint_kind = intended_map[cuid]
+                            if cud["tree"] is not None and len(ud["pts"]) > 0:
+                                d_c = float(cud["tree"].query(ud["pts"] + off, k=1)[0].min())
+                                step_clr = min(step_clr, d_c)
+                                near_miss = d_c <= max(2.0, 2.0 * fine_step)
+                            else:
+                                near_miss = True
+                            hit_now = near_miss and _triangles_intersect(
+                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=off,
+                                tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
+                            )
+                            if not hit_now and near_miss and not is_final_seated:
+                                hit_now = _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off, seg_dir)
+                            if not hit_now and near_miss and len(ud["pts"]) > 0:
+                                pt_c = 0.5 * (ud["bounds"][0] + ud["bounds"][1]) + off
+                                hit_now = _is_point_inside_mesh(pt_c, cud["mesh"], cud["tris"], cud["bounds"])
+                            if hit_now:
+                                step_clr = 0.0
+                                lpen = _local_interference_depth(ud["pts"], off, cud["mesh"], cud["tree"], seg_dir)
+                                if intended_pair:
+                                    intended_joint_hit = True
+                                    intended_joint_pen = max(intended_joint_pen, lpen)
+                                    intended_joint_confirmed = intended_joint_confirmed or confirmed_joint
+                                    intended_joint_kind = joint_kind or intended_joint_kind
+                                    continue
+                                if cuid not in hit_uids:
+                                    hit_uids.append(cuid)
+                                max_local_pen = max(max_local_pen, lpen)
+                                if not is_final_seated and not (0.0 < lpen <= fit_tol):
+                                    # Bisection refinement (< 0.02mm resolution) along seg_dir to clear obstacle
+                                    hi = max(fit_tol, seg_len * 0.25)
+                                    for _ in range(12):
+                                        if (
+                                            not _triangles_intersect(
+                                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=off + seg_dir * hi,
+                                                tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
+                                            )
+                                            and not _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off + seg_dir * hi, seg_dir)
+                                        ):
+                                            break
+                                        hi *= 2.0
+                                    lo = 0.0
+                                    for _ in range(14):
+                                        mid = 0.5 * (lo + hi)
+                                        if (
+                                            _triangles_intersect(
+                                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=off + seg_dir * mid,
+                                                tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
+                                            )
+                                            or _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off + seg_dir * mid, seg_dir)
+                                        ):
+                                            lo = mid
+                                        else:
+                                            hi = mid
+                                        if hi - lo <= 0.02:
+                                            break
+                                    max_retract = max(max_retract, hi)
+
+                        min_clr = min(min_clr, step_clr)
+                        if t_clamped >= 1.0:
+                            break
+                        # Conservative Lipschitz step skipping in empty space
+                        ds = fine_step if step_clr <= max(4.0, 2.0 * fine_step) else min(50.0, max(fine_step, 0.7 * (step_clr - fine_step)))
+                        next_t = t_pos + ds / max(1e-6, seg_len)
+                        t_pos = 1.0 if (t_pos < 1.0 and next_t > 1.0) else next_t
 
             # Single tolerance policy verdict
             if max_retract > fit_tol or max_local_pen > fit_tol:

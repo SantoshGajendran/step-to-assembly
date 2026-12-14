@@ -1,11 +1,18 @@
 import React from 'react';
-import { ChevronDown, ChevronRight, Clapperboard, Sparkles } from 'lucide-react';
+import { Clapperboard, SlidersHorizontal, Sparkles } from 'lucide-react';
 import type {
   CategoryProfileChoice,
   SequenceStrategyChoice,
   StrategyScore,
 } from '../../types';
 import { HardwareClusterCard } from './HardwareClusterCard';
+import {
+  SEQUENCE_STRATEGIES,
+  CATEGORY_PROFILES,
+  FASTENER_ORDER_OPTIONS,
+  LINE_AXIS_OPTIONS,
+  AUTO_GRANULARITY_OPTIONS,
+} from '../../constants/strategies';
 
 export type AutoRecordGranularity = 'units' | 'leaves';
 
@@ -17,7 +24,6 @@ export const StrategyConfigBar: React.FC<{
   remainingLeafCount: number;
   isAutoRunning: boolean;
   recordedStepsCount: number;
-  validating: boolean;
   autoGranularity: AutoRecordGranularity;
   onChangeAutoGranularity: (g: AutoRecordGranularity) => void;
   strategy: SequenceStrategyChoice;
@@ -38,7 +44,6 @@ export const StrategyConfigBar: React.FC<{
   onStopUseBestAutoRecord?: () => void;
   onGroupFastener: (partNo: string) => void;
   onWatchPlayback: () => void;
-  onValidateSequence?: () => void;
 }> = ({
   advancedMode,
   showAutoSetup,
@@ -47,7 +52,6 @@ export const StrategyConfigBar: React.FC<{
   remainingLeafCount,
   isAutoRunning,
   recordedStepsCount,
-  validating,
   autoGranularity,
   onChangeAutoGranularity,
   strategy,
@@ -68,19 +72,9 @@ export const StrategyConfigBar: React.FC<{
   onStopUseBestAutoRecord,
   onGroupFastener,
   onWatchPlayback,
-  onValidateSequence,
 }) => (
-  <div className="rounded bg-white border border-slate-200">
-    <button
-      type="button"
-      onClick={onToggleAutoSetup}
-      className="w-full px-2 py-1.5 flex items-center justify-between text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
-      aria-expanded={showAutoSetup}
-    >
-      <span>{advancedMode ? 'Auto-record setup' : 'Advanced Solver Options'}</span>
-      {showAutoSetup ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-    </button>
-    <div className="px-1.5 pb-1.5 flex items-center gap-1">
+  <div className="rounded-lg bg-white border border-slate-200 p-1.5 space-y-1.5">
+    <div className="flex items-center gap-1">
       <button
         type="button"
         data-testid="auto-record-btn"
@@ -88,22 +82,64 @@ export const StrategyConfigBar: React.FC<{
           onAutoRecord(sequencedCount > 0 && remainingLeafCount > 0 ? 'remaining' : 'full', autoGranularity)
         }
         disabled={isAutoRunning}
-        className="flex-1 py-1.5 rounded bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[11px] font-semibold flex items-center justify-center gap-1 disabled:opacity-50"
+        className="flex-1 py-1.5 px-2 rounded-md bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[11px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
       >
         <Sparkles size={12} />
-        {sequencedCount > 0 && remainingLeafCount > 0 ? 'Auto Remaining' : 'Auto-Record'}
+        {isAutoRunning
+          ? 'Solving…'
+          : sequencedCount > 0 && remainingLeafCount > 0
+          ? 'Auto Remaining'
+          : 'Auto-Record'}
       </button>
+      {isAutoRunning && onStopUseBestAutoRecord ? (
+        <button
+          type="button"
+          onClick={onStopUseBestAutoRecord}
+          className="px-2 py-1.5 rounded-md border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-semibold shrink-0"
+          title="Stop candidate search early and apply best evaluated strategy so far"
+        >
+          Stop &amp; Best
+        </button>
+      ) : (
+        recordedStepsCount > 0 && (
+          <button
+            type="button"
+            onClick={onWatchPlayback}
+            className="px-2 py-1.5 rounded-md border border-emerald-600/40 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-semibold flex items-center gap-1 shrink-0"
+            title="Watch animated assembly playback"
+          >
+            <Clapperboard size={12} />
+            Play
+          </button>
+        )
+      )}
       {onOpenBomRoles && (
         <button
           type="button"
           onClick={onOpenBomRoles}
-          className="px-2 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700"
+          className="px-2 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 shrink-0"
+          title="Edit part roles and BOM metadata"
         >
-          Roles / BOM
+          Roles
         </button>
       )}
+      <button
+        type="button"
+        onClick={onToggleAutoSetup}
+        aria-expanded={showAutoSetup}
+        aria-label="Solver options"
+        title="Solver strategy & options"
+        className={`p-1.5 rounded-md border transition-colors shrink-0 ${
+          showAutoSetup
+            ? 'border-[#3F7CCB] bg-blue-50 text-[#0B2A4A]'
+            : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-600'
+        }`}
+      >
+        <SlidersHorizontal size={13} />
+      </button>
     </div>
-    {(showAutoSetup || advancedMode) && (
+    <HardwareClusterCard clusters={fastenerSuggestions} onGroupFastener={onGroupFastener} />
+    {showAutoSetup && (
       <div className="px-1.5 pb-1.5 space-y-1.5 border-t border-slate-100 pt-1.5">
         <div className="grid grid-cols-2 gap-1">
           {onChangeStrategy && (
@@ -113,19 +149,14 @@ export const StrategyConfigBar: React.FC<{
               aria-label="Build strategy"
               className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-[#0B2A4A]"
             >
-              <option value="auto">Strategy: Auto (Best)</option>
-              <option value="outside_in">Strategy: Reverse Disassembly</option>
-              <option value="bottom_up">Strategy: Bottom-Up</option>
-              <option value="exposure_peel">Strategy: Exposure Peel</option>
-              <option value="line_sweep">Strategy: Line Sweep</option>
+              {SEQUENCE_STRATEGIES.filter((s) => !s.isAdvanced).map((s) => (
+                <option key={s.value} value={s.value}>{s.label}</option>
+              ))}
               {advancedMode && (
                 <optgroup label="Advanced">
-                  <option value="inside_out">Strategy: Inside-Out</option>
-                  <option value="subassembly_first">Strategy: Sub-assembly</option>
-                  <option value="axial_stack">Strategy: Axial Stack</option>
-                  <option value="beam">Strategy: Beam Search</option>
-                  <option value="mounting_tree_dfs">Strategy: Mounting Tree (DFS)</option>
-                  <option value="mounting_tree_bfs">Strategy: Mounting Tree (BFS)</option>
+                  {SEQUENCE_STRATEGIES.filter((s) => s.isAdvanced).map((s) => (
+                    <option key={s.value} value={s.value}>{s.label}</option>
+                  ))}
                 </optgroup>
               )}
             </select>
@@ -143,10 +174,9 @@ export const StrategyConfigBar: React.FC<{
               aria-label="Model profile"
               className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-700 disabled:opacity-50"
             >
-              <option value="generic">Profile: Generic CAD</option>
-              <option value="enclosure">Profile: Cabinet / Enclosure</option>
-              <option value="mechanical_frame">Profile: Mechanical Frame</option>
-              <option value="electrical_panel">Profile: Electrical Panel</option>
+              {CATEGORY_PROFILES.map((p) => (
+                <option key={p.value} value={p.value}>{p.label}</option>
+              ))}
             </select>
           )}
         </div>
@@ -164,13 +194,9 @@ export const StrategyConfigBar: React.FC<{
                   aria-label="Line sweep axis"
                   className="px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-[#0B2A4A]"
                 >
-                  <option value="">Auto</option>
-                  <option value="+X">+X</option>
-                  <option value="-X">-X</option>
-                  <option value="+Y">+Y</option>
-                  <option value="-Y">-Y</option>
-                  <option value="+Z">+Z</option>
-                  <option value="-Z">-Z</option>
+                  {LINE_AXIS_OPTIONS.map((o) => (
+                    <option key={o.value ?? 'auto'} value={o.value ?? ''}>{o.label}</option>
+                  ))}
                 </select>
               </label>
             )}
@@ -203,8 +229,9 @@ export const StrategyConfigBar: React.FC<{
             aria-label="Auto-record granularity"
             className="flex-1 min-w-0 px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-700"
           >
-            <option value="units">Sub-asms + loose parts</option>
-            <option value="leaves">Individual parts</option>
+            {AUTO_GRANULARITY_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
           </select>
           {onChangeFastenerOrder && (
             <select
@@ -214,19 +241,10 @@ export const StrategyConfigBar: React.FC<{
               className="px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-700"
               title="Fastener scheduling preference"
             >
-              <option value="after_host">Fasteners: After Host</option>
-              <option value="batch_end">Fasteners: Batch End</option>
+              {FASTENER_ORDER_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
             </select>
-          )}
-          {isAutoRunning && onStopUseBestAutoRecord && (
-            <button
-              type="button"
-              onClick={onStopUseBestAutoRecord}
-              className="px-1.5 py-1 rounded border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-semibold shrink-0"
-              title="Stop candidate search early and apply best evaluated strategy so far"
-            >
-              Stop &amp; Use Best
-            </button>
           )}
         </div>
         {advancedMode && strategyScores.length > 0 && (
@@ -261,28 +279,6 @@ export const StrategyConfigBar: React.FC<{
                 </button>
               );
             })}
-          </div>
-        )}
-        <HardwareClusterCard clusters={fastenerSuggestions} onGroupFastener={onGroupFastener} />
-        {recordedStepsCount > 0 && (
-          <div className="flex items-center gap-1">
-            <button
-              onClick={onWatchPlayback}
-              className="flex-1 py-1 rounded border border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-semibold flex items-center justify-center gap-1"
-            >
-              <Clapperboard size={12} />
-              Watch playback
-            </button>
-            {onValidateSequence && (
-              <button
-                onClick={onValidateSequence}
-                disabled={validating}
-                className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] text-[11px] font-semibold disabled:opacity-45"
-                title="Validate support & clearance without changing order"
-              >
-                Validate
-              </button>
-            )}
           </div>
         )}
       </div>

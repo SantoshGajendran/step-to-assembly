@@ -94,7 +94,10 @@ def _shape_volume_and_bbox(shape: TopoDS_Shape) -> tuple[float, Optional[tuple[n
     if shape.IsNull():
         return 0.0, None
     props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, props, False)
+    try:
+        BRepGProp.VolumeProperties_s(shape, props, 0.01, False, True)
+    except Exception:
+        BRepGProp.VolumeProperties_s(shape, props, False)
     vol = max(0.0, float(props.Mass()))
     box = Bnd_Box()
     BRepBndLib.Add_s(shape, box, True)
@@ -181,7 +184,12 @@ def parse_step_file(
     reader = STEPCAFControl_Reader()
     reader.SetColorMode(True)
     reader.SetNameMode(True)
-    reader.SetLayerMode(True)
+    reader.SetLayerMode(False)
+    reader.SetGDTMode(False)
+    reader.SetViewMode(False)
+    reader.SetPropsMode(False)
+    reader.SetSHUOMode(False)
+    reader.SetMatMode(False)
 
     status = reader.ReadFile(str(step_path))
     if status != IFSelect_RetDone:

@@ -471,10 +471,27 @@ def _classify_category_phases(
     tiers: list[int],
     profile: str,
     role_overrides: Optional[dict[str, str]] = None,
+    patterns: Optional[dict[str, list[dict]]] = None,
 ) -> list[int]:
     """Soft phase classification (0..5) tuned by selected assembly category profile; `role_overrides` win."""
     phases = list(tiers)
     if profile and profile != "generic":
+        weld_units = {
+            uidx
+            for w in (patterns or {}).get("weldment", [])
+            for uidx in w.get("unit_indices", [])
+        }
+        drivetrain_units = {
+            idx
+            for bs in (patterns or {}).get("bearing_shaft", [])
+            for idx in (bs.get("bearing_idx"), bs.get("shaft_idx"))
+            if idx is not None
+        }
+        door_hinge_doors = {
+            dh.get("door_idx")
+            for dh in (patterns or {}).get("door_hinge", [])
+            if dh.get("door_idx") is not None
+        }
         for i, u in enumerate(units):
             name = f"{u.part_no} {u.step_name}".lower()
             if profile == "electrical_panel":
@@ -486,18 +503,18 @@ def _classify_category_phases(
                     phases[i] = 2
                 elif any(k in name for k in ("term", "conn", "harness", "wire", "cable", "busbar", "plug")):
                     phases[i] = 3
-                elif any(k in name for k in ("door", "cover", "lid", "panel", "bezel")):
+                elif i in door_hinge_doors or any(k in name for k in ("door", "cover", "lid", "panel", "bezel")):
                     phases[i] = 5
             elif profile == "mechanical_frame":
-                if tiers[i] == TIER_BASE or any(k in name for k in ("base", "weldment", "frame_bottom")):
-                    phases[i] = 0
+                if tiers[i] == TIER_BASE or i in weld_units or any(k in name for k in ("base", "weldment", "frame_bottom")):
+                    phases[i] = 0 if tiers[i] == TIER_BASE else 1
                 elif tiers[i] == TIER_UPRIGHT or any(k in name for k in ("upright", "post", "column", "beam")):
                     phases[i] = 1
                 elif tiers[i] == TIER_DECK or any(k in name for k in ("shelf", "deck", "plate", "bracket")):
                     phases[i] = 2
-                elif any(k in name for k in ("shaft", "bearing", "gear", "motor", "pulley", "spindle")):
+                elif i in drivetrain_units or any(k in name for k in ("shaft", "bearing", "gear", "motor", "pulley", "spindle")):
                     phases[i] = 3
-                elif tiers[i] in (TIER_PANEL, TIER_DOOR) or any(k in name for k in ("guard", "cover", "door")):
+                elif i in door_hinge_doors or tiers[i] in (TIER_PANEL, TIER_DOOR) or any(k in name for k in ("guard", "cover", "door")):
                     phases[i] = 4
             elif profile == "enclosure":
                 if tiers[i] == TIER_BASE:
@@ -508,7 +525,7 @@ def _classify_category_phases(
                     phases[i] = 2 if tiers[i] == TIER_DECK else 3
                 elif tiers[i] == TIER_PANEL:
                     phases[i] = 4
-                elif tiers[i] == TIER_DOOR:
+                elif i in door_hinge_doors or tiers[i] == TIER_DOOR:
                     phases[i] = 5
     if role_overrides:
         role_to_phase = {"base": 0, "upright": 1, "deck": 2, "inner": 3, "panel": 4, "door": 5}
@@ -521,4 +538,439 @@ def _classify_category_phases(
             if ov in role_to_phase:
                 phases[i] = role_to_phase[ov]
     return phases
+
+
+def _symmetry_or_long_axis(
+    unit: AssemblyNode,
+    g: _UnitGeom,
+    pts: np.ndarray,
+    pax: Optional[np.ndarray],
+) -> tuple[Optional[np.ndarray], bool]:
+    """Return `(unit_axis, is_elongated)` for shaft-like or ring/disc-like parts."""
+    if pax is not None and float(np.linalg.norm(pax)) > 1e-6:
+        return pax / float(np.linalg.norm(pax)), True
+    d0, d1, d2 = g.dims_sorted
+    if d2 >= 2.2 * max(1e-3, d1):
+        bmin, bmax = _unit_bbox(unit)
+        span = np.maximum(1e-3, bmax - bmin)
+        ax = np.zeros(3, dtype=np.float64)
+        ax[int(np.argmax(span))] = 1.0
+        return ax, True
+    if d0 < 0.75 * max(1e-3, d1) and d2 <= 1.35 * max(1e-3, d1):
+        if pts is not None and len(pts) >= 6:
+            centered = pts - pts.mean(axis=0)
+            cov = centered.T @ centered
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            order = np.argsort(eigvals)
+            ax = eigvecs[:, order[0]]
+            norm = float(np.linalg.norm(ax))
+            if norm > 1e-6:
+                return ax / norm, False
+        bmin, bmax = _unit_bbox(unit)
+        span = np.maximum(1e-3, bmax - bmin)
+        ax = np.zeros(3, dtype=np.float64)
+        ax[int(np.argmin(span))] = 1.0
+        return ax, False
+    return None, False
+
+
+def _compute_star_torque_order(positions: np.ndarray, axis: np.ndarray) -> list[int]:
+    """Order circular pattern indices in an alternating cross/star tightening sequence."""
+    n = len(positions)
+    if n <= 2:
+        return list(range(n))
+    ax_norm = float(np.linalg.norm(axis))
+    ax = (axis / ax_norm) if ax_norm > 1e-8 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    u1, u2, _ = _orthonormal_basis(ax)
+    centroid = positions.mean(axis=0)
+    rel = positions - centroid
+    angles = np.arctan2(rel @ u2, rel @ u1)
+    ring = [int(i) for i in np.argsort(angles)]
+    ordered: list[int] = []
+    used: set[int] = set()
+    half = n // 2
+    for offset in range(half + (n % 2)):
+        first = ring[offset]
+        if first not in used:
+            ordered.append(first)
+            used.add(first)
+        opp_idx = (offset + half) % n
+        opp = ring[opp_idx]
+        if opp not in used:
+            ordered.append(opp)
+            used.add(opp)
+    for idx in ring:
+        if idx not in used:
+            ordered.append(idx)
+    return ordered
+
+
+def _detect_assembly_patterns(
+    units: list[AssemblyNode],
+    ctx,
+    joints: Optional[list[JointSpec]] = None,
+    tiers: Optional[list[int]] = None,
+    anchor_idx: int = 0,
+) -> dict[str, list[dict]]:
+    """
+    Detect real-world assembly patterns purely from geometry, contact graph, and joints:
+      - `bolt_circle`: 3+ fasteners arranged circularly on a shared host -> star torque sequence
+      - `bearing_shaft`: coaxial ring/bearing + shaft (+ optional housing) -> collision-verified sequence
+      - `door_hinge`: panel/door + 2+ small hardware joints along one shared edge
+      - `weldment`: contiguous structural sub-clusters with zero fastener joints
+    """
+    empty: dict[str, list[dict]] = {
+        "bearing_shaft": [],
+        "bolt_circle": [],
+        "door_hinge": [],
+        "weldment": [],
+    }
+    n = len(units)
+    if n < 2 or ctx is None or len(ctx) < 11:
+        return empty
+
+    (
+        mesh_cache,
+        intersector_cache,
+        boxes,
+        centers,
+        geom,
+        adj,
+        enclosed_by,
+        encloses,
+        pts_list,
+        unit_leaf_records,
+        principal_axes,
+    ) = ctx
+    if tiers is None:
+        tiers, _ = _classify_all_units(geom, adj, encloses, enclosed_by, geom.skin_tol, anchor_idx, units=units)
+
+    fasteners, hosts_of = _identify_fastener_hosts(units, geom, adj)
+    id_to_idx = {u.id: i for i, u in enumerate(units)}
+    joint_by_fastener: dict[int, JointSpec] = {}
+    jointed_units: set[int] = set()
+    for j in joints or []:
+        f_idx = id_to_idx.get(j.fastener_unit_id)
+        h_idx = id_to_idx.get(j.host_unit_id)
+        if f_idx is not None:
+            joint_by_fastener.setdefault(f_idx, j)
+            jointed_units.add(f_idx)
+        if h_idx is not None:
+            jointed_units.add(h_idx)
+        for mid in j.mate_unit_ids or []:
+            m_idx = id_to_idx.get(mid)
+            if m_idx is not None:
+                jointed_units.add(m_idx)
+
+    patterns: dict[str, list[dict]] = {
+        "bearing_shaft": [],
+        "bolt_circle": [],
+        "door_hinge": [],
+        "weldment": [],
+    }
+
+    # 1. Bolt circles (3+ coplanar circular fasteners sharing a host)
+    bolt_buckets: dict[tuple, list[int]] = {}
+    for f_idx in sorted(fasteners):
+        j = joint_by_fastener.get(f_idx)
+        if j is not None and j.kind not in ("bolt", "heuristic", "press"):
+            continue
+        h_idx = id_to_idx.get(j.host_unit_id) if j is not None else None
+        if h_idx is None:
+            cand_hosts = [h for h in hosts_of.get(f_idx, set()) if h not in fasteners]
+            if not cand_hosts:
+                continue
+            h_idx = max(cand_hosts, key=lambda h: (geom.units[h].volume, -h))
+        vol_q = round(float(geom.units[f_idx].volume), 1)
+        pno = (units[f_idx].part_no or "").strip().lower()
+        bolt_buckets.setdefault((h_idx, pno, vol_q), []).append(f_idx)
+
+    bolt_circle_bolts: set[int] = set()
+    for (h_idx, _pno, _vol_q), b_indices in sorted(bolt_buckets.items()):
+        if len(b_indices) < 3:
+            continue
+        pts = np.asarray([centers[i] for i in b_indices], dtype=np.float64)
+        tdirs = []
+        j_ids: list[str] = []
+        for bi in b_indices:
+            jb = joint_by_fastener.get(bi)
+            if jb is not None:
+                j_ids.append(jb.joint_id)
+                if jb.tool_access_dir:
+                    tdirs.append(np.asarray(jb.tool_access_dir, dtype=np.float64))
+        if tdirs:
+            ax = np.mean(tdirs, axis=0)
+        else:
+            ax = pts.mean(axis=0) - centers[h_idx]
+        ax_n = float(np.linalg.norm(ax))
+        ax = (ax / ax_n) if ax_n > 1e-6 else geom.up_vec.copy()
+
+        # Project onto plane normal to tool axis and test circularity
+        u1, u2, n_ax = _orthonormal_basis(ax)
+        rel = pts - pts.mean(axis=0)
+        xy = np.column_stack([rel @ u1, rel @ u2])
+        radii = np.linalg.norm(xy, axis=1)
+        mean_r = float(np.mean(radii))
+        axial_spread = float(np.std(rel @ n_ax))
+        if mean_r > max(1.0, geom.skin_tol) and (float(np.std(radii)) / mean_r) <= 0.22 and axial_spread <= max(2.5 * geom.skin_tol, 0.20 * mean_r):
+            order_local = _compute_star_torque_order(pts, n_ax)
+            ordered_indices = [b_indices[k] for k in order_local]
+            bolt_circle_bolts.update(b_indices)
+            patterns["bolt_circle"].append({
+                "host_idx": h_idx,
+                "host_id": units[h_idx].id,
+                "bolt_indices": b_indices,
+                "bolt_ids": [units[i].id for i in b_indices],
+                "torque_order_indices": ordered_indices,
+                "torque_order_ids": [units[i].id for i in ordered_indices],
+                "pattern": "star",
+                "torque_steps": 2,
+                "axis": [round(float(v), 4) for v in n_ax],
+                "joint_ids": j_ids,
+            })
+
+    # 2. Bearing + Shaft coaxial pairs (collision-verified order)
+    axes_info = [
+        _symmetry_or_long_axis(units[i], geom.units[i], pts_list[i], principal_axes[i])
+        for i in range(n)
+    ]
+    seen_bs_pairs: set[tuple[int, int]] = set()
+    for s_idx in range(n):
+        if s_idx in fasteners or tiers[s_idx] == TIER_BASE:
+            continue
+        s_ax, s_elong = axes_info[s_idx]
+        if not s_elong or s_ax is None:
+            continue
+        gs = geom.units[s_idx]
+        # Shafts are elongated with roughly compact/round cross-section (never thin flat plates)
+        if gs.dims_sorted[1] > 1.8 * max(1e-3, gs.dims_sorted[0]):
+            continue
+        for b_idx in adj.get(s_idx, []):
+            if b_idx == s_idx or b_idx in fasteners:
+                continue
+            gb = geom.units[b_idx]
+            b_ax, b_elong = axes_info[b_idx]
+            if b_ax is None or abs(float(np.dot(b_ax, s_ax))) < 0.88:
+                continue
+            # Compare axial span vs shaft axial span (bearings/collars are shorter along the shaft axis)
+            b_corners = _bbox_corners(*boxes[b_idx])
+            s_corners = _bbox_corners(*boxes[s_idx])
+            b_ax_span = float((b_corners @ s_ax).max() - (b_corners @ s_ax).min())
+            s_ax_span = float((s_corners @ s_ax).max() - (s_corners @ s_ax).min())
+            if b_ax_span >= 0.75 * max(1e-3, s_ax_span):
+                continue
+            diff_c = centers[b_idx] - centers[s_idx]
+            along_s = float(np.dot(diff_c, s_ax))
+            perp_dist = float(np.linalg.norm(diff_c - along_s * s_ax))
+            b_rad_est = 0.5 * max(gb.dims_sorted[1], 1e-3)
+            name_b = f"{units[b_idx].part_no} {units[b_idx].step_name}".lower()
+            ring_hint = any(tok in name_b for tok in ("bearing", "bushing", "collar", "seal", "sleeve", "gear", "pulley", "spacer"))
+            is_ring_geom = (not b_elong) and gb.dims_sorted[2] <= 1.35 * max(1e-3, gb.dims_sorted[1])
+            if not (ring_hint or is_ring_geom):
+                continue
+            if perp_dist > max(2.5 * geom.skin_tol, 0.35 * b_rad_est):
+                continue
+            pair_key = (b_idx, s_idx)
+            if pair_key in seen_bs_pairs:
+                continue
+            seen_bs_pairs.add(pair_key)
+
+            # Find optional housing enclosing/contacting bearing
+            housing_cands = [
+                nb for nb in (set(adj.get(b_idx, [])) | set(adj.get(s_idx, [])))
+                if nb not in {b_idx, s_idx} and nb not in fasteners and geom.units[nb].volume > gb.volume * 1.4
+            ]
+            h_idx = max(housing_cands, key=lambda h: (1 if h == anchor_idx else 0, geom.units[h].volume)) if housing_cands else None
+
+            # Test collision along ±shaft axis to verify whether bearing-first or shaft-first is less blocked
+            obs_base = {h_idx} if (h_idx is not None and h_idx == anchor_idx) else set()
+            b_blk_after_s = min(
+                len(_find_blocking_obstacles_for_dir(
+                    b_idx, d, obs_base | {s_idx}, pts_list, unit_leaf_records, boxes,
+                    geom.model_diag, geom.skin_tol, mesh_cache, intersector_cache, stop_after=2,
+                ))
+                for d in (s_ax, -s_ax)
+            )
+            s_blk_after_b = min(
+                len(_find_blocking_obstacles_for_dir(
+                    s_idx, d, obs_base | {b_idx}, pts_list, unit_leaf_records, boxes,
+                    geom.model_diag, geom.skin_tol, mesh_cache, intersector_cache, stop_after=2,
+                ))
+                for d in (s_ax, -s_ax)
+            )
+            if b_blk_after_s < s_blk_after_b:
+                seq = "shaft_first"
+            elif s_blk_after_b < b_blk_after_s:
+                seq = "bearing_first"
+            else:
+                seq = "bearing_before_housing" if (h_idx is not None and h_idx != anchor_idx) else "coaxial_pair"
+
+            patterns["bearing_shaft"].append({
+                "bearing_idx": b_idx,
+                "bearing_id": units[b_idx].id,
+                "shaft_idx": s_idx,
+                "shaft_id": units[s_idx].id,
+                "housing_idx": h_idx,
+                "housing_id": (units[h_idx].id if h_idx is not None else None),
+                "sequence": seq,
+                "axis": [round(float(v), 4) for v in s_ax],
+            })
+
+    # 3. Door + Hinge clusters (door/panel + 2+ small edge-aligned hardware parts bridging to a frame)
+    for d_idx in range(n):
+        if d_idx in fasteners:
+            continue
+        gd = geom.units[d_idx]
+        is_door_plate = tiers[d_idx] in (TIER_DOOR, TIER_PANEL) or gd.dims_sorted[0] < 0.12 * max(1e-3, gd.dims_sorted[1])
+        if not is_door_plate:
+            continue
+        hinge_by_frame: dict[int, list[int]] = {}
+        for h_idx in adj.get(d_idx, []):
+            if h_idx == d_idx or h_idx in bolt_circle_bolts:
+                continue
+            gh = geom.units[h_idx]
+            if gh.volume >= 0.08 * max(1e-6, gd.volume):
+                continue
+            frame_cands = [
+                nb for nb in adj.get(h_idx, [])
+                if nb not in {d_idx, h_idx}
+                and (nb not in fasteners or tiers[nb] in (TIER_BASE, TIER_UPRIGHT))
+                and geom.units[nb].volume > gh.volume * 2.0
+            ]
+            for f_idx in frame_cands:
+                hinge_by_frame.setdefault(f_idx, []).append(h_idx)
+
+        for f_idx, h_list in sorted(hinge_by_frame.items()):
+            uniq_h = sorted(set(h_list))
+            if len(uniq_h) < 2:
+                continue
+            h_centers = np.asarray([centers[h] for h in uniq_h], dtype=np.float64)
+            spread = h_centers.max(axis=0) - h_centers.min(axis=0)
+            s_sorted = np.sort(spread)
+            # Hinges lie along one edge (one dominant span axis, tight along the other two)
+            name_hits = any("hinge" in f"{units[h].part_no} {units[h].step_name}".lower() for h in uniq_h)
+            if name_hits or (s_sorted[2] > max(5.0, 2.0 * geom.skin_tol) and s_sorted[1] <= 0.25 * s_sorted[2] + 2.0 * geom.skin_tol):
+                patterns["door_hinge"].append({
+                    "door_idx": d_idx,
+                    "door_id": units[d_idx].id,
+                    "frame_idx": f_idx,
+                    "frame_id": units[f_idx].id,
+                    "hinge_indices": uniq_h,
+                    "hinge_ids": [units[h].id for h in uniq_h],
+                    "sequence": "hinge_before_door",
+                })
+                break
+
+    # 4. Weldments (contiguous structural components with zero fastener joints)
+    structural_pool = {
+        i for i in range(n)
+        if i not in fasteners and i not in jointed_units and tiers[i] in (TIER_BASE, TIER_UPRIGHT, TIER_DECK)
+    }
+    visited_w: set[int] = set()
+    for start_w in sorted(structural_pool):
+        if start_w in visited_w:
+            continue
+        comp: list[int] = []
+        queue = deque([start_w])
+        visited_w.add(start_w)
+        while queue:
+            cur = queue.popleft()
+            comp.append(cur)
+            for nb in adj.get(cur, []):
+                if nb in structural_pool and nb not in visited_w:
+                    visited_w.add(nb)
+                    queue.append(nb)
+        if 2 <= len(comp) <= 12:
+            has_weld_cue = any(
+                any(k in f"{units[i].part_no} {units[i].step_name}".lower() for k in ("weld", "weldment", "frame", "chassis"))
+                for i in comp
+            )
+            # Require explicit weld/frame cue or >=3 multi-part structural frame members
+            if has_weld_cue or (len(comp) >= 3 and sum(1 for i in comp if tiers[i] in (TIER_BASE, TIER_UPRIGHT)) >= 2):
+                patterns["weldment"].append({
+                    "unit_indices": sorted(comp),
+                    "part_ids": [units[i].id for i in sorted(comp)],
+                    "station": "Welding cell",
+                    "confidence": "heuristic",
+                })
+
+    return patterns
+
+
+def _patterns_to_constraints(
+    units: list[AssemblyNode],
+    patterns: dict[str, list[dict]],
+    tiers: list[int],
+    anchor_idx: int,
+) -> list[SequenceConstraint]:
+    """Convert unambiguous collision-verified assembly patterns into SequenceConstraints."""
+    constraints: list[SequenceConstraint] = []
+    for bc in patterns.get("bolt_circle", []):
+        b_ids = bc.get("bolt_ids") or []
+        if len(b_ids) >= 3:
+            constraints.append(SequenceConstraint(kind="group", unit_or_part_nos=b_ids))
+        h_id = bc.get("host_id")
+        if h_id:
+            for bid in b_ids:
+                constraints.append(SequenceConstraint(kind="before", a_part_or_unit=h_id, b_part_or_unit=bid))
+
+    for bs in patterns.get("bearing_shaft", []):
+        seq = bs.get("sequence")
+        b_id = bs.get("bearing_id")
+        s_id = bs.get("shaft_id")
+        h_id = bs.get("housing_id")
+        h_idx = bs.get("housing_idx")
+        if seq == "bearing_first" and b_id and s_id:
+            constraints.append(SequenceConstraint(kind="before", a_part_or_unit=b_id, b_part_or_unit=s_id))
+        elif seq == "shaft_first" and b_id and s_id:
+            constraints.append(SequenceConstraint(kind="before", a_part_or_unit=s_id, b_part_or_unit=b_id))
+        elif seq == "bearing_before_housing" and b_id and h_id and h_idx is not None and h_idx != anchor_idx and tiers[h_idx] != TIER_BASE:
+            constraints.append(SequenceConstraint(kind="before", a_part_or_unit=b_id, b_part_or_unit=h_id))
+
+    for dh in patterns.get("door_hinge", []):
+        d_id = dh.get("door_id")
+        f_id = dh.get("frame_id")
+        for hid in dh.get("hinge_ids") or []:
+            if f_id:
+                constraints.append(SequenceConstraint(kind="before", a_part_or_unit=f_id, b_part_or_unit=hid))
+            if d_id:
+                constraints.append(SequenceConstraint(kind="before", a_part_or_unit=hid, b_part_or_unit=d_id))
+    return constraints
+
+
+def _infer_category_profile(
+    units: list[AssemblyNode],
+    geom: _AssemblyGeomSummary,
+    adj: dict[int, list[int]],
+    tiers: list[int],
+    patterns: Optional[dict[str, list[dict]]] = None,
+) -> Literal["generic", "enclosure", "mechanical_frame", "electrical_panel"]:
+    """Auto-classify assembly profile from geometry ratios and detected patterns when settings use 'generic'."""
+    n = len(units)
+    if n < 3:
+        return "generic"
+    pat = patterns or {}
+    panel_door_cnt = sum(1 for t in tiers if t in (TIER_PANEL, TIER_DOOR))
+    thin_plate_cnt = sum(
+        1 for g in geom.units
+        if g.dims_sorted[0] <= 0.10 * max(1e-3, g.dims_sorted[1])
+    )
+    enclosure_ratio = (panel_door_cnt + len([1 for g in geom.units if g.is_interior_recessed])) / float(n)
+    elec_tokens = sum(
+        1 for u in units
+        if any(k in f"{u.part_no} {u.step_name}".lower() for k in ("din", "psu", "plc", "breaker", "relay", "terminal", "backplate", "busbar"))
+    )
+    if elec_tokens >= max(2, n // 6):
+        return "electrical_panel"
+    has_explicit_weldment = any(
+        any(k in f"{units[i].part_no} {units[i].step_name}".lower() for k in ("weld", "weldment"))
+        for w in pat.get("weldment", [])
+        for i in w.get("unit_indices", [])
+    )
+    if len(pat.get("bearing_shaft", [])) >= 1 or (has_explicit_weldment and panel_door_cnt <= max(1, n // 6)):
+        return "mechanical_frame"
+    if panel_door_cnt >= 2 and (thin_plate_cnt / float(n)) >= 0.25 and enclosure_ratio >= 0.35:
+        return "enclosure"
+    return "generic"
+
 

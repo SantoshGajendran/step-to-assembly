@@ -36,9 +36,19 @@ from ...step_parser import PARSER_VERSION
 from ...u3d_writer import decimate_mesh_to
 from ...sequence_scorer import score_candidate
 
-from ..classifiers import _classify_all_units, _classify_category_phases, _identify_fastener_hosts, _select_base_anchor
+from ..classifiers import (
+    _classify_all_units,
+    _classify_category_phases,
+    _detect_assembly_patterns,
+    _detect_joints_from_geometry,
+    _identify_fastener_hosts,
+    _infer_category_profile,
+    _patterns_to_constraints,
+    _select_base_anchor,
+)
 from ..core import TIER_BASE, TIER_DECK, TIER_DOOR, TIER_INNER, TIER_UPRIGHT, _AssemblyGeomSummary, _collect_leaves, _compute_anchored_units, _compute_unit_exposures, _find_blocking_obstacles_for_dir, _find_collision_free_dir
 from ..dag import _apply_constraints_safe, _build_blocking_graph, _build_support_dag, _build_trap_graph
+from ..mounting_tree import extract_hierarchical_subassembly_plans
 from ..step_builder import _materialize_steps_from_order
 
 
@@ -94,6 +104,11 @@ def _solve_forward_strategy(
     step_source: Literal["auto", "manual"] = "auto",
     cancel_check: Optional[Callable[[], bool]] = None,
     custom_subassembly_groups: Optional[list] = None,
+    patterns: Optional[dict[str, list[dict]]] = None,
+    joints: Optional[list[JointSpec]] = None,
+    mounting_tree: Optional[MountingTree] = None,
+    shared_cache: Optional[dict] = None,
+    time_budget_s: Optional[float] = None,
 ) -> list[dict]:
     """Forward base-to-top greedy assembly solver parameterized by pluggable `SequenceStrategy` soft costs."""
     (
@@ -128,14 +143,58 @@ def _solve_forward_strategy(
         units=units,
         role_overrides=role_overrides,
     )
-    phases = _classify_category_phases(units, tiers, category_profile, role_overrides=role_overrides)
+    eff_joints = list(joints) if joints is not None else _detect_joints_from_geometry(units, ctx)
+    eff_patterns = (
+        patterns
+        if patterns is not None
+        else _detect_assembly_patterns(units, ctx, joints=eff_joints, tiers=tiers, anchor_idx=anchor_idx)
+    )
+    eff_profile = (
+        _infer_category_profile(units, geom, adj, tiers, eff_patterns)
+        if (not category_profile or category_profile == "generic")
+        else category_profile
+    )
+    phases = _classify_category_phases(units, tiers, eff_profile, role_overrides=role_overrides, patterns=eff_patterns)
     holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, tolerance_mm)
+    pattern_constraints = _patterns_to_constraints(units, eff_patterns, tiers, anchor_idx)
+    merged_constraints = list(sequence_constraints or [])
+    if pattern_constraints:
+        active_ids = {units[i].id for i in active}
+        fixed_ids = {units[i].id for i in fixed}
+        for pc in pattern_constraints:
+            if pc.kind == "before":
+                if (pc.a_part_or_unit in active_ids or pc.a_part_or_unit in fixed_ids) and (pc.b_part_or_unit in active_ids):
+                    merged_constraints.append(pc)
+            elif pc.kind == "group":
+                refs = set(pc.unit_or_part_nos or [])
+                if refs and refs.issubset(active_ids):
+                    merged_constraints.append(pc)
     grouped_units, _constraint_warns = _apply_constraints_safe(
-        units, holders, holds, sequence_constraints or []
+        units, holders, holds, merged_constraints
     )
     fasteners, fastener_hosts = _identify_fastener_hosts(units, geom, adj)
 
     sub_group_by_u: dict[int, Optional[str]] = {}
+    station_overrides: dict[int, str] = {}
+    if mounting_tree is not None:
+        if shared_cache is not None and "mt_plans" in shared_cache:
+            mt_plans, station_overrides = shared_cache["mt_plans"]
+        else:
+            mt_plans, station_overrides = extract_hierarchical_subassembly_plans(
+                units,
+                ctx,
+                mounting_tree,
+                tiers,
+                joints=eff_joints,
+                patterns=eff_patterns,
+                tolerance_mm=tolerance_mm,
+            )
+            if shared_cache is not None:
+                shared_cache["mt_plans"] = (mt_plans, station_overrides)
+        for p_idx, plan in enumerate(mt_plans):
+            g_key = f"mt:{plan.get('root_id', p_idx)}"
+            for u_idx in plan.get("unit_indices", []):
+                sub_group_by_u.setdefault(u_idx, g_key)
     if custom_subassembly_groups:
         uid_map = {units[i].id: i for i in range(n)}
         lid_map: dict[str, int] = {}
@@ -178,7 +237,7 @@ def _solve_forward_strategy(
             existing_grouped.update(pg)
     if len(active) > 3:
         traps, _trapped_by, _closing = _build_trap_graph(
-            units, ctx, tiers, tolerance_mm, time_budget_s=2.5
+            units, ctx, tiers, tolerance_mm, time_budget_s=2.5, cancel_check=cancel_check
         )
     else:
         traps = {}
@@ -196,12 +255,18 @@ def _solve_forward_strategy(
     _effort_bias: list[float] = [0.0] * len(units)
     _unit_layer: dict[str, int] = {}
     if strategy_id in ("exposure_peel", "line_sweep"):
-        _exposures = _compute_unit_exposures(units, ctx, tolerance_mm)
         _vols = [float(u.volume_mm3 or 0.0) for u in units]
         _max_vol = max(_vols) if _vols and max(_vols) > 0 else 1.0
         _effort_bias = [1.0 - (v / _max_vol) for v in _vols]
+        _bg_exposures = None
         try:
-            _bg = _build_blocking_graph(units, ctx, holders, tolerance_mm)
+            _bg = _build_blocking_graph(
+                units, ctx, holders, tolerance_mm,
+                cancel_check=cancel_check,
+                time_budget_s=time_budget_s,
+            )
+            if _bg.get("complete") and "unit_exposures" in _bg:
+                _bg_exposures = list(_bg["unit_exposures"])
             _unit_layer = dict(_bg.get("unit_layer") or {})
             _idx_by_id = {units[i].id: i for i in range(len(units))}
             _rem_snapshot = {i: set(holders[i] or set()) for i in range(len(units))}
@@ -233,7 +298,12 @@ def _solve_forward_strategy(
                 holders[_bi].add(_ai)
                 holds.setdefault(_ai, set()).add(_bi)
         except Exception:
-            pass
+            if cancel_check and cancel_check():
+                raise
+        if _bg_exposures is not None and len(_bg_exposures) == len(units):
+            _exposures = _bg_exposures
+        else:
+            _exposures = _compute_unit_exposures(units, ctx, tolerance_mm, cancel_check=cancel_check)
 
     placed = set(fixed)
     anchored_placed = _compute_anchored_units(placed, holders, holds, geom, adj)
@@ -323,7 +393,7 @@ def _solve_forward_strategy(
         if strategy_id == "bottom_up":
             return (needs_anchor, fbias if fastener_order == "batch_end" else 0, phases[u], round(g.u_min / tol_s, 2), phys_c, fbias, units[u].id)
         if strategy_id == "inside_out":
-            return (needs_anchor, fbias if fastener_order == "batch_end" else 0, -len(enclosed_by[u]), round(_exposures[u], 3), phys_c, fbias, round(g.u_mid, 2), units[u].id)
+            return (needs_anchor, fbias if fastener_order == "batch_end" else 0, -len(enclosed_by[u]), phases[u], round(_exposures[u], 3), phys_c, fbias, round(g.u_mid, 2), units[u].id)
         if strategy_id == "subassembly_first":
             cur_grp = sub_group_by_u.get(prev_u) if prev_u is not None else None
             u_grp = sub_group_by_u.get(u)
@@ -331,13 +401,14 @@ def _solve_forward_strategy(
             cur_grp_has_rem = bool(cur_grp and any(sub_group_by_u.get(x) == cur_grp for x in act_ref))
             in_active_sub = 0 if (cur_grp_has_rem and u_grp == cur_grp) else 1
             is_sub = 0 if (u_grp is not None or units[u].node_type == "subassembly" or g.is_grounded) else 1
-            return (needs_anchor, in_active_sub, fbias if fastener_order == "batch_end" else 0, is_sub, u_grp or "", phys_c, -g.volume, fbias, units[u].id)
+            return (needs_anchor, in_active_sub, fbias if fastener_order == "batch_end" else 0, is_sub, u_grp or "", phases[u], phys_c, -g.volume, fbias, units[u].id)
         if strategy_id == "exposure_peel":
             return (
                 needs_anchor,
                 fbias if fastener_order == "batch_end" else 0,
                 round(_exposures[u], 3),
                 -_unit_layer.get(units[u].id, 0),
+                phases[u],
                 phys_c,
                 round(g.u_min / tol_s, 2),
                 0 if g.is_grounded else 1,
@@ -353,12 +424,12 @@ def _solve_forward_strategy(
                 needs_anchor,
                 fbias if fastener_order == "batch_end" else 0,
                 round(line_coord / tol_s, 2),
-                phys_c,
                 phases[u],
+                phys_c,
                 units[u].id,
             )
         # axial_stack
-        return (needs_anchor, fbias if fastener_order == "batch_end" else 0, round(g.u_min / tol_s, 2), phys_c, fbias, units[u].id)
+        return (needs_anchor, fbias if fastener_order == "batch_end" else 0, round(g.u_min / tol_s, 2), phases[u], phys_c, fbias, units[u].id)
 
     def _select_pool(
         act_set: set[int],
@@ -442,6 +513,8 @@ def _solve_forward_strategy(
         best_b = 10**9
 
         def _eval_cand(idx: int, include_diags: bool) -> tuple[np.ndarray, bool, int]:
+            if cancel_check and cancel_check():
+                raise RuntimeError("Auto-record cancelled by user.")
             if use_cache and not include_diags:
                 cached = dir_cache.get(idx)
                 if cached is not None:
@@ -582,5 +655,8 @@ def _solve_forward_strategy(
         grouped_units,
         start_step_num,
         step_source,
+        patterns=eff_patterns,
+        joints=eff_joints,
+        station_overrides=station_overrides,
     )
 

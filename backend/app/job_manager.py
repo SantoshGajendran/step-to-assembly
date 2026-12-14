@@ -28,6 +28,7 @@ class JobManager:
         self.stop_use_best_jobs: set[str] = set()
         self.auto_record_meta: dict[str, dict] = {}
         self.simulate_reports: OrderedDict[str, SimulationReport] = OrderedDict()
+        self.auto_fix_results: OrderedDict[str, dict] = OrderedDict()
 
         self._hash_locks_guard = threading.RLock()
         self._hash_locks: dict[str, threading.RLock] = {}
@@ -139,3 +140,17 @@ class JobManager:
             if rep is not None:
                 self.simulate_reports.move_to_end(job_id)
             return rep
+
+    def cache_auto_fix_result(self, job_id: str, out: dict) -> None:
+        with self.jobs_lock:
+            self.auto_fix_results[job_id] = out
+            self.auto_fix_results.move_to_end(job_id)
+            while len(self.auto_fix_results) > 64:
+                self.auto_fix_results.popitem(last=False)
+
+    def get_auto_fix_result(self, job_id: str) -> Optional[dict]:
+        with self.jobs_lock:
+            out = self.auto_fix_results.get(job_id)
+            if out is not None:
+                self.auto_fix_results.move_to_end(job_id)
+            return out

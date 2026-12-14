@@ -1,0 +1,2 @@
+npm notice run step-to-assembly-frontend@0.2.0 build
+npm notice run tsc && vite build

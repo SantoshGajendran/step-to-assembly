@@ -24,6 +24,7 @@ def _tessellate_shape_to_trimesh(
     proto: PrototypeShape,
     linear_deflection: float = 0.5,
     angular_deflection: float = 0.35,
+    occt_parallel: bool = True,
 ) -> Optional[trimesh.Trimesh]:
     shape = proto.shape
     if shape.IsNull():
@@ -35,7 +36,7 @@ def _tessellate_shape_to_trimesh(
         if diag > 0:
             linear_deflection = max(0.05, min(2.0, diag * 0.002))
 
-    BRepMesh_IncrementalMesh(shape, linear_deflection, False, angular_deflection, True)
+    BRepMesh_IncrementalMesh(shape, linear_deflection, False, angular_deflection, occt_parallel)
 
     vertices_list: list[np.ndarray] = []
     faces_list: list[np.ndarray] = []
@@ -47,25 +48,45 @@ def _tessellate_shape_to_trimesh(
         loc = TopLoc_Location()
         tri = BRep_Tool.Triangulation_s(face, loc)
         if tri is not None and tri.NbNodes() > 0 and tri.NbTriangles() > 0:
-            trsf = loc.Transformation()
             nb_nodes = tri.NbNodes()
-            pts = np.empty((nb_nodes, 3), dtype=np.float32)
+            node_fn = tri.Node
+            pts = np.empty((nb_nodes, 3), dtype=np.float64)
             for i in range(1, nb_nodes + 1):
-                p = tri.Node(i).Transformed(trsf)
+                p = node_fn(i)
                 pts[i - 1, 0] = p.X()
                 pts[i - 1, 1] = p.Y()
                 pts[i - 1, 2] = p.Z()
+            if not loc.IsIdentity():
+                trsf = loc.Transformation()
+                rot = np.array(
+                    [
+                        [trsf.Value(1, 1), trsf.Value(1, 2), trsf.Value(1, 3)],
+                        [trsf.Value(2, 1), trsf.Value(2, 2), trsf.Value(2, 3)],
+                        [trsf.Value(3, 1), trsf.Value(3, 2), trsf.Value(3, 3)],
+                    ],
+                    dtype=np.float64,
+                )
+                trans = np.array([trsf.Value(1, 4), trsf.Value(2, 4), trsf.Value(3, 4)], dtype=np.float64)
+                pts = pts @ rot.T + trans
+            pts = pts.astype(np.float32, copy=False)
 
             nb_tris = tri.NbTriangles()
             tris = np.empty((nb_tris, 3), dtype=np.int32)
+            tri_fn = tri.Triangle
             reversed_face = face.Orientation() == TopAbs_REVERSED
-            for i in range(1, nb_tris + 1):
-                t = tri.Triangle(i)
-                n1, n2, n3 = t.Get()
-                if reversed_face:
-                    tris[i - 1] = [n1 - 1 + vert_offset, n3 - 1 + vert_offset, n2 - 1 + vert_offset]
-                else:
-                    tris[i - 1] = [n1 - 1 + vert_offset, n2 - 1 + vert_offset, n3 - 1 + vert_offset]
+            base_off = vert_offset - 1
+            if reversed_face:
+                for i in range(1, nb_tris + 1):
+                    n1, n2, n3 = tri_fn(i).Get()
+                    tris[i - 1, 0] = n1 + base_off
+                    tris[i - 1, 1] = n3 + base_off
+                    tris[i - 1, 2] = n2 + base_off
+            else:
+                for i in range(1, nb_tris + 1):
+                    n1, n2, n3 = tri_fn(i).Get()
+                    tris[i - 1, 0] = n1 + base_off
+                    tris[i - 1, 1] = n2 + base_off
+                    tris[i - 1, 2] = n3 + base_off
 
             vertices_list.append(pts)
             faces_list.append(tris)
@@ -99,12 +120,14 @@ def export_prototypes_to_glb(
     items = list(prototypes.values())
     total = max(1, len(items))
 
+    occt_par = len(items) <= 2
+
     def _work(proto: PrototypeShape) -> tuple[str, bool]:
         if cancel_check and cancel_check():
             raise RuntimeError("STEP import cancelled by user.")
         glb_path = mesh_dir / f"{proto.mesh_id}.glb"
         if not glb_path.exists():
-            mesh = _tessellate_shape_to_trimesh(proto)
+            mesh = _tessellate_shape_to_trimesh(proto, occt_parallel=occt_par)
             if mesh is not None:
                 tmp_glb = mesh_dir / f".{proto.mesh_id}.{uuid.uuid4().hex[:8]}.glb"
                 try:
@@ -116,7 +139,8 @@ def export_prototypes_to_glb(
         return proto.mesh_id, glb_path.exists()
 
     done_cnt = 0
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    max_workers = min(8, max(2, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [pool.submit(_work, p) for p in items]
         for fut in as_completed(futures):
             if cancel_check and cancel_check():

@@ -6,18 +6,24 @@ export const HardwareClusterCard: React.FC<{
 }> = ({ clusters, onGroupFastener }) => {
   if (clusters.length === 0) return null;
   return (
-    <div className="p-1.5 rounded border border-amber-200 bg-amber-50/70 space-y-1">
-      <div className="text-[11px] font-semibold text-amber-950">Repeated fasteners to group</div>
-      {clusters.slice(0, 3).map((cluster) => (
-        <button
+    <div className="space-y-1">
+      {clusters.slice(0, 2).map((cluster) => (
+        <div
           key={`${cluster.part_no}-${cluster.mesh_id}`}
-          type="button"
-          onClick={() => onGroupFastener(cluster.part_no)}
-          className="w-full px-1.5 py-1 rounded border border-amber-200 bg-white hover:bg-amber-100 text-left text-[11px] font-semibold text-[#0B2A4A]"
-          title="Move identical loose fasteners into one sequence step; validate the result before export"
+          className="flex items-center justify-between gap-2 px-2 py-1 rounded-md border border-amber-200 bg-amber-50/80 text-[10.5px]"
         >
-          Group {cluster.count} x {cluster.part_no} into one step
-        </button>
+          <span className="text-amber-950 font-medium truncate" title={`${cluster.count} × ${cluster.part_no} spread across steps`}>
+            {cluster.count}× {cluster.part_no} ungrouped
+          </span>
+          <button
+            type="button"
+            onClick={() => onGroupFastener(cluster.part_no)}
+            className="px-2 py-0.5 rounded bg-white border border-amber-300 hover:bg-amber-100 font-bold text-[#0B2A4A] shrink-0"
+            title="Move identical loose fasteners into one sequence step"
+          >
+            Group
+          </button>
+        </div>
       ))}
     </div>
   );

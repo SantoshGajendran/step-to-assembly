@@ -1,7 +1,8 @@
-import React from 'react';
-import { AlertTriangle, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronRight, X } from 'lucide-react';
 import type { AssemblyStep, StepPart, UnitChoice } from '../../types';
 import { formatDim, fromDisplayUnits, toDisplayUnits } from '../../utils/units';
+import { PartIcon } from '../PartIcon';
 
 const AXES: { label: string; vec: [number, number, number] }[] = [
   { label: '+X', vec: [1, 0, 0] },
@@ -21,6 +22,9 @@ export const SequenceStepsTab: React.FC<{
   insertTarget: { stepIdx: number; index: number } | null;
   units: UnitChoice;
   modelDiagMm: number;
+  locatedLeafIds?: Set<string>;
+  partThumbnails?: Record<string, string>;
+  leafMeshIdByLeafId?: Record<string, string>;
   onSelectStep: (idx: number) => void;
   onRenameStep: (idx: number, title: string) => void;
   onSelectSeqPart: (unitId: string | null) => void;
@@ -39,6 +43,9 @@ export const SequenceStepsTab: React.FC<{
   insertTarget,
   units,
   modelDiagMm,
+  locatedLeafIds,
+  partThumbnails,
+  leafMeshIdByLeafId,
   onSelectStep,
   onRenameStep,
   onSelectSeqPart,
@@ -49,11 +56,39 @@ export const SequenceStepsTab: React.FC<{
   onSetCustomAxisByUnit,
   onSetInsertTarget,
 }) => {
+  const [collapsedStepNums, setCollapsedStepNums] = useState<Record<number, boolean>>({});
+  const toggleStep = (stepNumber: number) =>
+    setCollapsedStepNums((prev) => ({ ...prev, [stepNumber]: !prev[stepNumber] }));
+  const allCollapsed =
+    recordedSteps.length > 0 && recordedSteps.every((st) => Boolean(collapsedStepNums[st.step_number]));
+
   let globalCounter = 0;
   return (
     <>
+      {recordedSteps.length > 1 && (
+        <div className="flex items-center justify-end text-[10px]">
+          <button
+            type="button"
+            onClick={() => {
+              const next: Record<number, boolean> = {};
+              if (!allCollapsed) {
+                recordedSteps.forEach((st) => {
+                  next[st.step_number] = true;
+                });
+              }
+              setCollapsedStepNums(next);
+            }}
+            className="text-slate-500 hover:text-[#0B2A4A] font-semibold"
+          >
+            {allCollapsed ? 'Expand all steps' : 'Collapse all steps'}
+          </button>
+        </div>
+      )}
       {recordedSteps.map((st, sIdx) => {
         const isTarget = sIdx === activeStepIdx;
+        const isCollapsed = Boolean(collapsedStepNums[st.step_number]);
+        const baseCounter = globalCounter;
+        globalCounter += st.parts.length;
         const stepHasWarning = st.parts.some(
           (p) =>
             (p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6) ||
@@ -78,7 +113,17 @@ export const SequenceStepsTab: React.FC<{
                 : 'border-slate-200 bg-white'
             }`}
           >
-            <div className="flex items-center gap-1.5 mb-1.5">
+            <div className={`flex items-center gap-1 ${isCollapsed ? '' : 'mb-1.5'}`}>
+              <button
+                type="button"
+                onClick={() => toggleStep(st.step_number)}
+                className="p-0.5 rounded hover:bg-slate-200/70 text-slate-500 shrink-0"
+                title={isCollapsed ? `Expand Step ${st.step_number}` : `Collapse Step ${st.step_number}`}
+                aria-expanded={!isCollapsed}
+                aria-label={isCollapsed ? `Expand Step ${st.step_number}` : `Collapse Step ${st.step_number}`}
+              >
+                {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              </button>
               <button
                 onClick={() => onSelectStep(sIdx)}
                 className={`px-1.5 py-0.5 rounded text-[11px] font-bold shrink-0 ${
@@ -95,6 +140,7 @@ export const SequenceStepsTab: React.FC<{
                 aria-label={`Step ${st.step_number} title`}
                 className="flex-1 min-w-0 px-1.5 py-0.5 text-[11px] font-bold text-[#0B2A4A] bg-transparent border border-transparent hover:border-slate-300 focus:border-[#3F7CCB] focus:bg-white rounded focus:outline-none"
               />
+              <span className="text-[10px] text-slate-400 shrink-0">({st.parts.length})</span>
               {st.source && (
                 <span className="px-1 py-0.2 rounded bg-slate-100 text-slate-500 text-[10px] font-semibold uppercase shrink-0">
                   {st.source}
@@ -102,10 +148,14 @@ export const SequenceStepsTab: React.FC<{
               )}
             </div>
 
-            <div className="space-y-1">
-              {st.parts.map((p: StepPart, pIdx: number) => {
-                globalCounter += 1;
-                const isSel = selectedSeqUnitId === p.unit_id;
+            {!isCollapsed && (
+              <div className="space-y-1">
+                {st.parts.map((p: StepPart, pIdx: number) => {
+                  const itemNum = baseCounter + pIdx + 1;
+                  const isSel = selectedSeqUnitId === p.unit_id;
+                const isPartLocated = Boolean(
+                  p.leaf_ids.some((lid) => locatedLeafIds?.has(lid))
+                );
                 const isEditingDir = editingDirUnitId === p.unit_id;
                 const customAxisVal =
                   customAxisByUnit[p.unit_id] ?? p.remove_dir.map((v) => v.toFixed(2)).join(',');
@@ -133,7 +183,9 @@ export const SequenceStepsTab: React.FC<{
                     }}
                     onClick={() => onSelectSeqPart(p.unit_id)}
                     className={`p-1.5 rounded border text-[11px] cursor-pointer ${
-                      isSel
+                      isPartLocated
+                        ? 'bg-orange-100 border-orange-400 ring-1 ring-orange-300'
+                        : isSel
                         ? 'bg-[#FBF3D5] border-[#0B2A4A]'
                         : p.collision_free === false && !p.manual_insertion
                         ? 'bg-amber-50 border-amber-300'
@@ -141,9 +193,19 @@ export const SequenceStepsTab: React.FC<{
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1">
-                      <div className="flex items-center gap-1 min-w-0">
-                        <span className="font-bold text-slate-500 w-5 shrink-0">{globalCounter}.</span>
-                        <span className="font-semibold text-[#0B2A4A] truncate">{p.part_no}</span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-bold text-slate-500 w-5 shrink-0">{itemNum}.</span>
+                        <PartIcon
+                          leafIds={p.leaf_ids}
+                          partThumbnails={partThumbnails}
+                          leafMeshIdByLeafId={leafMeshIdByLeafId}
+                          size={20}
+                          isLocated={isPartLocated || isSel}
+                          label={p.part_no}
+                        />
+                        <span className={`font-semibold truncate ${isPartLocated ? 'text-orange-950' : 'text-[#0B2A4A]'}`}>
+                          {p.part_no}
+                        </span>
                         {p.role && (
                           <span
                             className={`px-1 py-0.2 rounded text-[10px] font-semibold shrink-0 ${
@@ -287,7 +349,8 @@ export const SequenceStepsTab: React.FC<{
                   </div>
                 );
               })}
-            </div>
+              </div>
+            )}
           </div>
         );
       })}

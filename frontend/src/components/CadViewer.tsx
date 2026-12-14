@@ -5,13 +5,17 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { AssemblyNode, AssemblyStep, StepCamera, SubassemblySpec } from '../types';
+import { CanvasHUD, HUDSlot } from './CanvasHUD';
+import { renderMeshThumbnails } from '../utils/partThumbnails';
 
 const COLOR_OVERVIEW = '#8FA9D0';
 const COLOR_BASE = '#8FA9D0';
 const COLOR_NEW = '#3F7CCB';
 const COLOR_PREV = '#B9BCC1';
 const COLOR_HOVER = '#E4572E';
-const COLOR_LOCATE = '#F59E0B';
+const COLOR_LOCATE = '#FDBA74';
+const COLOR_LOCATE_HALO = '#FB923C';
+const COLOR_LOCATE_EDGE = '#C2410C';
 const COLOR_ARROW = '#E4572E';
 const COLOR_EDGE = '#0B2A4A';
 const COLOR_GHOST = '#94A3B8';
@@ -147,7 +151,13 @@ function PartMesh({
     };
   }, [item.matrix]);
 
-  const fillColor = isHovered ? COLOR_HOVER : isSelected ? '#2563EB' : item.color;
+  const fillColor = isHovered
+    ? COLOR_HOVER
+    : isLocated
+    ? COLOR_LOCATE
+    : isSelected
+    ? '#2563EB'
+    : item.color;
   const transparent = item.opacity < 1.0;
 
   return (
@@ -196,18 +206,18 @@ function PartMesh({
           scale={[1.018, 1.018, 1.018]}
         >
           <meshBasicMaterial
-            color="#0891B2"
+            color={COLOR_LOCATE_HALO}
             side={THREE.BackSide}
             depthTest={false}
             transparent={true}
-            opacity={0.85}
+            opacity={0.9}
           />
         </mesh>
       )}
       {!hideEdges && (
         <lineSegments geometry={asset.edges}>
           <lineBasicMaterial
-            color={isHovered ? '#7C2D12' : COLOR_EDGE}
+            color={isHovered ? '#7C2D12' : isLocated ? COLOR_LOCATE_EDGE : COLOR_EDGE}
             transparent={transparent}
             opacity={transparent ? 0.28 : 1.0}
           />
@@ -550,12 +560,20 @@ export const CadViewer: React.FC<{
   onShowHelp?: () => void;
   onMeshesSettled?: (fileHash: string) => void;
   onMeshLoadingChange?: (state: { loaded: number; total: number } | null) => void;
+  onThumbnailsReady?: (thumbnails: Record<string, string>) => void;
   onHover: (id: string | null) => void;
   onSelect: (id: string | null) => void;
   recordState?: RecordViewState;
   playbackState?: BuildPlaybackState;
   onCaptureReady?: (captureFn: (() => string | null) | null) => void;
   onCaptureCameraReady?: (camFn: (() => StepCamera | null) | null) => void;
+  // HUD slots for overlay positioning (managed by CanvasHUD)
+  hudTopLeft?: React.ReactNode;
+  hudTopCenter?: React.ReactNode;
+  hudTopRight?: React.ReactNode;
+  hudBottomLeft?: React.ReactNode;
+  hudBottomCenter?: React.ReactNode;
+  hudBottomRight?: React.ReactNode;
 }> = ({
   fileHash,
   upAxis,
@@ -590,12 +608,19 @@ export const CadViewer: React.FC<{
   onShowHelp,
   onMeshesSettled,
   onMeshLoadingChange,
+  onThumbnailsReady,
   onHover,
   onSelect,
   recordState,
   playbackState,
   onCaptureReady,
   onCaptureCameraReady,
+  hudTopLeft,
+  hudTopCenter,
+  hudTopRight,
+  hudBottomLeft,
+  hudBottomCenter,
+  hudBottomRight,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [assets, setAssets] = useState<Map<string, MeshAsset>>(new Map());
@@ -716,6 +741,11 @@ export const CadViewer: React.FC<{
       });
       assetsRef.current = loaded;
       setAssets(loaded);
+      if (onThumbnailsReady) {
+        requestAnimationFrame(() => {
+          if (!cancelled) onThumbnailsReady(renderMeshThumbnails(loaded));
+        });
+      }
     });
 
     return () => {
@@ -1282,22 +1312,6 @@ export const CadViewer: React.FC<{
         </div>
       )}
 
-      {!recordState?.enabled && ((hiddenLeafIds?.size ?? 0) > 0 || isolatedLeafIds) && (
-        <div className="absolute top-3 left-3 flex items-center gap-2 px-2.5 py-1 rounded bg-[#0B2A4A]/90 text-white text-xs shadow">
-          <span>
-            {isolatedLeafIds ? `Isolated (${isolatedLeafIds.size})` : `${hiddenLeafIds?.size} hidden`}
-          </span>
-          {onShowAllLeaves && (
-            <button
-              onClick={onShowAllLeaves}
-              className="px-1.5 py-0.5 rounded bg-white text-[#0B2A4A] font-semibold hover:bg-slate-100 text-[11px]"
-            >
-              Show All (U)
-            </button>
-          )}
-        </div>
-      )}
-
       {contextMenu && contextNode && (
         <div
           className="absolute z-40 w-44 rounded-lg border border-slate-200 bg-white shadow-lg py-1 text-xs text-slate-800"
@@ -1404,18 +1418,14 @@ export const CadViewer: React.FC<{
         </div>
       )}
 
-      {locateStepIdx != null && locateStepTitle && onGoToStep && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 rounded-full border border-[var(--color-locate)] bg-[#0891B2]/10 text-[var(--color-locate)] text-xs font-semibold shadow-sm ring-1 ring-[var(--color-locate)]/50">
-          <span>Located in {locateStepTitle}</span>
-          <button
-            onClick={() => onGoToStep(locateStepIdx)}
-            className="ml-2 px-2 py-0.5 rounded bg-white text-[var(--color-locate)] font-bold hover:bg-[var(--color-locate)] hover:text-white text-[10px] transition-colors"
-            title="Jump to that step"
-          >
-            Go to Step {locateStepIdx + 1}
-          </button>
-        </div>
-      )}
+      <CanvasHUD
+        topLeft={hudTopLeft}
+        topCenter={hudTopCenter}
+        topRight={hudTopRight}
+        bottomLeft={hudBottomLeft}
+        bottomCenter={hudBottomCenter}
+        bottomRight={hudBottomRight}
+      />
 
     </div>
   );

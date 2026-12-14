@@ -36,7 +36,7 @@ from ..step_parser import PARSER_VERSION
 from ..u3d_writer import decimate_mesh_to
 from ..sequence_scorer import score_candidate
 
-from .core import TIER_BASE, TIER_INNER, _TIER_ROLE_LABELS, _TIER_TITLES, _bbox_corners, _boxes_overlap, _collect_leaves, _find_blocking_obstacles_for_dir
+from .core import TIER_BASE, TIER_DOOR, TIER_INNER, _TIER_ROLE_LABELS, _TIER_TITLES, _bbox_corners, _boxes_overlap, _collect_leaves, _find_blocking_obstacles_for_dir
 
 
 def _auto_step_name_and_notes(
@@ -302,6 +302,9 @@ def _materialize_steps_from_order(
     grouped_units: list[set[int]],
     start_step_num: int,
     step_source: Literal["auto", "manual"],
+    patterns: Optional[dict[str, list[dict]]] = None,
+    joints: Optional[list[JointSpec]] = None,
+    station_overrides: Optional[dict[int, str]] = None,
 ) -> list[dict]:
     """Convert solved `(unit_idx, remove_dir, is_free)` assembly order into step dicts."""
     boxes, centers, geom = ctx[2], ctx[3], ctx[4]
@@ -321,12 +324,34 @@ def _materialize_steps_from_order(
     steps_indices = _coalesce_grouped_steps(steps_indices, grouped_units)
     steps_indices = _split_intra_step_collisions(steps_indices, ctx, tolerance_mm, grouped_units)
 
+    joint_ids_by_uid: dict[str, list[str]] = {}
+    for j in joints or []:
+        if j.fastener_unit_id:
+            joint_ids_by_uid.setdefault(j.fastener_unit_id, []).append(j.joint_id)
+        for fid in j.fastener_unit_ids or []:
+            joint_ids_by_uid.setdefault(fid, []).append(j.joint_id)
+
+    bolt_circles = list((patterns or {}).get("bolt_circle", []))
+    weldment_units = {
+        uidx
+        for w in (patterns or {}).get("weldment", [])
+        for uidx in w.get("unit_indices", [])
+    }
+    bearing_units = {
+        idx
+        for bs in (patterns or {}).get("bearing_shaft", [])
+        for idx in (bs.get("bearing_idx"),)
+        if idx is not None
+    }
+
     steps: list[dict] = []
     placed_boxes: list[tuple[np.ndarray, np.ndarray]] = [boxes[i] for i in fixed]
 
     for offset_idx, group in enumerate(steps_indices):
         s_num = start_step_num + offset_idx
         step_units = [units[i] for i, _, _ in group]
+        step_indices = [i for i, _, _ in group]
+        step_uid_set = {units[i].id for i in step_indices}
         any_blocked = any(not is_free for _, _, is_free in group)
 
         step_tiers = [tiers[i] for i, _, _ in group]
@@ -391,15 +416,61 @@ def _materialize_steps_from_order(
         for idx, _, _ in group:
             placed_boxes.append(boxes[idx])
 
-        steps.append(
-            {
-                "step_number": s_num,
-                "title": title,
-                "notes": notes,
-                "bom": list(bom_counts.values()),
-                "parts": step_parts,
-                "source": step_source,
-            }
-        )
+        step_dict: dict = {
+            "step_number": s_num,
+            "title": title,
+            "notes": notes,
+            "bom": list(bom_counts.values()),
+            "parts": step_parts,
+            "source": step_source,
+        }
+
+        # Enrich step operations, star-torque working_part_order, joint_ids, and inferred station
+        step_jids: list[str] = []
+        for uid in step_uid_set:
+            for jid in joint_ids_by_uid.get(uid, []):
+                if jid not in step_jids:
+                    step_jids.append(jid)
+        if step_jids:
+            step_dict["joint_ids"] = step_jids
+
+        matched_bc = None
+        for bc in bolt_circles:
+            overlap_ids = [uid for uid in (bc.get("torque_order_ids") or []) if uid in step_uid_set]
+            if len(overlap_ids) >= 2:
+                matched_bc = (bc, overlap_ids)
+                break
+
+        if matched_bc is not None:
+            bc, torque_ids = matched_bc
+            step_dict["working_part_order"] = torque_ids
+            if len(torque_ids) == len(step_parts):
+                step_dict["operation"] = "torque"
+                step_dict["sub_operations"] = ["finger_tight", "star_torque_pass_1", "star_torque_final"]
+                step_dict["joint_state"] = "final"
+                step_dict["gate_check"] = "Star-pattern torque check"
+            else:
+                step_dict["operation"] = "fasten"
+                step_dict["sub_operations"] = ["place_hosts", "star_torque_fasteners"]
+                step_dict["joint_state"] = "snug"
+            step_dict["reason"] = "Detected circular bolt pattern (heuristic star-torque order)"
+        elif step_jids and len(step_jids) >= len(step_parts):
+            step_dict["operation"] = "fasten"
+            step_dict["joint_state"] = "final"
+        elif dom_tier == TIER_DOOR or any(tiers[i] == TIER_DOOR for i in step_indices):
+            step_dict["operation"] = "close"
+            step_dict["joint_state"] = "final"
+            step_dict["gate_check"] = "Fit & gap check"
+
+        if station_overrides:
+            st_hits = [station_overrides[i] for i in step_indices if i in station_overrides]
+            if st_hits:
+                step_dict["station"] = max(set(st_hits), key=st_hits.count)
+        if not step_dict.get("station") and weldment_units and any(i in weldment_units for i in step_indices):
+            step_dict["station"] = "Welding cell"
+        elif not step_dict.get("station") and bearing_units and any(i in bearing_units for i in step_indices):
+            step_dict["station"] = "Press-fit station"
+
+        steps.append(step_dict)
     return steps
 

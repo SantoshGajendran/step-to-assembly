@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Search } from 'lucide-react';
 import type { AssemblyNode } from '../types';
+import { PartIcon } from './PartIcon';
 
 function matchesSearch(node: AssemblyNode, q: string): boolean {
   if (!q) return true;
@@ -20,15 +21,38 @@ function containsNodeId(node: AssemblyNode, targetId: string | null): boolean {
   return node.children.some((c) => containsNodeId(c, targetId));
 }
 
+function collectLeafIds(node: AssemblyNode): string[] {
+  if (node.node_type === 'part') return [node.id];
+  return node.children.flatMap(collectLeafIds);
+}
+
 const TreeNode: React.FC<{
   node: AssemblyNode;
   depth: number;
   search: string;
   hoveredId: string | null;
   selectedId: string | null;
+  locatedLeafIds?: Set<string>;
+  sequencedLeafIds?: Set<string>;
+  partThumbnails?: Record<string, string>;
+  leafMeshIdByLeafId?: Record<string, string>;
   onHover: (id: string | null) => void;
   onSelect: (id: string | null) => void;
-}> = ({ node, depth, search, hoveredId, selectedId, onHover, onSelect }) => {
+  onAddNode?: (node: AssemblyNode) => void;
+}> = ({
+  node,
+  depth,
+  search,
+  hoveredId,
+  selectedId,
+  locatedLeafIds,
+  sequencedLeafIds,
+  partThumbnails,
+  leafMeshIdByLeafId,
+  onHover,
+  onSelect,
+  onAddNode,
+}) => {
   const [open, setOpen] = useState(depth < 1);
   const rowRef = useRef<HTMLDivElement>(null);
   const visible = useMemo(() => matchesSearch(node, search), [node, search]);
@@ -36,13 +60,18 @@ const TreeNode: React.FC<{
     () => !!selectedId && node.id !== selectedId && containsNodeId(node, selectedId),
     [node, selectedId]
   );
+  const leafIds = useMemo(() => collectLeafIds(node), [node]);
+  const hasUnsequenced = useMemo(
+    () => (sequencedLeafIds ? leafIds.some((lid) => !sequencedLeafIds.has(lid)) : false),
+    [leafIds, sequencedLeafIds]
+  );
 
   useEffect(() => {
     if (hasSelectedDescendant) setOpen(true);
   }, [hasSelectedDescendant]);
 
   const isHovered = hoveredId === node.id;
-  const isSelected = selectedId === node.id;
+  const isSelected = selectedId === node.id || Boolean(locatedLeafIds?.has(node.id));
 
   useEffect(() => {
     if (isSelected && rowRef.current) {
@@ -67,10 +96,10 @@ const TreeNode: React.FC<{
       <div
         ref={rowRef}
         className={`flex items-center gap-1.5 px-2 py-1 rounded cursor-pointer text-xs transition-colors ${
-          isHovered
-            ? 'bg-[#FBF3D5] ring-1 ring-[#E4572E]'
-            : isSelected
-            ? 'bg-blue-50 ring-1 ring-[#3F7CCB]'
+          isSelected
+            ? 'bg-orange-100 ring-1 ring-orange-400 text-orange-950'
+            : isHovered
+            ? 'bg-orange-50 ring-1 ring-orange-300'
             : 'hover:bg-slate-100'
         }`}
         style={{ paddingLeft: `${depth * 14 + 6}px` }}
@@ -88,12 +117,37 @@ const TreeNode: React.FC<{
         ) : (
           <span className="w-[13px] shrink-0" />
         )}
-        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${badgeCls}`}>
-          {node.node_type === 'assembly' ? 'ASM' : node.node_type === 'subassembly' ? 'SUB' : 'PART'}
-        </span>
-        <span className="font-semibold text-slate-900 truncate">{node.part_no || '(unnamed)'}</span>
+        {node.node_type === 'part' ? (
+          <PartIcon
+            meshId={node.mesh_id}
+            leafIds={[node.id]}
+            partThumbnails={partThumbnails}
+            leafMeshIdByLeafId={leafMeshIdByLeafId}
+            size={18}
+            isLocated={isSelected}
+            label={node.part_no || node.step_name}
+          />
+        ) : (
+          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${badgeCls}`}>
+            {node.node_type === 'assembly' ? 'ASM' : 'SUB'}
+          </span>
+        )}
+        <span className="font-semibold text-slate-900 truncate flex-1">{node.part_no || '(unnamed)'}</span>
         {node.step_name !== node.part_no && (
-          <span className="text-[11px] text-slate-400 truncate">{node.step_name}</span>
+          <span className="text-[11px] text-slate-400 truncate max-w-[110px]">{node.step_name}</span>
+        )}
+        {onAddNode && hasUnsequenced && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onAddNode(node);
+            }}
+            className="px-1.5 py-0.5 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white text-[10px] font-semibold shrink-0"
+            title="Add unsequenced part(s) to the active step"
+          >
+            +Add
+          </button>
         )}
       </div>
       {hasChildren && isExpanded && (
@@ -106,8 +160,13 @@ const TreeNode: React.FC<{
               search={search}
               hoveredId={hoveredId}
               selectedId={selectedId}
+              locatedLeafIds={locatedLeafIds}
+              sequencedLeafIds={sequencedLeafIds}
+              partThumbnails={partThumbnails}
+              leafMeshIdByLeafId={leafMeshIdByLeafId}
               onHover={onHover}
               onSelect={onSelect}
+              onAddNode={onAddNode}
             />
           ))}
         </div>
@@ -120,9 +179,25 @@ export const AssemblyTree: React.FC<{
   tree: AssemblyNode;
   hoveredId: string | null;
   selectedId: string | null;
+  locatedLeafIds?: Set<string>;
+  sequencedLeafIds?: Set<string>;
+  partThumbnails?: Record<string, string>;
+  leafMeshIdByLeafId?: Record<string, string>;
   onHover: (id: string | null) => void;
   onSelect: (id: string | null) => void;
-}> = ({ tree, hoveredId, selectedId, onHover, onSelect }) => {
+  onAddNode?: (node: AssemblyNode) => void;
+}> = ({
+  tree,
+  hoveredId,
+  selectedId,
+  locatedLeafIds,
+  sequencedLeafIds,
+  partThumbnails,
+  leafMeshIdByLeafId,
+  onHover,
+  onSelect,
+  onAddNode,
+}) => {
   const [search, setSearch] = useState('');
 
   return (
@@ -146,8 +221,13 @@ export const AssemblyTree: React.FC<{
           search={search}
           hoveredId={hoveredId}
           selectedId={selectedId}
+          locatedLeafIds={locatedLeafIds}
+          sequencedLeafIds={sequencedLeafIds}
+          partThumbnails={partThumbnails}
+          leafMeshIdByLeafId={leafMeshIdByLeafId}
           onHover={onHover}
           onSelect={onSelect}
+          onAddNode={onAddNode}
         />
       </div>
     </div>

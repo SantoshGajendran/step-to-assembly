@@ -34,10 +34,12 @@ from ..models import (
 )
 from ..step_parser import PARSER_VERSION
 from ..u3d_writer import decimate_mesh_to
-from ..sequence_scorer import score_candidate
+from ..part_classifier import normalize_part_no
+from ..sequence_scorer import score_candidate, update_pairwise
 
-from .classifiers import _classify_all_units, _classify_category_phases, _select_base_anchor
+from .classifiers import _classify_all_units, _classify_category_phases, _detect_assembly_patterns, _identify_fastener_hosts, _select_base_anchor
 from .core import _compute_unit_exposures
+from .dag import _apply_constraints_safe, _build_support_dag
 
 
 def compute_manual_correction_diff(
@@ -282,4 +284,193 @@ def replay_strategy_conformance(
             "primary_key_violations": primary_key_violations[:5],
         }]
     return "honored", []
+
+
+def extract_reorder_pairs(
+    raw_steps: list[AssemblyStep],
+    final_steps: list[AssemblyStep],
+) -> list[tuple[str, str]]:
+    """
+    Return `(earlier_unit_id, later_unit_id)` pairs where `earlier_unit_id`
+    was placed AFTER `later_unit_id` in `raw_steps` and moved BEFORE it in `final_steps`.
+    """
+    raw_pos: dict[str, int] = {}
+    idx_counter = 0
+    for st in raw_steps:
+        for sp in st.parts:
+            if sp.unit_id and sp.unit_id not in raw_pos:
+                raw_pos[sp.unit_id] = idx_counter
+                idx_counter += 1
+
+    final_pos: dict[str, int] = {}
+    idx_counter = 0
+    for st in final_steps:
+        for sp in st.parts:
+            if sp.unit_id and sp.unit_id not in final_pos:
+                final_pos[sp.unit_id] = idx_counter
+                idx_counter += 1
+
+    common = [uid for uid in final_pos if uid in raw_pos]
+    flips: list[tuple[str, str]] = []
+    for i, uid_a in enumerate(common):
+        for uid_b in common[i + 1 :]:
+            # In final_steps uid_a < uid_b; flipped if raw_pos[uid_a] > raw_pos[uid_b]
+            if raw_pos[uid_a] > raw_pos[uid_b]:
+                flips.append((uid_a, uid_b))
+    return flips
+
+
+def learn_rules_from_correction(
+    raw_steps: list[AssemblyStep],
+    final_steps: list[AssemblyStep],
+    units: list[AssemblyNode],
+    ctx,
+    settings: Optional[ProjectSettings] = None,
+    min_matches: int = 3,
+    cache_dir: Optional[Path] = None,
+) -> list[SequenceConstraint]:
+    """
+    One-shot pattern generalization from manual step corrections.
+    Inspects flipped pairs `(a_id, b_id)` (`a` moved before `b`), matches them to
+    detected assembly patterns or contacted normalized-part-no + volume-ratio signatures,
+    and if `>= min_matches` analogous pairs exist in the model, synthesizes cycle-free
+    `SequenceConstraint(kind="before")` rules.
+    """
+    if not units or not raw_steps or not final_steps or ctx is None or len(ctx) < 11:
+        return []
+    flips = extract_reorder_pairs(raw_steps, final_steps)
+    if not flips:
+        return []
+
+    (
+        _mesh_cache,
+        _intersector_cache,
+        _boxes,
+        _centers,
+        geom,
+        adj,
+        enclosed_by,
+        encloses,
+        _pts_list,
+        _ulr,
+        _pax,
+    ) = ctx
+    id_to_idx = {u.id: i for i, u in enumerate(units)}
+    tol = float(settings.tolerance_mm) if settings is not None else 2.0
+    anchor_idx = _select_base_anchor(
+        geom, adj, set(range(len(units))), units=units,
+        anchor_unit_id=(settings.anchor_unit_id if settings else None),
+        anchor_instance_path=(settings.anchor_instance_path if settings else None),
+        anchor_part_no=(settings.anchor_part_no if settings else None),
+    )
+    tiers, _ = _classify_all_units(
+        geom, adj, encloses, enclosed_by, tol, anchor_idx,
+        units=units, role_overrides=(settings.role_overrides if settings else None),
+    )
+    holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, tol)
+    existing_constraints = (
+        list(settings.sequence_constraints) + list(getattr(settings, "learned_rules", []) or [])
+        if settings is not None
+        else []
+    )
+    _apply_constraints_safe(units, holders, holds, existing_constraints)
+
+    patterns = _detect_assembly_patterns(
+        units, ctx, joints=(settings.joints if settings else None), tiers=tiers, anchor_idx=anchor_idx
+    )
+    fasteners, _ = _identify_fastener_hosts(units, geom, adj)
+
+    # Index detected pattern pair roles for generalization
+    bs_bearing_before_shaft = {
+        (bs["bearing_id"], bs["shaft_id"])
+        for bs in patterns.get("bearing_shaft", [])
+        if bs.get("bearing_id") and bs.get("shaft_id")
+    }
+    bs_shaft_before_bearing = {(s, b) for b, s in bs_bearing_before_shaft}
+    dh_hinge_before_door = {
+        (hid, dh["door_id"])
+        for dh in patterns.get("door_hinge", [])
+        for hid in (dh.get("hinge_ids") or [])
+        if dh.get("door_id")
+    }
+    dh_door_before_hinge = {(d, h) for h, d in dh_hinge_before_door}
+
+    existing_before = {
+        (c.a_part_or_unit, c.b_part_or_unit)
+        for c in existing_constraints
+        if c.kind == "before" and c.a_part_or_unit and c.b_part_or_unit
+    }
+
+    candidate_pairs: list[tuple[str, str]] = []
+    seen_candidates: set[tuple[str, str]] = set()
+    adj_sets = {i: set(nbs) for i, nbs in adj.items()}
+
+    for a_id, b_id in flips:
+        pair = (a_id, b_id)
+        matched_family: list[tuple[str, str]] = []
+        if pair in bs_bearing_before_shaft:
+            if len(bs_bearing_before_shaft) >= min_matches:
+                matched_family = sorted(bs_bearing_before_shaft)
+        elif pair in bs_shaft_before_bearing:
+            if len(bs_shaft_before_bearing) >= min_matches:
+                matched_family = sorted(bs_shaft_before_bearing)
+        elif pair in dh_hinge_before_door:
+            if len(dh_hinge_before_door) >= min_matches:
+                matched_family = sorted(dh_hinge_before_door)
+        elif pair in dh_door_before_hinge:
+            if len(dh_door_before_hinge) >= min_matches:
+                matched_family = sorted(dh_door_before_hinge)
+        else:
+            ai = id_to_idx.get(a_id)
+            bi = id_to_idx.get(b_id)
+            if ai is not None and bi is not None and bi in adj_sets.get(ai, set()):
+                p_a = normalize_part_no(units[ai].part_no)
+                p_b = normalize_part_no(units[bi].part_no)
+                v_a = max(1e-6, geom.units[ai].volume)
+                v_b = max(1e-6, geom.units[bi].volume)
+                ratio = v_a / v_b
+                f_sig = (ai in fasteners, bi in fasteners)
+                similar: set[tuple[str, str]] = set()
+                for xi in range(len(units)):
+                    px = normalize_part_no(units[xi].part_no)
+                    if p_a and px != p_a:
+                        continue
+                    for yi in adj.get(xi, []):
+                        if yi == xi:
+                            continue
+                        py = normalize_part_no(units[yi].part_no)
+                        if p_b and py != p_b:
+                            continue
+                        if (xi in fasteners, yi in fasteners) != f_sig:
+                            continue
+                        r_xy = max(1e-6, geom.units[xi].volume) / max(1e-6, geom.units[yi].volume)
+                        if 0.5 * ratio <= r_xy <= 2.0 * ratio:
+                            similar.add((units[xi].id, units[yi].id))
+                if len(similar) >= min_matches:
+                    matched_family = sorted(similar)
+
+        for ca, cb in matched_family:
+            if (ca, cb) not in existing_before and (ca, cb) not in seen_candidates:
+                seen_candidates.add((ca, cb))
+                candidate_pairs.append((ca, cb))
+
+    accepted: list[SequenceConstraint] = []
+    for ca, cb in candidate_pairs:
+        rule = SequenceConstraint(kind="before", a_part_or_unit=ca, b_part_or_unit=cb)
+        _, warns = _apply_constraints_safe(units, holders, holds, [rule])
+        if not warns:
+            accepted.append(rule)
+
+    if accepted and cache_dir is not None:
+        try:
+            profile = settings.category_profile if settings is not None else "generic"
+            update_pairwise(
+                cache_dir,
+                rejected_features={"role_tier_delta": 1.0},
+                chosen_features={"role_tier_delta": 0.0, "same_pattern_group": 1.0},
+                profile=profile,
+            )
+        except Exception:
+            pass
+    return accepted
 

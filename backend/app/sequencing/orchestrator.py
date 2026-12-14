@@ -44,7 +44,7 @@ def _facade_override(name: str, default):
             return getattr(mod, name)
     return default
 
-from .classifiers import _classify_all_units, _detect_joints_from_geometry, _select_base_anchor
+from .classifiers import _classify_all_units, _detect_assembly_patterns, _detect_joints_from_geometry, _infer_category_profile, _select_base_anchor
 from .core import ENABLED_STRATEGIES, _STRATEGY_LABELS, _collect_leaves, _compute_effort_metrics, _get_cached_solver_context, _prepare_solver_context, _sequence_coverage, _sequence_signature, _up_vector
 from .dag import _apply_sequence_constraints, _build_support_dag, build_precedence_dag
 from .mounting_tree import build_mounting_tree, solve_mounting_tree_sequence
@@ -246,7 +246,8 @@ def generate_auto_recorded_sequence(
 
     units, ctx = _get_cached_solver_context(
         units, cache_dir, file_hash, glb_files, eff_tol, eff_up,
-        build_axis=(settings.build_axis if settings else None),
+        build_axis=(settings.build_axis if settings is not None else None),
+        cancel_check=cancel_check,
     )
 
     mesh_cache, intersector_cache, boxes, centers, geom, adj, enclosed_by, encloses, pts_list, unit_leaf_records, principal_axes = ctx
@@ -281,6 +282,15 @@ def generate_auto_recorded_sequence(
         ctx,
         getattr(settings, "joints", None) if settings is not None else None,
     )
+    detected_patterns = _detect_assembly_patterns(
+        units,
+        ctx,
+        joints=mounting_joints,
+        tiers=tiers,
+        anchor_idx=anchor_idx,
+    )
+    if eff_profile == "generic":
+        eff_profile = _infer_category_profile(units, geom, adj, tiers, detected_patterns)
     mounting_tree = build_mounting_tree(
         units,
         ctx,
@@ -324,7 +334,9 @@ def generate_auto_recorded_sequence(
     )
     start_step_num = (len(prefix_steps) + 1) if mode == "selection" else (len(preserved_steps) + 1)
 
-    def _run_one_strategy(strat_id: str, prog_cb=None) -> list[dict]:
+    shared_strat_cache: dict = {}
+
+    def _run_one_strategy(strat_id: str, prog_cb=None, time_budget_s: Optional[float] = None) -> list[dict]:
         if strat_id == "beam":
             return _solve_beam_sequence(
                 units,
@@ -387,6 +399,8 @@ def generate_auto_recorded_sequence(
                 start_step_num=start_step_num,
                 step_source="auto",
                 cancel_check=cancel_check,
+                joints=mounting_joints,
+                patterns=detected_patterns,
             )
         return _solve_forward_strategy(
             strat_id,  # type: ignore[arg-type]
@@ -410,6 +424,11 @@ def generate_auto_recorded_sequence(
             step_source="auto",
             cancel_check=cancel_check,
             custom_subassembly_groups=(getattr(settings, "custom_subassembly_groups", None) if settings is not None else None),
+            patterns=detected_patterns,
+            joints=mounting_joints,
+            mounting_tree=mounting_tree,
+            shared_cache=shared_strat_cache,
+            time_budget_s=time_budget_s,
         )
 
     strategy_scores: list[dict] = []
@@ -470,8 +489,11 @@ def generate_auto_recorded_sequence(
                 progress_cb(pct, f"Evaluating {_STRATEGY_LABELS.get(s_id, s_id)} strategy")
             candidate_t0 = time.time()
             try:
-                cand_steps_dicts = _run_one_strategy(s_id)
+                rem_budget = max(1.5, race_budget_s - (time.time() - race_t0))
+                cand_steps_dicts = _run_one_strategy(s_id, time_budget_s=rem_budget)
             except Exception as exc:
+                if cancel_check and cancel_check():
+                    raise
                 elapsed_ms = int((time.time() - candidate_t0) * 1000)
                 strategy_scores.append({
                     "id": s_id,
@@ -554,10 +576,39 @@ def generate_auto_recorded_sequence(
             if incomplete_race or completed_count < len(candidate_strategies)
             else f"Best overall ({completed_count}/{len(candidate_strategies)})"
         )
-        # Finalize winning candidate with full Rung 7 2-segment escape route hints
+        # Finalize winning candidate with simulation-guided auto-repair (when meshes exist and budget allows) + Rung 5/6
         win_objs = [AssemblyStep(**s_d) for s_d in best_out["steps"]]
-        best_out = diagnose_and_fix_sequence(
-            tree, cache_dir, file_hash, glb_files, win_objs, settings=eval_settings, up_axis=eff_up, include_two_segment=True, cancel_check=cancel_check
+        win_sim_report = None
+        if glb_files and len(units) <= 150 and (time.time() - race_t0) < race_budget_s and not (cancel_check and cancel_check()):
+            try:
+                from ..simulator import simulate_sequence
+                if progress_cb:
+                    progress_cb(90.0, "Running simulation check on best candidate")
+                win_sim_report = simulate_sequence(
+                    tree,
+                    cache_dir,
+                    file_hash,
+                    glb_files,
+                    win_objs,
+                    settings=eval_settings or ProjectSettings(),
+                    state_source="live_request",
+                    cancel_check=cancel_check,
+                )
+            except Exception:
+                if cancel_check and cancel_check():
+                    raise
+                win_sim_report = None
+        best_out = _facade_override("diagnose_and_fix_sequence", diagnose_and_fix_sequence)(
+            tree,
+            cache_dir,
+            file_hash,
+            glb_files,
+            win_objs,
+            settings=eval_settings,
+            up_axis=eff_up,
+            include_two_segment=True,
+            cancel_check=cancel_check,
+            simulation_report=win_sim_report,
         )
         combined = best_out["steps"]
         if mode == "remaining":
@@ -587,7 +638,25 @@ def generate_auto_recorded_sequence(
             s["step_number"] = idx
         raw_combined_steps = [dict(s) for s in combined]
         step_objs = [AssemblyStep(**s) for s in combined]
-        fix_out = diagnose_and_fix_sequence(
+        single_sim_report = None
+        if glb_files and len(units) <= 150 and not (cancel_check and cancel_check()):
+            try:
+                from ..simulator import simulate_sequence
+                single_sim_report = simulate_sequence(
+                    tree,
+                    cache_dir,
+                    file_hash,
+                    glb_files,
+                    step_objs,
+                    settings=eval_settings or ProjectSettings(),
+                    state_source="live_request",
+                    cancel_check=cancel_check,
+                )
+            except Exception:
+                if cancel_check and cancel_check():
+                    raise
+                single_sim_report = None
+        fix_out = _facade_override("diagnose_and_fix_sequence", diagnose_and_fix_sequence)(
             tree,
             cache_dir,
             file_hash,
@@ -596,6 +665,7 @@ def generate_auto_recorded_sequence(
             settings=eval_settings,
             up_axis=eff_up,
             cancel_check=cancel_check,
+            simulation_report=single_sim_report,
         )
         combined = fix_out["steps"]
         raw_sequence_steps = [dict(s) for s in raw_combined_steps]

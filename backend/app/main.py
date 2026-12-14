@@ -97,6 +97,7 @@ from .sequence_engine import (
     diagnose_and_fix_sequence,
     generate_assembly_sequence,
     generate_auto_recorded_sequence,
+    learn_rules_from_correction,
     replay_strategy_conformance,
     validate_manual_sequence,
 )
@@ -1442,6 +1443,42 @@ def save_project(file_hash: str, payload: ProjectFile):
             saved_settings = payload.settings.model_copy(
                 update={"subassembly_cameras": rotate_cameras_dict(payload.settings.subassembly_cameras, r_delta)}
             )
+        if (
+            saved_rec is not None
+            and saved_rec.raw_steps
+            and saved_rec.steps
+            and _manual_sequence_fingerprint(saved_rec.raw_steps) != _manual_sequence_fingerprint(saved_rec.steps)
+            and hydrated_for_new.tree.children
+        ):
+            try:
+                learn_units = list(hydrated_for_new.tree.children)
+                if saved_rec.provenance and saved_rec.provenance.run_spec and saved_rec.provenance.run_spec.granularity == "leaves":
+                    from .sequencing.core import _collect_leaves
+                    learn_units = _collect_leaves(hydrated_for_new.tree)
+                if learn_units:
+                    _, learn_ctx = _get_cached_solver_context(
+                        learn_units,
+                        CACHE_DIR,
+                        file_hash,
+                        hydrated_for_new.glb_files,
+                        float(saved_settings.tolerance_mm),
+                        _effective_solver_up_axis(saved_settings),
+                        build_axis=saved_settings.build_axis,
+                    )
+                    newly_learned = learn_rules_from_correction(
+                        saved_rec.raw_steps,
+                        saved_rec.steps,
+                        learn_units,
+                        learn_ctx,
+                        settings=saved_settings,
+                        cache_dir=CACHE_DIR,
+                    )
+                    if newly_learned:
+                        saved_settings = saved_settings.model_copy(
+                            update={"learned_rules": [*list(saved_settings.learned_rules or []), *newly_learned]}
+                        )
+            except Exception:
+                pass
 
         now_iso = datetime.now(timezone.utc).isoformat()
         incoming_variants = list(payload.build_variants or [])
@@ -2076,9 +2113,11 @@ def api_reset_scorer_weights():
     return reset_weights(CACHE_DIR)
 
 
-@app.post("/api/project/{file_hash}/auto-fix")
-def api_auto_fix_sequence(file_hash: str, req: ValidateSequenceRequest):
-    """Dynamically diagnose & auto-fix collision/support warnings across unlocked steps."""
+def _run_auto_fix_core(
+    file_hash: str,
+    req: ValidateSequenceRequest,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict:
     result = _load_cached_result(file_hash)
     eff_settings = req.settings or result.settings
     saved_report = load_simulation_report(CACHE_DIR, result.file_hash)
@@ -2094,6 +2133,7 @@ def api_auto_fix_sequence(file_hash: str, req: ValidateSequenceRequest):
         req.steps,
         settings=eff_settings,
         up_axis=_effective_solver_up_axis(eff_settings),
+        cancel_check=cancel_check,
         simulation_report=saved_report,
     )
     steps_objs = recompute_step_boms([AssemblyStep(**st) for st in out["steps"]], result.tree)
@@ -2104,6 +2144,53 @@ def api_auto_fix_sequence(file_hash: str, req: ValidateSequenceRequest):
     )
     if prov is not None:
         out["provenance"] = prov
+    return out
+
+
+@app.post("/api/project/{file_hash}/auto-fix")
+def api_auto_fix_sequence(file_hash: str, req: ValidateSequenceRequest):
+    """Dynamically diagnose & auto-fix collision/support warnings across unlocked steps."""
+    return _run_auto_fix_core(file_hash, req)
+
+
+@app.post("/api/project/{file_hash}/auto-fix-job", response_model=JobStatus)
+def start_auto_fix_job(file_hash: str, req: ValidateSequenceRequest):
+    """Run Auto-Fix as a cancellable background job."""
+    _load_raw_cached_result(file_hash)
+    job_id = f"fix_{str(uuid.uuid4())[:8]}"
+    snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued Auto-Fix"))
+
+    def _run():
+        try:
+            _update_job(job_id, status="checking", progress=15.0, stage="Diagnosing & repairing sequence")
+            out = _run_auto_fix_core(
+                file_hash,
+                req,
+                cancel_check=lambda: _is_job_cancelled(job_id),
+            )
+            _job_manager.cache_auto_fix_result(job_id, out)
+            unres = int(out.get("unresolved_count", 0))
+            _update_job(job_id, status="done", progress=100.0, stage=f"Auto-Fix complete ({unres} issue(s) remaining)")
+        except Exception as exc:
+            is_cancel = _is_job_cancelled(job_id)
+            _update_job(
+                job_id,
+                status="cancelled" if is_cancel else "error",
+                error=str(exc),
+                stage="Cancelled" if is_cancel else "Auto-Fix failed",
+            )
+        finally:
+            _discard_cancelled(job_id)
+
+    _executor.submit(_run)
+    return snap
+
+
+@app.get("/api/jobs/{job_id}/auto-fix-result")
+def get_auto_fix_result(job_id: str):
+    out = _job_manager.get_auto_fix_result(job_id)
+    if out is None:
+        raise HTTPException(status_code=404, detail="Auto-Fix result not found")
     return out
 
 

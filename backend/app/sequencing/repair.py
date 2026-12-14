@@ -227,6 +227,7 @@ def validate_manual_sequence(
     steps: list[AssemblyStep],
     settings: Optional[ProjectSettings] = None,
     up_axis: Optional[UpAxisChoice] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """
     Validate user-edited/manual sequence steps using the shared feasibility checker (`_check_part_feasibility`)
@@ -269,6 +270,7 @@ def validate_manual_sequence(
     units_ordered, ctx = _get_cached_solver_context(
         units, cache_dir, file_hash, glb_files, eff_tol, eff_up,
         build_axis=(settings.build_axis if settings else None),
+        cancel_check=cancel_check,
     )
     mesh_cache, intersector_cache, boxes, _c, geom, adj, enclosed_by, encloses, pts_list, unit_leaf_records, _pax = ctx
 
@@ -385,6 +387,8 @@ def validate_manual_sequence(
         return ordered_out
 
     for st_num, st in enumerate(steps, start=1):
+        if cancel_check and cancel_check():
+            raise RuntimeError("Validation cancelled by user.")
         step_indices: set[int] = set()
         raw_pairs: list[tuple[StepPart, Optional[int], np.ndarray]] = []
         for sp in st.parts:
@@ -781,6 +785,7 @@ def diagnose_and_fix_sequence(
     units_ordered, ctx = _get_cached_solver_context(
         units, cache_dir, file_hash, glb_files, eff_tol, eff_up,
         build_axis=(settings.build_axis if settings else None),
+        cancel_check=cancel_check,
     )
     mesh_cache, intersector_cache, boxes, centers, geom, adj, enclosed_by, encloses, pts_list, unit_leaf_records, principal_axes = ctx
 
@@ -844,8 +849,30 @@ def diagnose_and_fix_sequence(
     ]
 
     cur_repair_report = simulation_report
+    cur_validation_cache: dict[str, dict] = {}
+
+    def _get_val(cand_steps: list[AssemblyStep]) -> dict:
+        sig = _sequence_signature(cand_steps)
+        cached_v = cur_validation_cache.get(sig)
+        if cached_v is not None:
+            return cached_v
+        v = validate_manual_sequence(
+            tree,
+            cache_dir,
+            file_hash,
+            glb_files,
+            cand_steps,
+            settings=settings,
+            up_axis=eff_up,
+            cancel_check=cancel_check,
+        )
+        cur_validation_cache[sig] = v
+        return v
+
     def _commit_simulated_repair(candidate: list[AssemblyStep], rung: str) -> bool:
         nonlocal cur_repair_report, iteration_cap_hit
+        if cancel_check and cancel_check():
+            raise RuntimeError("Auto-fix cancelled by user.")
         if repair_iterations >= MAX_REPAIR_ITERS:
             iteration_cap_hit = True
             rung3_skips.append(f"{rung}: repair iteration limit reached")
@@ -887,6 +914,7 @@ def diagnose_and_fix_sequence(
                     work_steps,
                     settings=effective_settings,
                     state_source="live_request",
+                    cancel_check=cancel_check,
                 )
                 if cur_repair_report.step_state_hash != expected_current_hash:
                     rung3_skips.append(f"{rung}: current-state simulation hash did not match; repair rejected")
@@ -900,18 +928,17 @@ def diagnose_and_fix_sequence(
                 candidate,
                 settings=effective_settings,
                 state_source="live_request",
+                cancel_check=cancel_check,
             )
             expected_candidate_hash = compute_step_state_hash(tree, candidate, effective_settings)
             if new_report.step_state_hash != expected_candidate_hash:
                 rung3_skips.append(f"{rung}: candidate simulation hash did not match; repair rejected")
                 return False
-            old_validation = validate_manual_sequence(
-                tree, cache_dir, file_hash, glb_files, work_steps, settings=effective_settings, up_axis=eff_up
-            )
-            new_validation = validate_manual_sequence(
-                tree, cache_dir, file_hash, glb_files, candidate, settings=effective_settings, up_axis=eff_up
-            )
+            old_validation = _get_val(work_steps)
+            new_validation = _get_val(candidate)
         except Exception as exc:
+            if cancel_check and cancel_check():
+                raise
             rung3_skips.append(f"{rung}: re-simulation or validation failed; repair rejected: {exc}")
             return False
         old_red = int(getattr(cur_repair_report, "red_count", 0))
@@ -942,12 +969,16 @@ def diagnose_and_fix_sequence(
 
     # Route obvious process failures before entering the generic rung ladder.
     if cur_repair_report is not None:
+        sim_preroute_iters = 0
         for step_report in getattr(cur_repair_report, "steps", []) or []:
-            if repair_iterations >= MAX_REPAIR_ITERS:
-                iteration_cap_hit = True
-                rung3_skips.append(f"Repair iteration limit ({MAX_REPAIR_ITERS}) reached; remaining candidates were not attempted.")
+            if repair_iterations >= MAX_REPAIR_ITERS or sim_preroute_iters >= 2:
+                if repair_iterations >= MAX_REPAIR_ITERS:
+                    iteration_cap_hit = True
+                    rung3_skips.append(f"Repair iteration limit ({MAX_REPAIR_ITERS}) reached; remaining candidates were not attempted.")
                 break
             for pr in getattr(step_report, "parts", []) or []:
+                if repair_iterations >= MAX_REPAIR_ITERS or sim_preroute_iters >= 2:
+                    break
                 if getattr(pr, "verdict", "green") not in {"red", "amber"}:
                     continue
                 ui = getattr(pr, "unit_id", "")
@@ -957,7 +988,7 @@ def diagnose_and_fix_sequence(
                         None,
                     )
                     host_ids = list(getattr(pr, "tool_cone_blockers", []) or [])
-                    if source_i is not None:
+                    if source_i is not None and not work_steps[source_i].locked:
                         repaired = [st.model_copy(deep=True) for st in work_steps]
                         repaired_source = next((st for st in repaired if any(sp.unit_id == ui for sp in st.parts)), None)
                         repaired_part = next((sp for sp in repaired_source.parts if sp.unit_id == ui), None) if repaired_source else None
@@ -966,40 +997,64 @@ def diagnose_and_fix_sequence(
                             host_i = next((s_i for s_i, st in enumerate(repaired) if any(sp.unit_id == host_id for sp in st.parts)), None)
                             if host_i is not None:
                                 target_i = max(target_i, host_i + 1)
-                        if repaired_source is not None and repaired_part is not None and target_i != source_i:
+                        target_i = min(len(repaired) - 1, target_i)
+                        if repaired_source is not None and repaired_part is not None and target_i != source_i and not repaired[target_i].locked:
                             repaired_source.parts.remove(repaired_part)
-                            target_i = min(len(repaired) - 1, target_i)
                             repaired[target_i].parts.insert(0, repaired_part)
                             if _commit_simulated_repair(repaired, "Rung 2/3 fastener/tool repair"):
                                 work_steps = repaired
                                 repair_iterations += 1
+                                sim_preroute_iters += 1
                                 rung2_moved += 1
                 if getattr(pr, "supported", True) is False:
-                    placed_hosts = {
-                        sp.unit_id
-                        for si, st in enumerate(work_steps)
-                        for sp in st.parts
-                        if si <= int(getattr(step_report, "step_number", 1)) - 1
-                    }
                     source_i = next(
                         (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
                         None,
                     )
-                    if source_i is not None:
-                        candidate = work_steps[source_i].parts
-                        part_obj = next((sp for sp in candidate if sp.unit_id == ui), None)
-                        if part_obj is not None:
+                    if source_i is not None and not work_steps[source_i].locked:
+                        u_idx = idx_by_unit_id.get(ui)
+                        support_neighbors = (
+                            (set(holders[u_idx]) | set(adj.get(u_idx, [])))
+                            if u_idx is not None
+                            else set()
+                        )
+                        support_ids = {units_ordered[nb].id for nb in support_neighbors if 0 <= nb < len(units_ordered)}
+                        later_support_i = max(
+                            (
+                                s_i
+                                for s_i, st in enumerate(work_steps)
+                                if s_i > source_i and any(sp.unit_id in support_ids for sp in st.parts)
+                            ),
+                            default=None,
+                        )
+                        candidate_targets = []
+                        if later_support_i is not None:
+                            candidate_targets.append(min(len(work_steps) - 1, later_support_i + 1))
+                        candidate_targets.append(min(len(work_steps) - 1, source_i + 1))
+                        moved_ok = False
+                        for target in dict.fromkeys(candidate_targets):
+                            if target == source_i or work_steps[target].locked:
+                                continue
                             repaired = [st.model_copy(deep=True) for st in work_steps]
-                            repaired_source = next((st for st in repaired if any(sp.unit_id == ui for sp in st.parts)), None)
-                            if repaired_source is not None:
-                                repaired_part = next(sp for sp in repaired_source.parts if sp.unit_id == ui)
+                            repaired_source = repaired[source_i]
+                            repaired_part = next((sp for sp in repaired_source.parts if sp.unit_id == ui), None)
+                            if repaired_part is not None:
                                 repaired_source.parts.remove(repaired_part)
-                                target = min(len(repaired) - 1, source_i + 1)
                                 repaired[target].parts.insert(0, repaired_part)
                                 if _commit_simulated_repair(repaired, "Rung 2 floating-part move"):
                                     work_steps = repaired
                                     repair_iterations += 1
+                                    sim_preroute_iters += 1
                                     rung2_moved += 1
+                                    moved_ok = True
+                                    break
+                        if not moved_ok:
+                            work_steps[source_i] = work_steps[source_i].model_copy(
+                                update={
+                                    "requires_loose_fit": True,
+                                    "gate_check": work_steps[source_i].gate_check or "Temporary support / fixture required",
+                                }
+                            )
                 if getattr(pr, "local_interference_mm", 0.0) > eff_tol:
                     rung3_skips.append(
                         f"{getattr(pr, 'part_no', ui)}: True physical interlock — group as subassembly or accept manual fit"
@@ -1033,9 +1088,13 @@ def diagnose_and_fix_sequence(
         locked_blocked = 0
         placed: set[int] = set()
         for st in cur_steps:
+            if cancel_check and cancel_check():
+                raise RuntimeError("Auto-fix cancelled by user.")
             prior_in_step: set[int] = set()
             st_indices: set[int] = set()
             for p_i, sp in enumerate(st.parts):
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Auto-fix cancelled by user.")
                 ui = _u_idx_for_part(sp)
                 if ui is None:
                     continue
@@ -1241,6 +1300,8 @@ def diagnose_and_fix_sequence(
     s_i = 0
     max_rung3_deferrals = 16
     while s_i < len(work_steps) and rung3_deferred < max_rung3_deferrals:
+        if cancel_check and cancel_check():
+            raise RuntimeError("Auto-fix cancelled by user.")
         st = work_steps[s_i]
         step_indices = {ui for sp in st.parts for ui in [_u_idx_for_part(sp)] if ui is not None}
         if st.locked:
@@ -1638,6 +1699,8 @@ def diagnose_and_fix_sequence(
             step_indices = {ui for sp in st.parts for ui in [_u_idx_for_part(sp)] if ui is not None}
             if not st.locked:
                 for p_i, sp in enumerate(st.parts):
+                    if cancel_check and cancel_check():
+                        raise RuntimeError("Auto-fix cancelled by user.")
                     ui = _u_idx_for_part(sp)
                     if ui is None:
                         continue
@@ -1698,9 +1761,7 @@ def diagnose_and_fix_sequence(
             if ui is not None:
                 placed_boxes_all.append(boxes[ui])
 
-    val = validate_manual_sequence(
-        tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
-    )
+    val = _get_val(work_steps)
     if _sequence_signature(work_steps) != _sequence_signature(safe_steps_before_generic):
         if repair_iterations >= MAX_REPAIR_ITERS:
             iteration_cap_hit = True
@@ -1708,9 +1769,7 @@ def diagnose_and_fix_sequence(
                 f"Repair iteration limit ({MAX_REPAIR_ITERS}) reached; final candidate was not committed."
             )
             work_steps = safe_steps_before_generic
-            val = validate_manual_sequence(
-                tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
-            )
+            val = _get_val(work_steps)
         else:
             try:
                 from ..simulator import compute_step_state_hash, simulate_sequence
@@ -1732,9 +1791,7 @@ def diagnose_and_fix_sequence(
                         f"Final repair blocked because locked step {', '.join(locked_titles[:2]) or '(unnamed)'} changed."
                     )
                     work_steps = safe_steps_before_generic
-                    val = validate_manual_sequence(
-                        tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
-                    )
+                    val = _get_val(work_steps)
                 else:
                     baseline_hash = compute_step_state_hash(tree, safe_steps_before_generic, effective_settings)
                     baseline_report = cur_repair_report
@@ -1747,6 +1804,7 @@ def diagnose_and_fix_sequence(
                             safe_steps_before_generic,
                             settings=effective_settings,
                             state_source="live_request",
+                            cancel_check=cancel_check,
                         )
                     candidate_report = simulate_sequence(
                         tree,
@@ -1756,16 +1814,9 @@ def diagnose_and_fix_sequence(
                         work_steps,
                         settings=effective_settings,
                         state_source="live_request",
+                        cancel_check=cancel_check,
                     )
-                    baseline_validation = validate_manual_sequence(
-                        tree,
-                        cache_dir,
-                        file_hash,
-                        glb_files,
-                        safe_steps_before_generic,
-                        settings=effective_settings,
-                        up_axis=eff_up,
-                    )
+                    baseline_validation = _get_val(safe_steps_before_generic)
                     if (
                         baseline_report.step_state_hash != baseline_hash
                         or candidate_report.step_state_hash
@@ -1788,18 +1839,16 @@ def diagnose_and_fix_sequence(
                                 f"final_repair: amber {int(baseline_report.amber_count)}->{int(candidate_report.amber_count)}"
                             )
                         work_steps = safe_steps_before_generic
-                        val = validate_manual_sequence(
-                            tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
-                        )
+                        val = _get_val(work_steps)
                     else:
                         cur_repair_report = candidate_report
                         repair_iterations += 1
             except Exception as exc:
+                if cancel_check and cancel_check():
+                    raise
                 rung3_skips.append(f"Final repair rolled back because simulation could not verify it: {exc}")
                 work_steps = safe_steps_before_generic
-                val = validate_manual_sequence(
-                    tree, cache_dir, file_hash, glb_files, work_steps, settings=settings, up_axis=eff_up
-                )
+                val = _get_val(work_steps)
 
     # Rung 6: Build transparent escalation summary covering every rung that ran
     rung_summary: list[str] = [

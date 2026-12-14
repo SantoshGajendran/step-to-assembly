@@ -1,34 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Upload,
-  Layers,
-  FolderTree,
-  ListOrdered,
   AlertTriangle,
   FileDown,
-  FileSpreadsheet,
-  ImageDown,
   Save,
   RotateCcw,
   Settings,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   FolderClock,
   Trash2,
   Copy,
   X,
-  Search,
   Box,
-  Eye,
-  EyeOff,
-  GitCompare,
   ShieldCheck,
 } from 'lucide-react';
 import { CadViewer, BuildPlaybackState, RecordViewState } from './components/CadViewer';
-import { AssemblyTree } from './components/AssemblyTree';
-import { SubassemblyPanel } from './components/SubassemblyPanel';
-import { StepTimeline } from './components/StepTimeline';
-import { ActiveStepInspector, SequenceTriagePanel, StepListEditor } from './components/StepEditorPanel';
+import { HudTopLeft, HudTopCenter } from './components/CanvasHUDContent';
+import { ActiveStepInspector } from './components/StepEditorPanel';
 import { ExportPdfModal } from './components/ExportPdfModal';
 import { GlobalLoadingIndicator } from './components/GlobalLoadingIndicator';
 import type { GlobalLoadingTask } from './components/GlobalLoadingIndicator';
@@ -36,41 +25,31 @@ import { LiveSheetPreview } from './components/LiveSheetPreview';
 import { RevisionDiffModal } from './components/RevisionDiffModal';
 import { ConfirmActionModal } from './components/ConfirmActionModal';
 import { CompareBuildsModal } from './components/CompareBuildsModal';
-import { BaseAxisBanner } from './components/recording/BaseAxisBanner';
-import {
-  AutoRecordGranularity,
-  BaseSuggestion,
-  RecordSequencePanel,
-  SelectionLevel,
-} from './components/RecordSequencePanel';
-import { BuildPlaybackBar, PlaybackOverlays } from './components/BuildPlaybackBar';
+import { SelectionLevel } from './components/RecordSequencePanel';
+import type { PlaybackOverlays } from './components/BuildPlaybackBar';
+import { SetupStagePanel, SetupPanelTab } from './components/SetupStagePanel';
+import { SequenceStagePanel } from './components/SequenceStagePanel';
+import { ReviewStagePanel } from './components/ReviewStagePanel';
+import { ExportStagePanel } from './components/ExportStagePanel';
+import { TimelineTransport } from './components/TimelineTransport';
+import { HomeView } from './components/HomeView';
+import { ProjectSettingsModal } from './components/ProjectSettingsModal';
+import { BomMetaModal } from './components/BomMetaModal';
 import type {
   AssemblyNode,
   AssemblyStep,
   BuildVariant,
-  CategoryProfileChoice,
-  ExportLanguage,
   ExportReadinessReport,
   HealthInfo,
   ImportResult,
   JobStatus,
-  JointSpec,
-  PartMeta,
   ProjectDraft,
   ProjectSettings,
-  ProjectSummary,
-  SequenceConstraint,
-  PrecedenceDAG,
   SequenceDiagnosticIssue,
-  SequenceStrategyChoice,
-  SimulationBadge,
   SimulationPathSegment,
-  SimulationReport,
   StepCamera,
   StepPart,
-  StrategyScore,
   SubassemblySpec,
-  UnitChoice,
   UpAxisChoice,
 } from './types';
 import { loadUserPreferences, saveUserPreferences } from './utils/preferences';
@@ -85,6 +64,94 @@ function gatherLeafNodes(node: AssemblyNode): AssemblyNode[] {
   return node.children.flatMap(gatherLeafNodes);
 }
 
+function createStepListOps(
+  stepsList: AssemblyStep[],
+  currentIdx: number | null,
+  setCurrentIdx: (idx: number) => void,
+  commitSteps: (next: AssemblyStep[], recordUndo?: boolean) => void,
+  filterEmptySteps = false
+) {
+  return {
+    movePart: (fromIdx: number, unitId: string, toIdx: number) => {
+      if (stepsList[fromIdx]?.locked || stepsList[toIdx]?.locked) return;
+      const next = stepsList.map((s) => ({ ...s, parts: [...s.parts] }));
+      const pIdx = next[fromIdx]?.parts.findIndex((p) => p.unit_id === unitId) ?? -1;
+      if (pIdx < 0) return;
+      const targetStepRef = next[toIdx];
+      const activeStepRef = currentIdx !== null ? next[currentIdx] : null;
+      const [moved] = next[fromIdx].parts.splice(pIdx, 1);
+      next[toIdx].parts.push({ ...moved, manual_insertion: false, manual_fingerprint: null });
+      const filtered = filterEmptySteps
+        ? next.filter((s, idx) => idx === toIdx || s.parts.length > 0)
+        : next.filter((s) => s.parts.length > 0);
+      commitSteps(filtered, true);
+      if (activeStepRef) {
+        const keptIdx = filtered.indexOf(activeStepRef);
+        setCurrentIdx(keptIdx >= 0 ? keptIdx : Math.max(0, filtered.indexOf(targetStepRef)));
+      }
+    },
+    reorderStep: (idx: number, delta: -1 | 1) => {
+      const target = idx + delta;
+      if (target < 0 || target >= stepsList.length) return;
+      if (stepsList[idx]?.locked || stepsList[target]?.locked) return;
+      const next = [...stepsList];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      commitSteps(next, true);
+      setCurrentIdx(target);
+    },
+    splitStep: (idx: number) => {
+      const cur = stepsList[idx];
+      if (!cur || cur.locked || cur.parts.length < 2) return;
+      const mid = Math.ceil(cur.parts.length / 2);
+      const s1 = { ...cur, source: 'manual' as const, parts: cur.parts.slice(0, mid) };
+      const s2 = {
+        ...cur,
+        source: 'manual' as const,
+        title: `${cur.title} (part 2)`,
+        parts: cur.parts.slice(mid),
+      };
+      const next = [...stepsList];
+      next.splice(idx, 1, s1, s2);
+      commitSteps(next, true);
+    },
+    mergeNext: (idx: number) => {
+      if (idx >= stepsList.length - 1) return;
+      if (stepsList[idx]?.locked || stepsList[idx + 1]?.locked) return;
+      const next = [...stepsList];
+      const merged = {
+        ...next[idx],
+        source: 'manual' as const,
+        parts: [...next[idx].parts, ...next[idx + 1].parts],
+      };
+      next.splice(idx, 2, merged);
+      commitSteps(next, true);
+    },
+    toggleLock: (idx: number) => {
+      const next = stepsList.map((step, index) =>
+        index === idx ? { ...step, locked: !step.locked } : step
+      );
+      commitSteps(next, true);
+    },
+    removePart: (stepIdx: number, unitId: string) => {
+      const next = stepsList
+        .map((s, i) => (i === stepIdx ? { ...s, parts: s.parts.filter((p) => p.unit_id !== unitId) } : s))
+        .filter((s) => s.parts.length > 0);
+      commitSteps(next, true);
+      const baseIdx = currentIdx ?? 0;
+      setCurrentIdx(Math.max(0, Math.min(baseIdx, Math.max(0, next.length - 1))));
+    },
+  };
+}
+
+type PanelSectionId = 'prepare' | 'steps' | 'checks' | 'export';
+
+const WORKFLOW_STAGES: ReadonlyArray<{ id: PanelSectionId; num: number; shortLabel: string; fullTitle: string }> = [
+  { id: 'prepare', num: 1, shortLabel: 'Prepare', fullTitle: 'Prepare Model' },
+  { id: 'steps', num: 2, shortLabel: 'Steps', fullTitle: 'Assembly Steps' },
+  { id: 'checks', num: 3, shortLabel: 'Verify', fullTitle: 'Check & Simulate' },
+  { id: 'export', num: 4, shortLabel: 'Export', fullTitle: 'Preview & Export' },
+];
+
 export function App() {
   const [job, setJob] = useState<JobStatus | null>(null);
   const [exportJob, setExportJob] = useState<JobStatus | null>(null);
@@ -93,14 +160,24 @@ export function App() {
   const [revisionDiffLoading, setRevisionDiffLoading] = useState<string | null>(null);
   const [exportReadinessLoading, setExportReadinessLoading] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
-  const [tab, setTab] = useState<'steps' | 'subs' | 'tree'>('steps');
-  const [workflowStage, setWorkflowStage] = useState<'setup' | 'sequence' | 'review' | 'export'>('setup');
+  const [partThumbnails, setPartThumbnails] = useState<Record<string, string>>({});
+  const [tab, setTab] = useState<'steps' | 'tree' | 'mounting'>('steps');
+  const [activePanelSection, setActivePanelSectionRaw] = useState<PanelSectionId>('prepare');
+  const [stageSlideDir, setStageSlideDir] = useState<'forward' | 'backward'>('forward');
+  const setActivePanelSection = (next: PanelSectionId) => {
+    const curIdx = WORKFLOW_STAGES.findIndex((s) => s.id === activePanelSection);
+    const nextIdx = WORKFLOW_STAGES.findIndex((s) => s.id === next);
+    if (nextIdx !== curIdx) {
+      setStageSlideDir(nextIdx > curIdx ? 'forward' : 'backward');
+    }
+    setActivePanelSectionRaw(next);
+  };
   const [exportInitialMode, setExportInitialMode] = useState<'static' | '3d'>('static');
   const [stageExportReadiness, setStageExportReadiness] = useState<ExportReadinessReport | null>(null);
   const [stageExportReadinessError, setStageExportReadinessError] = useState<string | null>(null);
   const [stageExportReadinessLoading, setStageExportReadinessLoading] = useState(false);
   const [stageExportReadinessRetryKey, setStageExportReadinessRetryKey] = useState(0);
-  const [setupPanelTab, setSetupPanelTab] = useState<'overview' | 'parts' | 'joints'>('overview');
+  const [setupPanelTab, setSetupPanelTab] = useState<SetupPanelTab>('orientation');
   const [settingsSection, setSettingsSection] = useState<'document' | 'assembly' | 'sequence' | 'advanced'>('document');
   const [stepsPaneWidth, setStepsPaneWidth] = useState(() => {
     const width = loadUserPreferences().steps_pane_width ?? 360;
@@ -125,24 +202,12 @@ export function App() {
   const [healthHints, setHealthHints] = useState<string[]>([]);
   const [healthData, setHealthData] = useState<HealthInfo | null>(null);
   const [advancedMode, setAdvancedMode] = useState<boolean>(() => Boolean(loadUserPreferences().advanced_mode));
-  const [showAllChecks, setShowAllChecks] = useState(false);
   const [dragOverUpload, setDragOverUpload] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [showBomMetaModal, setShowBomMetaModal] = useState(false);
-  const [bomPreviewData, setBomPreviewData] = useState<{
-    matched: Array<{ csv_part_no: string; matched_part_no: string; role?: string | null }>;
-    unmatched: Array<{ part_no: string; reason: string }>;
-    proposed_role_overrides: Record<string, 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door' | 'fastener'>;
-    proposed_part_metadata: Record<string, PartMeta>;
-  } | null>(null);
   const [showSheetPreview, setShowSheetPreview] = useState(false);
   const [showRevDiffModal, setShowRevDiffModal] = useState(false);
   const [showCompareBuildsModal, setShowCompareBuildsModal] = useState(false);
-  const [variantDialog, setVariantDialog] = useState<{
-    mode: 'create' | 'rename';
-    name: string;
-    sourceMode: 'duplicate' | 'baseline' | 'empty';
-  } | null>(null);
   const [confirmModal, setConfirmModal] = useState<{
     isOpen: boolean;
     title: string;
@@ -154,11 +219,10 @@ export function App() {
     secondaryAction?: { label: string; onClick: () => void; icon?: React.ReactNode };
     showSecondaryAction?: boolean;
   } | null>(null);
-  const [unnamedRenameId, setUnnamedRenameId] = useState<string | null>(null);
-  const [unnamedRenameText, setUnnamedRenameText] = useState('');
   const [validatingSeq, setValidatingSeq] = useState(false);
   const [autoFixing, setAutoFixing] = useState(false);
-  const [validatedSequenceFingerprint, setValidatedSequenceFingerprint] = useState<string | null>(null);
+  const [autoFixJob, setAutoFixJob] = useState<JobStatus | null>(null);
+  const autoFixAbortRef = useRef<AbortController | null>(null);
   const [reachableNextUnitIds, setReachableNextUnitIds] = useState<string[]>([]);
   const [selectedGizmoUnitId, setSelectedGizmoUnitId] = useState<string | null>(null);
   const [gizmoCollisionFree, setGizmoCollisionFree] = useState<boolean | null>(null);
@@ -166,11 +230,6 @@ export function App() {
   const [hardwareClusters, setHardwareClusters] = useState<
     Array<{ part_no: string; mesh_id: string; count: number; leaf_ids: string[] }>
   >([]);
-  const [constraintKind, setConstraintKind] = useState<SequenceConstraint['kind']>('before');
-  const [constraintA, setConstraintA] = useState('');
-  const [constraintB, setConstraintB] = useState('');
-  const [constraintMembers, setConstraintMembers] = useState<string[]>([]);
-  const [carryoverSourceHash, setCarryoverSourceHash] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const workbenchRef = useRef<HTMLDivElement>(null);
   const thumbCapturedRef = useRef<Set<string>>(new Set());
@@ -184,9 +243,9 @@ export function App() {
     return () => window.removeEventListener('resize', updateViewportWidth);
   }, []);
 
-  const selectWorkspaceTab = (nextTab: 'steps' | 'subs' | 'tree') => {
+  const selectWorkspaceTab = (nextTab: 'steps' | 'tree' | 'mounting') => {
     setTab(nextTab);
-    setWorkflowStage('sequence');
+    setActivePanelSection('steps');
     if (viewportWidth < 1100) setStepsDrawerOpen(true);
   };
 
@@ -278,18 +337,21 @@ export function App() {
     nodeById,
     leafToSubOrUnit,
     defaultPartByUnitId,
+    leafMeshIdByLeafId,
     modelDiagMm,
   } = useMemo(() => {
     const leaves: AssemblyNode[] = [];
     const byId = new Map<string, AssemblyNode>();
     const l2sub = new Map<string, AssemblyNode>();
     const dp = new Map<string, StepPart>();
+    const lMesh: Record<string, string> = {};
     if (!result) {
       return {
         allLeaves: leaves,
         nodeById: byId,
         leafToSubOrUnit: l2sub,
         defaultPartByUnitId: dp,
+        leafMeshIdByLeafId: lMesh,
         modelDiagMm: 1000,
       };
     }
@@ -299,6 +361,7 @@ export function App() {
       if (node.node_type === 'part') {
         leaves.push(node);
         l2sub.set(node.id, nextSub ?? node);
+        if (node.mesh_id) lMesh[node.id] = node.mesh_id;
       }
       for (const c of node.children) walkTree(c, nextSub);
     };
@@ -318,6 +381,7 @@ export function App() {
       nodeById: byId,
       leafToSubOrUnit: l2sub,
       defaultPartByUnitId: dp,
+      leafMeshIdByLeafId: lMesh,
       modelDiagMm: diag,
     };
   }, [result]);
@@ -362,10 +426,15 @@ export function App() {
     unhideAllLeaves,
   } = useViewportSelection(nodeById, gatherLeafNodes);
 
-  // C1: Click-to-sequence recording state
+  // C1: Click-to-sequence picking toggle (within unified Steps workspace)
   const [recordMode, setRecordMode] = useState(false);
-  const [recStepIdx, setRecStepIdx] = useState(0);
-  const [baseSuggestion, setBaseSuggestion] = useState<BaseSuggestion | null>(null);
+  const [baseSuggestion, setBaseSuggestion] = useState<{
+    unit_id: string | null;
+    part_no?: string;
+    step_name?: string;
+    instance_path?: string;
+    volume_mm3?: number;
+  } | null>(null);
 
   // C2: Build-from-scratch playback state
   const [buildPlaybackMode, setBuildPlaybackMode] = useState(false);
@@ -389,12 +458,12 @@ export function App() {
 
   const activeSteps = useMemo(() => {
     if (!result) return [];
-    if (sequenceSource === 'recorded' && recordedSteps.length > 0) return recordedSteps;
+    if (sequenceSource === 'recorded') return recordedSteps;
     return result.steps;
   }, [result, sequenceSource, recordedSteps]);
 
   useEffect(() => {
-    if (!result || workflowStage !== 'export') return;
+    if (!result || activePanelSection !== 'export') return;
     const controller = new AbortController();
     setStageExportReadinessLoading(true);
     setStageExportReadiness(null);
@@ -422,7 +491,7 @@ export function App() {
         if (!controller.signal.aborted) setStageExportReadinessLoading(false);
       });
     return () => controller.abort();
-  }, [result, workflowStage, sequenceSource, activeVariantId, activeSteps, stageExportReadinessRetryKey]);
+  }, [result, activePanelSection, sequenceSource, activeVariantId, activeSteps, stageExportReadinessRetryKey]);
 
   const {
     simJob,
@@ -490,8 +559,6 @@ export function App() {
     setForcedPrecedence,
     deadlockSccs,
     setDeadlockSccs,
-    precedenceDag,
-    setPrecedenceDag,
     validationNote,
     setValidationNote,
     autoRecordTokenRef,
@@ -528,8 +595,9 @@ export function App() {
     }
 
     setResult(hydrated);
-    setWorkflowStage('setup');
-    setSetupPanelTab('overview');
+    setPartThumbnails({});
+    setActivePanelSection(hydrated.settings.anchor_unit_id ? 'steps' : 'prepare');
+    setSetupPanelTab('orientation');
     setTab('steps');
     setStepsDrawerOpen(false);
     setRecordMode(false);
@@ -537,10 +605,6 @@ export function App() {
     setActiveSub(null);
     setDirty(false);
     setPendingUpAxisFrom(null);
-    setConstraintKind('before');
-    setConstraintA('');
-    setConstraintB('');
-    setConstraintMembers([]);
     setSaveMsg(null);
     setImportError(null);
     setSequenceDiagnostics([]);
@@ -573,7 +637,6 @@ export function App() {
         if (d?.badges) setVariantBadges(d.badges);
       })
       .catch(() => {});
-    setRecStepIdx(0);
     setUndoStack([]);
     setRedoStack([]);
     setJustAddedUnitIds(new Set());
@@ -585,7 +648,6 @@ export function App() {
     setAutoRecordJob(null);
     setPendingDraft(null);
     setValidationNote(null);
-    setValidatedSequenceFingerprint(null);
     setReachableNextUnitIds([]);
     setSelectedGizmoUnitId(null);
     setGizmoCollisionFree(null);
@@ -1085,56 +1147,6 @@ export function App() {
     });
   };
 
-  const resetSequenceOnly = async () => {
-    if (!result) return;
-    showConfirmModal({
-      title: 'Reset Sequence Only?',
-      scopeSummary: 'This will clear the recorded sequence while preserving all project settings and metadata.',
-      consequences: [
-        'Recorded sequence steps will be cleared',
-        'Role overrides, joints, learned rules, and BOM metadata stay intact',
-        'Active view will switch back to the auto-inferred baseline',
-      ],
-      confirmLabel: 'Reset Sequence',
-      danger: true,
-      onConfirm: async () => {
-        if (!result) return;
-        const res = await fetch(`/api/project/${result.file_hash}/reset-sequence`, { method: 'POST' });
-        if (res.ok) {
-          const updated: ImportResult = await res.json();
-          setResult(updated);
-          setRecordedSteps([]);
-          setSequenceSource('automatic');
-          setActiveStepIdx(null);
-          setRecStepIdx(0);
-          setJustAddedUnitIds(new Set());
-          setHighlightedLeafIds(new Set());
-          setAutoRecordWarnings([]);
-          setSequenceDiagnostics([]);
-          setStrategyScores([]);
-          setSelectedStrategy(null);
-          setRungSummary([]);
-          setRawWarningsCount(0);
-          setAcceptedManualCount(0);
-          setValidationNote(null);
-          setDirty(false);
-          setSaveMsg('Sequence reset (settings preserved)');
-        } else {
-          const payload = await res.json().catch(() => null);
-          setApiError('Failed to reset sequence', payload);
-        }
-      },
-      secondaryAction: {
-        label: 'Save First',
-        onClick: () => {
-          void saveProject();
-        },
-        icon: <Save size={14} />,
-      },
-      showSecondaryAction: true,
-    });
-  };
-
   const handleQuickRotateUpAxis = async (nextAxis: UpAxisChoice) => {
     if (!result) return;
     const prevAxis = result.settings.up_axis;
@@ -1439,7 +1451,6 @@ export function App() {
         setStrategyScores(targetBv.strategy_alternatives);
       }
       setActiveStepIdx(null);
-      setRecStepIdx(0);
     };
     if (!dirty) {
       const res = await fetch(`/api/project/${result.file_hash}/variants/${encodeURIComponent(nextVid)}`, {
@@ -1591,8 +1602,9 @@ export function App() {
     if (!result) return;
     const renumbered = nextSteps.map((s, idx) => ({ ...s, step_number: idx + 1 }));
     setResult((current) => current ? { ...current, mounting_tree: null, state_hash: '' } : current);
-    if (sequenceSource === 'recorded' && recordedSteps.length > 0) {
-      pushRecordedSteps(renumbered);
+    if (sequenceSource === 'recorded') {
+      if (recordUndo) pushRecordedSteps(renumbered);
+      else setRecordedSteps(renumbered);
     } else {
       if (recordUndo) pushGlobalSnap();
       setResult({ ...result, steps: renumbered });
@@ -1676,8 +1688,20 @@ export function App() {
     }
     setLocateStepIdx(foundStep);
     setLocateStepTitle(foundStep === null ? null : foundTitle);
+    if (foundStep !== null && !buildPlaybackMode) {
+      setActiveSub(null);
+      setActiveStepIdx(foundStep);
+      if (source === '3d' || source === 'search') {
+        setActivePanelSection('steps');
+        setTab('steps');
+      }
+    }
     if (fitCamera) setFitSelectedSeq((s) => s + 1);
   };
+
+  const locatePartLabel = locateUnitId
+    ? nodeById.get(locateUnitId)?.part_no || nodeById.get(locateUnitId)?.step_name || null
+    : null;
 
   const handleFitSelected = () => {
     if (!locateUnitId) return;
@@ -1692,7 +1716,6 @@ export function App() {
     if (!result || activeSteps.length === 0) return;
     setValidatingSeq(true);
     setValidationNote(null);
-    setValidatedSequenceFingerprint(null);
     setRungSummary([]);
     try {
       const currentRecProv = result.recorded_sequence?.provenance ?? null;
@@ -1735,7 +1758,6 @@ export function App() {
             : prev
         );
       }
-      setValidatedSequenceFingerprint(JSON.stringify(normalizedSteps));
       const sup = data.support_warnings ?? [];
       const ilk = data.interlock_warnings ?? [];
       const reachIds: string[] = Array.isArray(data.reachable_next_unit_ids) ? data.reachable_next_unit_ids : [];
@@ -1748,7 +1770,6 @@ export function App() {
       if (Array.isArray(data.joints)) setDetectedJoints(data.joints);
       setForcedPrecedence(Array.isArray(data.forced_precedence) ? data.forced_precedence : []);
       setDeadlockSccs(Array.isArray(data.deadlock_sccs) ? data.deadlock_sccs : []);
-      setPrecedenceDag(data.precedence_dag ?? null);
       const unres = Number(data.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
       if (unres === 0) {
         setValidationNote(
@@ -1772,18 +1793,47 @@ export function App() {
 
   const handleAutoFixSequence = async () => {
     if (!result || activeSteps.length === 0) return;
+    autoFixAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    autoFixAbortRef.current = ctrl;
     setAutoFixing(true);
+    setAutoFixJob(null);
     try {
-      const res = await fetch(`/api/project/${result.file_hash}/auto-fix`, {
+      const res = await fetch(`/api/project/${result.file_hash}/auto-fix-job`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ steps: activeSteps, settings: result.settings }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err?.detail || `Auto-Fix failed (HTTP ${res.status}).`);
       }
-      const data = await res.json();
+      const jobInit: JobStatus = await res.json();
+      setAutoFixJob(jobInit);
+
+      let data: Record<string, any> | null = null;
+      while (!ctrl.signal.aborted) {
+        const jr = await fetch(`/api/jobs/${jobInit.job_id}`, { signal: ctrl.signal });
+        const jd: JobStatus = await jr.json();
+        setAutoFixJob(jd);
+        if (jd.status === 'done') {
+          const rr = await fetch(`/api/jobs/${jobInit.job_id}/auto-fix-result`, { signal: ctrl.signal });
+          if (!rr.ok) throw new Error('Auto-Fix result could not be loaded.');
+          data = await rr.json();
+          break;
+        }
+        if (jd.status === 'cancelled') {
+          setValidationNote('Auto-Fix cancelled.');
+          setSaveMsg('Auto-Fix cancelled');
+          return;
+        }
+        if (jd.status === 'error') {
+          throw new Error(jd.error || 'Auto-Fix failed. Please retry.');
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (!data) return;
       const normalizedSteps = (data.steps ?? []).map((step: AssemblyStep, index: number) => ({
         ...step,
         step_number: index + 1,
@@ -1802,7 +1852,6 @@ export function App() {
             : prev
         );
       }
-      setValidatedSequenceFingerprint(JSON.stringify(normalizedSteps));
       const sup = data.support_warnings ?? [];
       const ilk = data.interlock_warnings ?? [];
       const reachIds: string[] = Array.isArray(data.reachable_next_unit_ids) ? data.reachable_next_unit_ids : [];
@@ -1816,7 +1865,6 @@ export function App() {
       if (Array.isArray(data.joints)) setDetectedJoints(data.joints);
       setForcedPrecedence(Array.isArray(data.forced_precedence) ? data.forced_precedence : []);
       setDeadlockSccs(Array.isArray(data.deadlock_sccs) ? data.deadlock_sccs : []);
-      setPrecedenceDag(data.precedence_dag ?? null);
       const fixedDirs = Number(data.fixed_directions ?? 0);
       const movedParts = Number(data.reordered_parts ?? 0);
       const unres = Number(data.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
@@ -1825,6 +1873,7 @@ export function App() {
       );
       setSaveMsg(`Auto-Fix complete (${unres} root issue(s) remaining)`);
     } catch (error) {
+      if (ctrl.signal.aborted) return;
       setValidationNote(
         error instanceof Error ? error.message : 'Auto-Fix failed. Please retry.'
       );
@@ -1981,7 +2030,7 @@ export function App() {
 
   const addNodesToRecorded = (nodesToAdd: AssemblyNode[], targetStepIdx?: number, insertAt?: number) => {
     if (nodesToAdd.length === 0) return;
-    const alreadyLeafIds = new Set(recordedSteps.flatMap((s) => s.parts.flatMap((p) => p.leaf_ids)));
+    const alreadyLeafIds = new Set(activeSteps.flatMap((s) => s.parts.flatMap((p) => p.leaf_ids)));
     const newParts: StepPart[] = [];
     const addedUnitIds: string[] = [];
 
@@ -2006,18 +2055,18 @@ export function App() {
     }
     if (newParts.length === 0) return;
 
-    const next = recordedSteps.map((s) => ({ ...s, parts: [...s.parts] }));
-    const sIdx = targetStepIdx ?? recStepIdx;
+    const next = activeSteps.map((s) => ({ ...s, parts: [...s.parts] }));
+    let sIdx = targetStepIdx ?? activeStepIdx ?? 0;
     if (next.length === 0) {
       next.push({
         step_number: 1,
         title: 'Step 1 - Base frame',
-        notes: 'Recorded sequence step 1.',
+        notes: 'Assembly step 1.',
         bom: [],
         parts: [],
         source: 'manual',
       });
-      setRecStepIdx(0);
+      sIdx = 0;
     }
     const clampedIdx = Math.max(0, Math.min(next.length - 1, sIdx));
     if (insertAt !== undefined) {
@@ -2026,10 +2075,11 @@ export function App() {
       next[clampedIdx].parts.push(...newParts);
     }
     next[clampedIdx].source = 'manual';
+    setActiveStepIdx(clampedIdx);
     setHighlightedLeafIds(new Set());
     setJustAddedUnitIds(new Set(addedUnitIds));
     setSelectedSeqUnitId(addedUnitIds[0]);
-    pushRecordedSteps(next);
+    pushRecordedSteps(next.map((s, idx) => ({ ...s, step_number: idx + 1 })));
     setSequenceSource('recorded');
   };
 
@@ -2066,7 +2116,6 @@ export function App() {
         setRecordedSteps([]);
         setSequenceSource('automatic');
         setActiveStepIdx(null);
-        setRecStepIdx(0);
         setJustAddedUnitIds(new Set());
         setHighlightedLeafIds(new Set());
         setAutoRecordWarnings([]);
@@ -2210,9 +2259,8 @@ export function App() {
 
     pushRecordedSteps(next);
     setSequenceSource('recorded');
-    setRecStepIdx(insertAt);
+    setActiveStepIdx(insertAt);
     setValidationNote(null);
-    setValidatedSequenceFingerprint(null);
     setReachableNextUnitIds([]);
     setAutoRecordWarnings([`Grouped ${cluster.count} x ${partNo} into one step. Validate the order before export.`]);
   };
@@ -2365,7 +2413,7 @@ export function App() {
   const recordViewState: RecordViewState = useMemo(() => {
     const seqLeaf = new Set<string>();
     const justLeaf = new Set<string>();
-    for (const st of recordedSteps) {
+    for (const st of activeSteps) {
       for (const p of st.parts) {
         for (const lid of p.leaf_ids) {
           if (justAddedUnitIds.has(p.unit_id)) justLeaf.add(lid);
@@ -2386,13 +2434,9 @@ export function App() {
         if (!result) return;
         const leafNode = nodeById.get(leafId);
         if (!leafNode) return;
-        const alreadyLeaf = new Set(recordedSteps.flatMap((s) => s.parts.flatMap((p) => p.leaf_ids)));
+        const alreadyLeaf = new Set(activeSteps.flatMap((s) => s.parts.flatMap((p) => p.leaf_ids)));
         if (alreadyLeaf.has(leafId)) {
-          const ownerPart = recordedSteps.flatMap((s) => s.parts).find((p) => p.leaf_ids.includes(leafId));
-          if (ownerPart) {
-            setSelectedSeqUnitId(ownerPart.unit_id);
-            setHighlightedLeafIds(new Set(ownerPart.leaf_ids));
-          }
+          handleLocatePart(leafId, false, '3d');
           return;
         }
         if (selectionLevel === 'subassembly') {
@@ -2427,7 +2471,7 @@ export function App() {
     };
   }, [
     recordMode,
-    recordedSteps,
+    activeSteps,
     justAddedUnitIds,
     highlightedLeafIds,
     hiddenLeafIds,
@@ -2440,7 +2484,7 @@ export function App() {
     allLeaves,
     selectionLevel,
     matchIdenticalByGeometry,
-    recStepIdx,
+    activeStepIdx,
   ]);
 
   const suppressedLeafSet = useMemo(
@@ -2459,9 +2503,37 @@ export function App() {
     return out;
   }, [reachableNextUnitIds, nodeById]);
 
+  const inspectorSteps = activeSteps;
+  const inspectorStepIdx = activeStepIdx;
+  const inspectorStep = activeStep;
+
+  const commitInspectorSteps = (nextSteps: AssemblyStep[], recordUndo = true) => {
+    updateActiveSteps(nextSteps, recordUndo);
+  };
+
+  const stepOps = createStepListOps(activeSteps, activeStepIdx, setActiveStepIdx, updateActiveSteps);
+
+  const togglePick3dMode = () => {
+    setActivePanelSection('steps');
+    setTab('steps');
+    setBuildPlaybackMode(false);
+    setBuildPlaying(false);
+    setIsPlaying(false);
+    setActiveSub(null);
+    setRecordMode((picking) => {
+      const next = !picking;
+      if (next && activeStepIdx === null && activeSteps.length > 0) {
+        setActiveStepIdx(0);
+      }
+      if (!next) setHighlightedLeafIds(new Set());
+      return next;
+    });
+    if (viewportWidth < 1100) setStepsDrawerOpen(true);
+  };
+
   const activeGizmoSpec = useMemo(() => {
-    if (!selectedGizmoUnitId || !activeStep || recordMode || buildPlaybackMode || activeSub) return null;
-    const sp = activeStep.parts.find((p) => p.unit_id === selectedGizmoUnitId);
+    if (!selectedGizmoUnitId || !inspectorStep || buildPlaybackMode || activeSub) return null;
+    const sp = inspectorStep.parts.find((p) => p.unit_id === selectedGizmoUnitId);
     if (!sp) return null;
     return {
       unitId: sp.unit_id,
@@ -2471,7 +2543,7 @@ export function App() {
       collisionFree: gizmoCollisionFree ?? (sp.collision_checked ? sp.collision_free : null),
       blockingPartNos: gizmoBlockingParts,
     };
-  }, [selectedGizmoUnitId, activeStep, recordMode, buildPlaybackMode, activeSub, gizmoCollisionFree, gizmoBlockingParts]);
+  }, [selectedGizmoUnitId, inspectorStep, buildPlaybackMode, activeSub, gizmoCollisionFree, gizmoBlockingParts]);
 
   const qaWarningCount = result
     ? result.checks.duplicates.filter((d) => !(result.settings.ignored_qa_keys ?? []).includes(`dup:${d.part_no}`)).length +
@@ -2544,38 +2616,17 @@ export function App() {
     globalLoadingTasks.push({ id: 'sequence-validation', label: 'Validating sequence' });
   }
   if (autoFixing) {
-    globalLoadingTasks.push({ id: 'sequence-auto-fix', label: 'Auto-fixing sequence' });
+    globalLoadingTasks.push({
+      id: autoFixJob ? `auto-fix-${autoFixJob.job_id}` : 'sequence-auto-fix',
+      label: 'Auto-fixing sequence',
+      detail: autoFixJob?.stage,
+      progress: autoFixJob?.progress,
+      cancelJobId: autoFixJob?.job_id,
+    });
   }
 
   const reviewIssueCount = sequenceDiagnostics.filter((issue) => issue.severity !== 'info').length;
   const setupJoints = detectedJoints.length > 0 ? detectedJoints : result?.settings.joints ?? [];
-  const sequenceReviewed =
-    activeSteps.length > 0 &&
-    reviewIssueCount === 0 &&
-    (simBadge?.status === 'passed' ||
-      simBadge?.status === 'passed_with_unchecked' ||
-      validationNote !== null);
-  const nextActionLabel = isJobActive(job)
-    ? 'Importing assembly'
-    : isJobActive(autoRecordJob)
-      ? 'Generating sequence'
-      : isJobActive(exportJob)
-        ? 'Preparing export'
-        : validatingSeq
-          ? 'Validating sequence'
-          : autoFixing
-            ? 'Repairing sequence'
-        : result && !result.settings.anchor_unit_id
-          ? 'Confirm the base and up-axis'
-          : activeSteps.length === 0
-            ? 'Create a sequence'
-            : reviewIssueCount > 0
-              ? `Review ${reviewIssueCount} issue${reviewIssueCount === 1 ? '' : 's'}`
-              : validationNote === null
-                ? 'Run sequence validation'
-                : simBadge?.status === 'stale' || simBadge?.status === 'not_simulated'
-                  ? 'Run simulation'
-                  : 'Preview and export';
   const strategyConformance = result?.recorded_sequence?.provenance?.strategy_conformance;
   const strategyStatusLabel = strategyConformance
     ? {
@@ -2593,31 +2644,10 @@ export function App() {
     : validationNote
       ? validationNote
       : 'Not checked';
-  const stageItems: Array<{ id: 'setup' | 'sequence' | 'review' | 'export'; label: string; detail: string; complete?: boolean; attention?: boolean }> = [
-    {
-      id: 'setup',
-      label: 'Setup',
-      detail: result?.settings.anchor_unit_id ? 'Confirmed' : 'Needs setup',
-      complete: !!result?.settings.anchor_unit_id,
-      attention: !!result && !result.settings.anchor_unit_id,
-    },
-    {
-      id: 'sequence',
-      label: 'Sequence',
-      detail: activeSteps.length ? `${activeSteps.length} steps` : 'Not started',
-      complete: activeSteps.length > 0,
-    },
-    {
-      id: 'review',
-      label: 'Review',
-      detail: reviewIssueCount ? `${reviewIssueCount} issues` : sequenceReviewed ? 'Reviewed' : 'Run checks',
-      complete: sequenceReviewed,
-      attention: reviewIssueCount > 0,
-    },
-    { id: 'export', label: 'Export', detail: 'PDF · 3D · BOM' },
-  ];
 
   const cancelGlobalJob = async (jobId: string) => {
+    setAutoRecordJob((prev) => (prev && prev.job_id === jobId ? { ...prev, stage: 'Cancelling…' } : prev));
+    setAutoFixJob((prev) => (prev && prev.job_id === jobId ? { ...prev, stage: 'Cancelling…' } : prev));
     try {
       const response = await fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
       if (!response.ok) throw new Error(`Cancel request failed (HTTP ${response.status}).`);
@@ -2646,8 +2676,23 @@ export function App() {
     if (unit) addNodesToRecorded([unit], 0);
   };
 
-  const downloadProjectExport = async (kind: 'bom' | 'pngs') => {
+  const downloadProjectExport = async (kind: 'bom' | 'pngs' | 'interactive-html' | 'bundle') => {
     if (!result || (dirty && !(await saveProject()))) return;
+    if (kind === 'interactive-html') {
+      const variantParam = activeVariantId ? `&variant_id=${encodeURIComponent(activeVariantId)}` : '';
+      window.open(
+        `/api/export/${result.file_hash}/interactive-html?sequence_source=${sequenceSource}${variantParam}&output_dir=output&warnings_acknowledged=true&state_hash=${encodeURIComponent(result.state_hash ?? '')}`,
+        '_blank'
+      );
+      return;
+    }
+    if (kind === 'bundle') {
+      window.open(
+        `/api/export/${result.file_hash}/bundle?warnings_acknowledged=true&state_hash=${encodeURIComponent(result.state_hash ?? '')}`,
+        '_blank'
+      );
+      return;
+    }
     const url =
       kind === 'bom'
         ? `/api/export/${result.file_hash}/bom.xlsx?state_hash=${encodeURIComponent(result.state_hash ?? '')}`
@@ -2665,8 +2710,30 @@ export function App() {
     link.remove();
   };
 
+  const exportCurrent3dPng = async () => {
+    if (!result || (dirty && !(await saveProject()))) return;
+    const rawUrl = capturePngRef.current?.();
+    if (!rawUrl) return;
+    const img = new window.Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.width;
+      c.height = img.height;
+      const ctx = c.getContext('2d');
+      if (!ctx) return;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0);
+      const link = document.createElement('a');
+      link.download = `${result.assembly_name}_3D_View.png`;
+      link.href = c.toDataURL('image/png');
+      link.click();
+    };
+    img.src = rawUrl;
+  };
+
   const openExportModal = (mode: 'static' | '3d') => {
-    setWorkflowStage('export');
+    setActivePanelSection('export');
     setExportInitialMode(mode);
     setShowExportModal(true);
   };
@@ -2792,6 +2859,15 @@ export function App() {
                 <Save size={13} />
                 {dirty ? 'Save Edits*' : 'Save'}
               </button>
+              <button
+                type="button"
+                onClick={() => setShowSettings(true)}
+                className="px-2.5 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                title="Project settings"
+              >
+                <Settings size={13} />
+                Settings
+              </button>
               <details className="app-header-menu">
                 <summary aria-label="More project actions">
                   More <ChevronDown size={12} />
@@ -2811,73 +2887,18 @@ export function App() {
                   </button>
                   <button
                     type="button"
-                    data-testid="reset-sequence-btn"
-                    onClick={resetSequenceOnly}
-                    title="Reset recorded sequence only (preserves settings & role overrides)"
+                    onClick={handleResetToAutoBaseline}
+                    title="Restore baseline Auto sequence (undoable with Ctrl+Z)"
                   >
-                    <RotateCcw size={14} /> Reset sequence
+                    <RotateCcw size={14} /> Reset to Auto Baseline
                   </button>
                   <button
                     type="button"
-                    data-testid="reset-project-btn"
                     onClick={resetProject}
                     className="danger"
                     title="Reset full project (deletes project.json & custom settings)"
                   >
-                    Reset project
-                  </button>
-                  <button type="button" onClick={() => setShowSettings(true)} title="Project settings">
-                    <Settings size={14} /> Project settings
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowSheetPreview((v) => !v)}
-                    aria-pressed={showSheetPreview}
-                    title="Toggle live 2D PDF sheet preview beside 3D viewport"
-                  >
-                    <Eye size={14} /> {showSheetPreview ? 'Hide sheet preview' : 'Sheet preview'}
-                  </button>
-                  {recentProjects.filter((rp) => rp.file_hash !== result.file_hash).length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowRevDiffModal(true)}
-                      title="Compare and carry over sequence from another revision"
-                    >
-                      <GitCompare size={14} /> Compare revisions
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (dirty && !(await saveProject())) return;
-                      const idsParam = result.settings.included_subassembly_ids
-                        ? `&included_subassembly_ids=${encodeURIComponent(result.settings.included_subassembly_ids.join(','))}`
-                        : '';
-                      const a = document.createElement('a');
-                      a.href = `/api/export/${result.file_hash}/pngs?sequence_source=${sequenceSource}&include_subassemblies=${result.settings.include_subassemblies}${idsParam}&state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
-                      a.download = `${result.assembly_name}_Sheets_PNG.zip`;
-                      document.body.appendChild(a);
-                      a.click();
-                      a.remove();
-                    }}
-                    title="Export step PNG snapshots"
-                  >
-                    <ImageDown size={14} /> Export PNGs
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (dirty && !(await saveProject())) return;
-                      const a = document.createElement('a');
-                      a.href = `/api/export/${result.file_hash}/bom.xlsx?state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
-                      a.download = `${result.assembly_name}_BOM.xlsx`;
-                      document.body.appendChild(a);
-                      a.click();
-                      a.remove();
-                    }}
-                    title="Download Excel BOM"
-                  >
-                    <FileSpreadsheet size={14} /> Export BOM
+                    <Trash2 size={14} /> Reset Full Project
                   </button>
                 </div>
               </details>
@@ -2892,68 +2913,6 @@ export function App() {
           )}
         </div>
       </header>
-
-      {result && (
-        <div className="workbench-stage-strip shrink-0">
-          <nav aria-label="Assembly workflow stages" className="workbench-stage-nav">
-            {stageItems.map((stage, index) => {
-              const isActive = workflowStage === stage.id;
-              return (
-                <button
-                  key={stage.id}
-                  type="button"
-                  data-testid={`stage-${stage.id}`}
-                  aria-current={isActive ? 'step' : undefined}
-                  onClick={() => {
-                    setWorkflowStage(stage.id);
-                    if (stage.id === 'sequence' || stage.id === 'review') {
-                      setTab('steps');
-                    }
-                    if (viewportWidth < 1100) setStepsDrawerOpen(true);
-                  }}
-                  className={`workbench-stage-button ${isActive ? 'active' : ''} ${
-                    stage.attention ? 'attention' : ''
-                  }`}
-                >
-                  <span className="workbench-stage-number">{stage.complete ? '✓' : index + 1}</span>
-                  <span className="min-w-0 text-left">
-                    <span className="workbench-stage-label">{stage.label}</span>
-                    <span className="workbench-stage-detail">{stage.detail}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </nav>
-          <div className="workbench-next-action" role="status" aria-live="polite">
-            <span className="workbench-next-label">Next</span>
-            <span className="truncate">{nextActionLabel}</span>
-            <span className="workbench-mini-status" title={`Sequence conformance: ${strategyStatusLabel}`}>
-              Route <strong>{strategyStatusLabel}</strong>
-            </span>
-            <span className="workbench-mini-status" title={`Physical checks: ${physicalStatusLabel}`}>
-              Checks <strong>{physicalStatusLabel}</strong>
-            </span>
-            {simBadge && (
-              <button
-                type="button"
-                data-testid="sim-state-badge"
-                onClick={() => {
-                  setWorkflowStage('review');
-                  setTab('steps');
-                  setShowSimPanel((visible) => !visible);
-                  if (viewportWidth < 1100) setStepsDrawerOpen(true);
-                }}
-                className={`workbench-sim-status ${simBadge.status}`}
-                title={simBadge.label}
-              >
-                {simBadge.status === 'passed_with_unchecked'
-                  ? `Passed · ${simBadge.unchecked_items?.length ?? 0} unchecked`
-                  : simBadge.label}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
 
       {healthHints.length > 0 && (
         <div className="bg-amber-50 border-b border-amber-200 px-4 py-1.5 flex items-center justify-between gap-3 text-xs text-amber-900">
@@ -3096,1223 +3055,420 @@ export function App() {
         {result && (
           <section
             className="steps-workspace-panel bg-white border-r border-slate-200 flex flex-col shrink-0"
-            aria-label={`${workflowStage} workspace`}
-            data-testid="stage-workspace"
-            hidden={workflowStage === 'sequence'}
+            aria-label="Assembly workspace"
+            data-testid="steps-workspace"
             style={isCompactViewport ? { height: stepsDrawerHeight } : { width: stepsPaneWidth }}
           >
             <div className="steps-workspace-heading">
-              <div className="min-w-0">
-                <div className="font-bold text-sm capitalize text-[#0B2A4A] truncate">{workflowStage}</div>
-                <div className="text-[11px] text-slate-500 truncate">{result.assembly_name}</div>
+              <div className="min-w-0 flex items-center gap-1.5">
+                <span className="text-[11px] font-bold text-[#0B2A4A] truncate">
+                  {WORKFLOW_STAGES.find((s) => s.id === activePanelSection)?.fullTitle ?? 'Workflow'}
+                </span>
               </div>
-              <button
-                type="button"
-                className="steps-drawer-close"
-                aria-label="Close workflow panel"
-                title="Close workflow panel"
-                onClick={() => setStepsDrawerOpen(false)}
-              >
-                <X size={15} />
-              </button>
-            </div>
-            {workflowStage === 'setup' && (
-              <nav className="workbench-panel-tabs" aria-label="Setup sections">
-                <button
-                  type="button"
-                  aria-current={setupPanelTab === 'overview' ? 'page' : undefined}
-                  onClick={() => setSetupPanelTab('overview')}
-                  className={setupPanelTab === 'overview' ? 'active' : ''}
-                >
-                  Overview
-                </button>
-                <button
-                  type="button"
-                  aria-current={setupPanelTab === 'parts' ? 'page' : undefined}
-                  onClick={() => setSetupPanelTab('parts')}
-                  className={setupPanelTab === 'parts' ? 'active' : ''}
-                >
-                  Parts &amp; roles
-                </button>
-                <button
-                  type="button"
-                  aria-current={setupPanelTab === 'joints' ? 'page' : undefined}
-                  onClick={() => setSetupPanelTab('joints')}
-                  className={setupPanelTab === 'joints' ? 'active' : ''}
-                >
-                  Joints <span>{setupJoints.filter((joint) => !joint.confirmed).length || ''}</span>
-                </button>
-              </nav>
-            )}
-            <div className="stage-panel-content">
-              {workflowStage === 'setup' && (
-                setupPanelTab === 'overview' ? (
-                <div className="space-y-3">
-                  <p className="text-xs leading-relaxed text-slate-600">
-                    Confirm the assembly assumptions that affect step order and export quality.
-                  </p>
-                  <section className="stage-task-card">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h3>Orientation</h3>
-                        <p>
-                          Base: {result.settings.anchor_part_no || baseSuggestion?.part_no || 'Needs confirmation'}
-                        </p>
-                        <p>Up axis: {result.settings.up_axis}</p>
-                      </div>
-                      <span className={`stage-status-chip ${result.settings.anchor_unit_id ? 'complete' : 'attention'}`}>
-                        {result.settings.anchor_unit_id ? 'Confirmed' : baseSuggestion ? 'Suggested' : 'Needs setup'}
-                      </span>
-                    </div>
-                    <BaseAxisBanner
-                      anchorConfirmed={Boolean(result.settings.anchor_unit_id)}
-                      baseSuggestion={baseSuggestion}
-                      upAxis={result.settings.up_axis}
-                      upAxisSuggested={result.settings.up_axis_suggested ?? null}
-                      onConfirmBaseAndAxis={confirmBaseAndAxis}
-                      onConfirmBase={confirmSuggestedBase}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSettingsSection('assembly');
-                        setShowSettings(true);
-                      }}
-                      className="stage-secondary-action"
-                    >
-                      Edit orientation settings
-                    </button>
-                  </section>
-                  <section className="stage-task-card">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h3>Part roles</h3>
-                        <p>{Object.keys(result.settings.role_overrides ?? {}).length} role overrides · {result.top_level_bom.length} BOM items</p>
-                      </div>
-                      <span className="stage-status-chip">{Object.keys(result.settings.role_overrides ?? {}).length ? 'Reviewed' : 'Automatic'}</span>
-                    </div>
-                    <button type="button" onClick={() => setShowBomMetaModal(true)} className="stage-primary-action">
-                      Review parts &amp; roles
-                    </button>
-                  </section>
-                  <section className="stage-task-card">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h3>Joints &amp; relationships</h3>
-                        <p>
-                          {setupJoints.filter((joint) => joint.confirmed).length}
-                          {' of '}
-                          {setupJoints.length} confirmed
-                        </p>
-                      </div>
-                      <span className="stage-status-chip">
-                        {setupJoints.some((joint) => !joint.confirmed)
-                          ? 'Needs review'
-                          : 'Ready'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setWorkflowStage('review')}
-                      className="stage-secondary-action"
-                    >
-                      Review joint checks
-                    </button>
-                  </section>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {simBadge && (
                   <button
                     type="button"
-                    onClick={() => setShowSettings(true)}
-                    className="text-xs font-semibold text-[#2563a6] hover:underline"
+                    data-testid="sim-state-badge"
+                    onClick={() => {
+                      setActivePanelSection('checks');
+                      setShowSimPanel((visible) => !visible);
+                      if (viewportWidth < 1100) setStepsDrawerOpen(true);
+                    }}
+                    className={`workbench-sim-status shrink-0 ${simBadge.status}`}
+                    title={simBadge.label}
                   >
-                    More project settings
+                    {simBadge.status === 'passed_with_unchecked'
+                      ? `Sim · ${simBadge.unchecked_items?.length ?? 0} unchecked`
+                      : simBadge.status === 'not_simulated'
+                      ? 'Not simulated'
+                      : simBadge.status === 'passed'
+                      ? 'Sim passed'
+                      : simBadge.status === 'stale'
+                      ? 'Sim stale'
+                      : simBadge.label}
                   </button>
-                </div>
-                ) : setupPanelTab === 'parts' ? (
-                  <div className="space-y-3">
-                    <section className="stage-task-card">
-                      <div>
-                        <h3>Parts &amp; roles</h3>
-                        <p>{result.top_level_bom.length} BOM lines · {Object.keys(result.settings.role_overrides ?? {}).length} custom role assignments</p>
-                      </div>
-                      <button type="button" onClick={() => setShowBomMetaModal(true)} className="stage-primary-action">
-                        Edit part roles
-                      </button>
-                    </section>
-                    <div className="stage-empty-state">
-                      Role changes and part metadata are saved with this project and flow through to the BOM export.
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <section className="stage-task-card">
-                      <div>
-                        <h3>Joints &amp; relationships</h3>
-                        <p>{setupJoints.filter((joint) => joint.confirmed).length} confirmed · {setupJoints.filter((joint) => !joint.confirmed).length} unchecked</p>
-                      </div>
-                      <span className={`stage-status-chip ${setupJoints.some((joint) => !joint.confirmed) ? 'attention' : 'complete'}`}>
-                        {setupJoints.some((joint) => !joint.confirmed) ? 'Needs confirmation' : 'Ready'}
-                      </span>
-                    </section>
-                    {setupJoints.length > 0 ? (
-                      <div className="space-y-2">
-                        {setupJoints.map((joint) => (
-                          <div key={joint.joint_id} className="stage-status-card">
-                            <div className="min-w-0">
-                              <strong className="block truncate">{joint.part_no} → {joint.host_part_no}</strong>
-                              <span>{joint.kind} · {joint.count} item{joint.count === 1 ? '' : 's'}</span>
-                            </div>
-                            {joint.confirmed ? (
-                              <span className="stage-status-chip complete">Confirmed</span>
-                            ) : (
-                              <button type="button" onClick={() => handleConfirmJointGroup(joint.group_key, true)} className="stage-secondary-action">
-                                Confirm
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="stage-empty-state">No joint relationships have been detected for this assembly.</div>
-                    )}
-                    <button type="button" onClick={() => setWorkflowStage('review')} className="stage-secondary-action">
-                      Open review checks
-                    </button>
-                  </div>
-                )
-              )}
-              {workflowStage === 'review' && (
-                <div className="space-y-3">
-                  <div className="stage-status-grid">
-                    <div className="stage-status-card">
-                      <span>Conformance</span>
-                      <strong>{strategyStatusLabel}</strong>
-                    </div>
-                    <div className="stage-status-card">
-                      <span>Physical checks</span>
-                      <strong>{physicalStatusLabel}</strong>
-                    </div>
-                    <div className="stage-status-card">
-                      <span>Simulation</span>
-                      <strong>{simBadge?.label ?? 'Not simulated'}</strong>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleValidateSequence()}
-                      disabled={validatingSeq || activeSteps.length === 0}
-                      className="stage-primary-action"
-                    >
-                      {validatingSeq ? 'Checking…' : 'Run validation'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRunSimulation()}
-                      disabled={activeSteps.length === 0 || (simJob !== null && simJob.status !== 'error')}
-                      title="Run independent full-resolution kinematic & static build simulation"
-                      className="stage-secondary-action"
-                    >
-                      {simJob && simJob.status !== 'error' ? `Simulating ${Math.round(simJob.progress)}%` : 'Run simulation'}
-                    </button>
-                  </div>
-                  {reviewIssueCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => void handleAutoFixSequence()}
-                      disabled={autoFixing || validatingSeq}
-                      className="stage-secondary-action"
-                    >
-                      {autoFixing ? 'Repairing…' : 'Auto-fix eligible issues'}
-                    </button>
-                  )}
-                  {sequenceDiagnostics.length > 0 || autoRecordWarnings.length > 0 || (result.settings.joints?.length ?? 0) > 0 ? (
-                    <SequenceTriagePanel
-                      validationNote={validationNote}
-                      actionWarnings={autoRecordWarnings}
-                      diagnostics={sequenceDiagnostics}
-                      rungSummary={rungSummary}
-                      rawWarningsCount={rawWarningsCount}
-                      acceptedManualCount={acceptedManualCount}
-                      autoFixing={autoFixing}
-                      onAutoFixSequence={handleAutoFixSequence}
-                      onAcceptManual={handleAcceptManualInsertion}
-                      onJumpToDiagnostic={jumpToWarningTarget}
-                      onDismissWarnings={() => {
-                        setAutoRecordWarnings([]);
-                        setRungSummary([]);
-                      }}
-                      joints={detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? []}
-                      onConfirmJointGroup={handleConfirmJointGroup}
-                      learnedRules={result.settings.learned_rules ?? []}
-                      onSaveLearnedRule={handleSaveLearnedRule}
-                      onRemoveLearnedRule={handleRemoveLearnedRule}
-                      forcedPrecedence={forcedPrecedence}
-                      deadlockSccs={deadlockSccs}
-                      advancedMode={advancedMode}
-                    />
-                  ) : (
-                    <div className="stage-empty-state">Run validation to check support, clearance, and sequence coverage.</div>
-                  )}
-                </div>
-              )}
-              {workflowStage === 'export' && (
-                <div className="space-y-3">
-                  <p className="text-xs leading-relaxed text-slate-600">
-                    Choose an output. Readiness and warning acknowledgement are checked before export.
-                  </p>
-                  <section className="stage-output-card">
-                    <div>
-                      <h3>Instruction PDF</h3>
-                      <p>Printable step-by-step assembly instructions with drawing sheets and a bill of materials.</p>
-                      <span className={`stage-status-chip ${stageExportReadiness?.ready ? 'complete' : stageExportReadiness?.can_export === false ? 'attention' : ''}`}>
-                        {stageExportReadinessLoading ? 'Checking readiness' : stageExportReadiness?.ready ? 'Ready' : stageExportReadiness?.can_export === false ? 'Blocked' : 'Readiness unknown'}
-                      </span>
-                    </div>
-                    <button type="button" onClick={() => openExportModal('static')} className="stage-primary-action">Configure PDF</button>
-                  </section>
-                  <section className="stage-output-card">
-                    <div><h3>Interactive 3D SOP</h3><p>Rotatable 3D model with step views; opens in Adobe Acrobat or Reader.</p></div>
-                    <button type="button" onClick={() => openExportModal('3d')} className="stage-secondary-action">Configure 3D SOP</button>
-                  </section>
-                  <section className="stage-output-card">
-                    <div><h3>Bill of materials</h3><p>Download an Excel workbook for this assembly.</p></div>
-                    <button type="button" onClick={() => void downloadProjectExport('bom')} className="stage-secondary-action">Download BOM</button>
-                  </section>
-                  <section className="stage-output-card">
-                    <div><h3>PNG instruction sheets</h3><p>Export page images for review or sharing.</p></div>
-                    <button type="button" onClick={() => void downloadProjectExport('pngs')} className="stage-secondary-action">Download PNGs</button>
-                  </section>
-                  {stageExportReadinessError ? (
-                    <div className="stage-empty-state" role="alert">
-                      <strong>Could not check export readiness.</strong>
-                      <span>{stageExportReadinessError}</span>
-                      <button type="button" onClick={() => setStageExportReadinessRetryKey((key) => key + 1)} className="stage-secondary-action">
-                        Retry readiness check
-                      </button>
-                    </div>
-                  ) : stageExportReadinessLoading ? (
-                    <div className="stage-empty-state" role="status">Checking export readiness for this build…</div>
-                  ) : stageExportReadiness ? (
-                    <div className={`stage-readiness-card ${stageExportReadiness.can_export === false ? 'blocked' : stageExportReadiness.ready ? 'ready' : 'warning'}`}>
-                      <div className="flex items-center justify-between gap-2">
-                        <strong>{stageExportReadiness.can_export === false ? 'Export blocked' : stageExportReadiness.ready ? 'Ready to export' : 'Review before export'}</strong>
-                        <span>{stageExportReadiness.sequenced_leaf_count}/{stageExportReadiness.active_leaf_count} parts sequenced</span>
-                      </div>
-                      {(stageExportReadiness.blockers ?? []).map((blocker, index) => (
-                        <p key={`blocker-${index}`}>Blocker: {blocker}</p>
-                      ))}
-                      {stageExportReadiness.unsequenced_leaf_ids.length > 0 && (
-                        <p>{stageExportReadiness.unsequenced_leaf_ids.length} unsequenced part(s).</p>
-                      )}
-                      {stageExportReadiness.collision_warning_steps.length > 0 && (
-                        <p>{stageExportReadiness.collision_warning_steps.length} step(s) have clearance warnings.</p>
-                      )}
-                      {stageExportReadiness.unchecked_steps.length > 0 && (
-                        <p>{stageExportReadiness.unchecked_steps.length} step(s) need fresh validation.</p>
-                      )}
-                      <p>Warnings and acknowledgements are handled in PDF options before export.</p>
-                    </div>
-                  ) : null}
-                </div>
-              )}
-            </div>
-          </section>
-        )}
-
-        {result && (
-        <section
-          className="steps-workspace-panel bg-white border-r border-slate-200 flex flex-col shrink-0"
-          aria-label="Steps workspace"
-          data-testid="steps-workspace"
-          hidden={workflowStage !== 'sequence'}
-          style={
-            isCompactViewport
-              ? { height: stepsDrawerHeight }
-              : { width: stepsPaneWidth }
-          }
-        >
-          <div className="steps-workspace-heading">
-            <div className="min-w-0">
-              <div className="font-bold text-sm text-[#0B2A4A] truncate">
-                {tab === 'steps' ? (recordMode ? 'Record sequence' : 'Sequence') : tab === 'subs' ? 'Subassemblies' : 'Assembly tree'}
-              </div>
-              <div className="text-[11px] text-slate-500 truncate">
-                {tab === 'steps' ? `${activeSteps.length} steps · ${result.total_instances} parts` : result.assembly_name}
+                )}
+                <button
+                  type="button"
+                  className="steps-drawer-close"
+                  aria-label="Close workflow panel"
+                  title="Close workflow panel"
+                  onClick={() => setStepsDrawerOpen(false)}
+                >
+                  <X size={15} />
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              className="steps-drawer-close"
-              aria-label="Close Steps workspace"
-              title="Close Steps workspace"
-              onClick={() => setStepsDrawerOpen(false)}
-            >
-              <X size={15} />
-            </button>
-          </div>
-          <nav className="workbench-panel-tabs" aria-label="Sequence views">
-            <button type="button" data-testid="workspace-nav-steps" aria-current={tab === 'steps' ? 'page' : undefined} onClick={() => selectWorkspaceTab('steps')} className={tab === 'steps' ? 'active' : ''}>
-              Steps <span>{activeSteps.length}</span>
-            </button>
-            <button type="button" data-testid="workspace-nav-subs" aria-current={tab === 'subs' ? 'page' : undefined} onClick={() => selectWorkspaceTab('subs')} className={tab === 'subs' ? 'active' : ''}>
-              Subassemblies <span>{result.subassemblies.length}</span>
-            </button>
-            <button type="button" data-testid="workspace-nav-tree" aria-current={tab === 'tree' ? 'page' : undefined} onClick={() => selectWorkspaceTab('tree')} className={tab === 'tree' ? 'active' : ''}>
-              Tree <span>{result.tree.children.length}</span>
-            </button>
-          </nav>
 
-          {result && tab === 'steps' && (
-            <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 space-y-1.5 text-[11px]">
-              <div className="flex items-center justify-between gap-1.5">
-                <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                  <span className="font-semibold text-slate-600 shrink-0">Working Build:</span>
-                  {variantsList.length > 0 ? (
-                    <select
-                      data-testid="variant-selector"
-                      value={activeVariant?.variant_id ?? ''}
-                      disabled={isExportRunning}
-                      onChange={(e) => void handleSelectVariant(e.target.value)}
-                      aria-label="Working build variant"
-                      className="min-w-0 flex-1 px-1.5 py-0.5 rounded border border-slate-300 bg-white font-semibold text-[#0B2A4A] disabled:opacity-50"
+            {(() => {
+              const activeStageIdx = Math.max(
+                0,
+                WORKFLOW_STAGES.findIndex((s) => s.id === activePanelSection)
+              );
+              const stageDots: Record<PanelSectionId, 'default' | 'complete' | 'attention'> = {
+                prepare: !result.settings.anchor_unit_id || qaWarningCount > 0 ? 'attention' : 'complete',
+                steps: recordMode ? 'attention' : activeSteps.length > 0 ? 'complete' : 'default',
+                checks:
+                  reviewIssueCount > 0 || simBadge?.status === 'failed'
+                    ? 'attention'
+                    : simBadge?.status === 'passed' || validationNote
+                    ? 'complete'
+                    : 'default',
+                export: stageExportReadiness
+                  ? stageExportReadiness.ready
+                    ? 'complete'
+                    : 'attention'
+                  : 'default',
+              };
+              const prevStage = activeStageIdx > 0 ? WORKFLOW_STAGES[activeStageIdx - 1] : null;
+              const nextStage =
+                activeStageIdx < WORKFLOW_STAGES.length - 1 ? WORKFLOW_STAGES[activeStageIdx + 1] : null;
+              return (
+                <>
+                  <nav className="workflow-stepper-bar" aria-label="Workflow stages">
+                    <div
+                      className="workflow-stepper-track"
+                      style={{ '--stage-index': activeStageIdx } as React.CSSProperties}
                     >
-                      {variantsList.map((v) => {
-                        const vb = variantBadges[v.variant_id];
-                        const statusLabel = vb ? ` • ${vb.status === 'passed' ? 'Verified' : vb.status === 'stale' ? 'Stale' : vb.status}` : '';
+                      <span className="workflow-stepper-thumb" aria-hidden="true" />
+                      {WORKFLOW_STAGES.map((st) => {
+                        const isCurrent = st.id === activePanelSection;
+                        const dotTone = stageDots[st.id];
                         return (
-                          <option key={v.variant_id} value={v.variant_id}>
-                            {v.name} ({v.steps.length} steps{statusLabel})
-                          </option>
+                          <button
+                            key={st.id}
+                            type="button"
+                            aria-current={isCurrent ? 'step' : undefined}
+                            onClick={() => setActivePanelSection(st.id)}
+                            className={`workflow-stepper-tab ${isCurrent ? 'is-active' : ''}`}
+                            title={st.fullTitle}
+                          >
+                            <span className="flex items-center gap-1 min-w-0">
+                              <span className="workflow-stepper-num">{st.num}</span>
+                              <span className="truncate">{st.shortLabel}</span>
+                              {dotTone !== 'default' && (
+                                <span className={`workflow-stepper-dot ${dotTone}`} aria-hidden="true" />
+                              )}
+                            </span>
+                          </button>
                         );
                       })}
-                    </select>
-                  ) : (
-                    <span className="px-1.5 py-0.5 rounded bg-[#0B2A4A] text-white font-bold uppercase">
-                      {sequenceSource === 'recorded' && recordedSteps.length > 0 ? 'Edited' : 'Auto'}
-                    </span>
-                  )}
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0 ${
-                      dirty ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-800'
-                    }`}
-                  >
-                    {dirty ? 'Unsaved*' : 'Saved'}
-                  </span>
-                </div>
-              </div>
-              <div className="flex items-center gap-1 flex-wrap">
-                <button
-                  type="button"
-                  data-testid="create-build-variant"
-                  disabled={isExportRunning}
-                  onClick={() =>
-                    setVariantDialog({
-                      mode: 'create',
-                      name: `Build Option ${variantsList.length + 1}`,
-                      sourceMode: 'duplicate',
-                    })
-                  }
-                  className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] font-semibold disabled:opacity-45"
-                >
-                  New build
-                </button>
-                <details className="variant-actions-menu">
-                  <summary>Manage builds</summary>
-                  <div className="variant-actions-panel">
-                    {activeVariant && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={isExportRunning}
-                          onClick={() => void handleCreateVariant(`${activeVariant.name} (Copy)`, 'duplicate')}
-                        >
-                          Duplicate active build
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isExportRunning}
-                          onClick={() =>
-                            setVariantDialog({
-                              mode: 'rename',
-                              name: activeVariant.name,
-                              sourceMode: 'duplicate',
-                            })
-                          }
-                        >
-                          Rename active build
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isExportRunning || variantsList.length <= 1}
-                          onClick={() => handleDeleteVariant(activeVariant.variant_id)}
-                          className="danger"
-                        >
-                          Delete active build
-                        </button>
-                      </>
-                    )}
-                    {variantsList.length >= 2 && (
-                      <button type="button" onClick={() => setShowCompareBuildsModal(true)}>
-                        <GitCompare size={13} /> Compare builds
-                      </button>
-                    )}
-                  </div>
-                </details>
-              </div>
-              {variantDialog && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (variantDialog.mode === 'create') {
-                      void handleCreateVariant(variantDialog.name, variantDialog.sourceMode);
-                    } else if (activeVariant) {
-                      void handleRenameVariant(activeVariant.variant_id, variantDialog.name);
-                    }
-                    setVariantDialog(null);
-                  }}
-                  className="p-2 rounded border border-blue-200 bg-blue-50/70 space-y-1.5"
-                >
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={variantDialog.name}
-                      onChange={(e) =>
-                        setVariantDialog((prev) => (prev ? { ...prev, name: e.target.value } : prev))
-                      }
-                      aria-label="Build variant name"
-                      className="flex-1 px-2 py-1 rounded border border-slate-300 bg-white text-[#0B2A4A]"
-                      autoFocus
-                    />
-                    {variantDialog.mode === 'create' && (
-                      <select
-                        value={variantDialog.sourceMode}
-                        onChange={(e) =>
-                          setVariantDialog((prev) =>
-                            prev
-                              ? { ...prev, sourceMode: e.target.value as 'duplicate' | 'baseline' | 'empty' }
-                              : prev
-                          )
-                        }
-                        aria-label="New build source"
-                        className="px-1.5 py-1 rounded border border-slate-300 bg-white text-slate-700"
-                      >
-                        <option value="duplicate">Clone Active</option>
-                        <option value="baseline">From Baseline</option>
-                        <option value="empty">Empty</option>
-                      </select>
-                    )}
-                    <button
-                      type="submit"
-                      className="px-2.5 py-1 rounded bg-[#0B2A4A] text-white font-semibold"
+                    </div>
+                  </nav>
+
+                  <div className="workflow-stage-viewport">
+                    <div
+                      key={activePanelSection}
+                      className={`workflow-stage-panel ${
+                        stageSlideDir === 'forward' ? 'slide-forward' : 'slide-backward'
+                      }`}
                     >
-                      {variantDialog.mode === 'create' ? 'Create' : 'Save'}
-                    </button>
+                      {activePanelSection === 'prepare' && (
+                        <SetupStagePanel
+                          result={result}
+                          setupPanelTab={setupPanelTab}
+                          onChangeTab={setSetupPanelTab}
+                          baseSuggestion={baseSuggestion}
+                          setupJoints={setupJoints}
+                          allLeaves={allLeaves}
+                          qaWarningCount={qaWarningCount}
+                          activeSub={activeSub}
+                          explodeFactor={explodeFactor}
+                          hardwareClusters={hardwareClusters}
+                          otherProjectsCount={recentProjects.filter((rp) => rp.file_hash !== result.file_hash).length}
+                          onConfirmJointGroup={handleConfirmJointGroup}
+                          onConfirmBaseAndAxis={confirmBaseAndAxis}
+                          onConfirmSuggestedBase={confirmSuggestedBase}
+                          onOpenBomMetaModal={() => setShowBomMetaModal(true)}
+                          onOpenSettings={(section) => {
+                            if (section) setSettingsSection(section);
+                            setShowSettings(true);
+                          }}
+                          onOpenReviewStage={() => setActivePanelSection('checks')}
+                          onOpenRevDiffModal={() => setShowRevDiffModal(true)}
+                          onUpdateSettings={(patch) => updateSettings(patch)}
+                          onFocusLeaf={(leafId) => {
+                            setSelectedId(leafId);
+                            setFitSelectedSeq((s) => s + 1);
+                          }}
+                          onSetSaveMsg={setSaveMsg}
+                          onSelectSubassembly={(sub) => {
+                            setActiveSub(sub);
+                            if (sub) setActiveStepIdx(null);
+                          }}
+                          onExplodeChange={setExplodeFactor}
+                          onSetSubCamera={(subKey) => {
+                            const cam = captureCameraRef.current?.();
+                            if (!cam) return;
+                            updateSettings({
+                              subassembly_cameras: { ...(result.settings.subassembly_cameras ?? {}), [subKey]: cam },
+                            });
+                            setSaveMsg('Sub-assembly camera saved');
+                          }}
+                          onClearSubCamera={(subKey) => {
+                            const nextCams = { ...(result.settings.subassembly_cameras ?? {}) };
+                            delete nextCams[subKey];
+                            updateSettings({ subassembly_cameras: nextCams });
+                          }}
+                          onFlattenSub={async (subKey) => {
+                            const nextFlat = Array.from(
+                              new Set([...(result.settings.flattened_subassembly_ids ?? []), subKey])
+                            );
+                            const res = await fetch(`/api/project/${result.file_hash}/subassembly-structure`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                custom_groups: result.settings.custom_subassembly_groups ?? [],
+                                flattened_subassembly_ids: nextFlat,
+                              }),
+                            });
+                            if (res.ok) {
+                              const updated: ImportResult = await res.json();
+                              setResult(updated);
+                              setActiveSub(null);
+                              setSaveMsg('Sub-assembly flattened');
+                            }
+                          }}
+                          onGroupCluster={async (partNo, leafIds) => {
+                            const nextGroups = [
+                              ...(result.settings.custom_subassembly_groups ?? []),
+                              { group_id: `grp_${Date.now().toString(36)}`, title: `${partNo}_GROUP`, leaf_ids: leafIds },
+                            ];
+                            const res = await fetch(`/api/project/${result.file_hash}/subassembly-structure`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                custom_groups: nextGroups,
+                                flattened_subassembly_ids: result.settings.flattened_subassembly_ids ?? [],
+                              }),
+                            });
+                            if (res.ok) {
+                              const updated: ImportResult = await res.json();
+                              setResult(updated);
+                              setSaveMsg(`Grouped ${partNo}`);
+                            }
+                          }}
+                        />
+                      )}
+
+                      {activePanelSection === 'steps' && (
+                        <SequenceStagePanel
+                          result={result}
+                          tab={tab}
+                          onSelectTab={(nextTab) => selectWorkspaceTab(nextTab)}
+                          recordMode={recordMode}
+                          onTogglePickMode={togglePick3dMode}
+                          activeSteps={activeSteps}
+                          recordedSteps={recordedSteps}
+                          sequenceSource={sequenceSource}
+                          variantsList={variantsList}
+                          activeVariant={activeVariant}
+                          variantBadges={variantBadges}
+                          dirty={dirty}
+                          isExportRunning={isExportRunning}
+                          allLeaves={allLeaves}
+                          suppressedLeafSet={suppressedLeafSet}
+                          activeStepIdx={activeStepIdx}
+                          buildPlaybackMode={buildPlaybackMode}
+                          playbackCounterInfo={playbackCounterInfo}
+                          hoveredId={hoveredId}
+                          selectedId={selectedId}
+                          canUndo={undoStack.length > 0}
+                          canRedo={redoStack.length > 0}
+                          autoRecordJob={autoRecordJob}
+                          autoRecordWarnings={autoRecordWarnings}
+                          validationNote={validationNote}
+                          sequenceDiagnostics={sequenceDiagnostics}
+                          selectedStrategy={selectedStrategy}
+                          strategyScores={strategyScores}
+                          simBadge={simBadge}
+                          hardwareClusters={hardwareClusters}
+                          locateUnitId={locateUnitId}
+                          locatedLeafIds={locatedLeafIds}
+                          partThumbnails={partThumbnails}
+                          leafMeshIdByLeafId={leafMeshIdByLeafId}
+                          reachableNextCount={reachableNextUnitIds.length}
+                          validatingSeq={validatingSeq}
+                          autoFixing={autoFixing}
+                          advancedMode={advancedMode}
+                          onSelectVariant={(vid) => void handleSelectVariant(vid)}
+                          onCreateVariant={(name, src) => void handleCreateVariant(name, src)}
+                          onRenameVariant={(vid, name) => void handleRenameVariant(vid, name)}
+                          onDeleteVariant={handleDeleteVariant}
+                          onOpenCompareBuilds={() => setShowCompareBuildsModal(true)}
+                          onUpgradeValidationRules={handleUpgradeValidationRules}
+                          onUpdateSettings={(patch) => updateSettings(patch)}
+                          onOpenBomRoles={() => setShowBomMetaModal(true)}
+                          onOpenReviewStage={() => setActivePanelSection('checks')}
+                          onUndo={performUndo}
+                          onRedo={performRedo}
+                          onStartNewStep={() => {
+                            const n = activeSteps.length + 1;
+                            const next: AssemblyStep[] = [
+                              ...activeSteps,
+                              {
+                                step_number: n,
+                                title: `Step ${n} - Assembly group`,
+                                notes: `Assembly step ${n}.`,
+                                bom: [],
+                                parts: [],
+                                source: 'manual',
+                              },
+                            ];
+                            pushRecordedSteps(next.map((s, i) => ({ ...s, step_number: i + 1 })));
+                            setSequenceSource('recorded');
+                            setActiveStepIdx(next.length - 1);
+                          }}
+                          onInsertNode={(node, stepIdx) => addNodesToRecorded([node], stepIdx)}
+                          onAutoRecord={(mode, granularity, strat) =>
+                            void handleAutoRecord(mode, granularity, undefined, undefined, strat)
+                          }
+                          onGroupFastener={handleGroupFastener}
+                          onWatchPlayback={() => {
+                            setRecordMode(false);
+                            setBuildPlaybackMode(true);
+                            setBuildCursor(0);
+                            setBuildPlaying(true);
+                          }}
+                          onRequestClearSequence={() => {
+                            showConfirmModal({
+                              title: 'Clear Sequence?',
+                              scopeSummary: 'This will clear all sequence steps.',
+                              consequences: [
+                                'All steps will be removed from the active build',
+                                'Can be undone with Ctrl+Z',
+                              ],
+                              confirmLabel: 'Clear Sequence',
+                              danger: true,
+                              onConfirm: () => {
+                                pushRecordedSteps([]);
+                                setSequenceSource('recorded');
+                                setActiveStepIdx(null);
+                                setJustAddedUnitIds(new Set());
+                                setHighlightedLeafIds(new Set());
+                                setAutoRecordWarnings([]);
+                                setSequenceDiagnostics([]);
+                                setStrategyScores([]);
+                                setSelectedStrategy(null);
+                                setRungSummary([]);
+                                setRawWarningsCount(0);
+                                setAcceptedManualCount(0);
+                                setValidationNote(null);
+                              },
+                            });
+                          }}
+                          onResetToAuto={handleResetToAutoBaseline}
+                          onRerunSelectedSteps={(stepNums, stratOverride) => {
+                            const topIds = new Set(result.tree.children.map((c) => c.id));
+                            const usesLeaves = activeSteps.some((st) =>
+                              st.parts.some((p) => p.node_type === 'part' && !topIds.has(p.unit_id))
+                            );
+                            void handleAutoRecord('selection', usesLeaves ? 'leaves' : 'units', stepNums, undefined, stratOverride);
+                          }}
+                          onSelectStep={(idx) => {
+                            if (buildPlaybackMode) {
+                              setBuildPlaying(false);
+                              setBuildCursor(buildModeType === 'step' ? idx : stepBoundaries[idx] ?? 0);
+                            } else {
+                              setActiveSub(null);
+                              setActiveStepIdx(idx);
+                            }
+                          }}
+                          onHoverPart={setHoveredId}
+                          onSelectPart={(id) => handleLocatePart(id, false, 'card')}
+                          onFitSelected={handleFitSelected}
+                          onMovePart={stepOps.movePart}
+                          onReorderStep={stepOps.reorderStep}
+                          onSplitStep={stepOps.splitStep}
+                          onMergeNext={stepOps.mergeNext}
+                          onToggleLock={stepOps.toggleLock}
+                          onRemovePart={stepOps.removePart}
+                          onSetSelectedId={setSelectedId}
+                        />
+                      )}
+
+                      {activePanelSection === 'checks' && (
+                        <ReviewStagePanel
+                          activeStepsCount={activeSteps.length}
+                          strategyStatusLabel={strategyStatusLabel}
+                          physicalStatusLabel={physicalStatusLabel}
+                          simBadge={simBadge}
+                          simJob={simJob}
+                          showSimPanel={showSimPanel}
+                          validatingSeq={validatingSeq}
+                          autoFixing={autoFixing}
+                          reviewIssueCount={reviewIssueCount}
+                          validationNote={validationNote}
+                          actionWarnings={autoRecordWarnings}
+                          diagnostics={sequenceDiagnostics}
+                          rungSummary={rungSummary}
+                          rawWarningsCount={rawWarningsCount}
+                          acceptedManualCount={acceptedManualCount}
+                          joints={detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? []}
+                          learnedRules={result.settings.learned_rules ?? []}
+                          forcedPrecedence={forcedPrecedence}
+                          deadlockSccs={deadlockSccs}
+                          advancedMode={advancedMode}
+                          onRunValidation={() => void handleValidateSequence()}
+                          onRunSimulation={() => handleRunSimulation()}
+                          onToggleSimPanel={() => setShowSimPanel((v) => !v)}
+                          onAutoFixSequence={() => void handleAutoFixSequence()}
+                          onAcceptManual={handleAcceptManualInsertion}
+                          onJumpToDiagnostic={jumpToWarningTarget}
+                          onDismissWarnings={() => {
+                            setAutoRecordWarnings([]);
+                            setRungSummary([]);
+                          }}
+                          onConfirmJointGroup={handleConfirmJointGroup}
+                          onSaveLearnedRule={handleSaveLearnedRule}
+                          onRemoveLearnedRule={handleRemoveLearnedRule}
+                        />
+                      )}
+
+                      {activePanelSection === 'export' && (
+                        <ExportStagePanel
+                          showSheetPreview={showSheetPreview}
+                          stageExportReadiness={stageExportReadiness}
+                          stageExportReadinessError={stageExportReadinessError}
+                          stageExportReadinessLoading={stageExportReadinessLoading}
+                          onToggleSheetPreview={() => setShowSheetPreview((v) => !v)}
+                          onOpenExportModal={openExportModal}
+                          onDownloadExport={(kind) => void downloadProjectExport(kind)}
+                          onExport3dPng={() => void exportCurrent3dPng()}
+                          onRetryReadiness={() => setStageExportReadinessRetryKey((key) => key + 1)}
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="workflow-stage-footer">
                     <button
                       type="button"
-                      onClick={() => setVariantDialog(null)}
-                      className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700"
+                      disabled={!prevStage}
+                      onClick={() => prevStage && setActivePanelSection(prevStage.id)}
+                      className="workflow-nav-btn"
                     >
-                      Cancel
+                      <ChevronLeft size={13} />
+                      {prevStage ? prevStage.shortLabel : 'Back'}
+                    </button>
+                    <span className="text-[10px] font-semibold text-slate-400">
+                      {activeStageIdx + 1} / {WORKFLOW_STAGES.length}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!nextStage}
+                      onClick={() => nextStage && setActivePanelSection(nextStage.id)}
+                      className="workflow-nav-btn primary"
+                    >
+                      {nextStage ? `Next: ${nextStage.shortLabel}` : 'Done'}
+                      {nextStage && <ChevronRight size={13} />}
                     </button>
                   </div>
-                </form>
-              )}
-            </div>
-          )}
-
-          {result &&
-            tab === 'steps' &&
-            (result.settings.solver_rule_version ?? 2) < 3 &&
-            (result.settings.joints?.length ?? 0) === 0 && (
-              <div className="px-3 py-2 border-b border-amber-200 bg-amber-50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-900">
-                <span>
-                  Legacy validation rules skip joint and tool-access checks. Enabling current rules will not guess or add joints.
-                </span>
-                <button
-                  type="button"
-                  onClick={handleUpgradeValidationRules}
-                  className="px-2 py-1 rounded border border-amber-400 bg-white font-semibold hover:bg-amber-100"
-                >
-                  Enable v3 validation
-                </button>
-              </div>
-            )}
-
-          <div className="flex-1 min-h-0 overflow-auto">
-            {recordMode ? (
-              <RecordSequencePanel
-                rootTree={result.tree}
-                mountingTree={result.mounting_tree ?? null}
-                totalLeafCount={allLeaves.length}
-                suppressedLeafIds={suppressedLeafSet}
-                validating={validatingSeq}
-                autoFixing={autoFixing}
-                onValidateSequence={handleValidateSequence}
-                onAutoFixSequence={handleAutoFixSequence}
-                recordedSteps={recordedSteps}
-                activeStepIdx={recStepIdx}
-                selectedSeqUnitId={selectedSeqUnitId}
-                selectionLevel={selectionLevel}
-                matchIdenticalByGeometry={matchIdenticalByGeometry}
-                showGhosts={showGhosts}
-                xrayMode={xrayMode}
-                canUndo={undoStack.length > 0}
-                canRedo={redoStack.length > 0}
-                units={result.settings.units}
-                modelDiagMm={modelDiagMm}
-                baseSuggestion={baseSuggestion}
-                anchorConfirmed={Boolean(result.settings.anchor_unit_id)}
-                upAxis={result.settings.up_axis}
-                upAxisSuggested={result.settings.up_axis_suggested ?? null}
-                onConfirmBaseAndAxis={confirmBaseAndAxis}
-                onOpenBomRoles={() => setShowBomMetaModal(true)}
-                matchReport={result.sequence_match_report ?? null}
-                autoRecordJob={autoRecordJob}
-                autoRecordWarnings={autoRecordWarnings}
-                validationNote={validationNote}
-                provenance={result.recorded_sequence?.provenance ?? null}
-                simBadge={simBadge}
-                diagnostics={sequenceDiagnostics}
-                rungSummary={rungSummary}
-                rawWarningsCount={rawWarningsCount}
-                acceptedManualCount={acceptedManualCount}
-                strategy={result.settings.sequence_strategy ?? 'auto'}
-                categoryProfile={result.settings.category_profile ?? 'generic'}
-                fastenerOrder={result.settings.fastener_order ?? 'after_host'}
-                selectedStrategy={selectedStrategy}
-                strategyScores={strategyScores}
-                onChangeStrategy={(s) => updateSettings({ sequence_strategy: s })}
-                onChangeCategoryProfile={(p) => updateSettings({ category_profile: p })}
-                onChangeFastenerOrder={(f) => updateSettings({ fastener_order: f })}
-                onStopUseBestAutoRecord={
-                  autoRecordJob?.job_id
-                    ? () => {
-                        fetch(`/api/jobs/${autoRecordJob.job_id}/stop-use-best`, { method: 'POST' }).catch(() => {});
-                      }
-                    : undefined
-                }
-                onJumpToDiagnostic={jumpToWarningTarget}
-                onAcceptManual={handleAcceptManualInsertion}
-                joints={detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? []}
-                onConfirmJointGroup={handleConfirmJointGroup}
-                learnedRules={result.settings.learned_rules ?? []}
-                onSaveLearnedRule={handleSaveLearnedRule}
-                onRemoveLearnedRule={handleRemoveLearnedRule}
-                forcedPrecedence={forcedPrecedence}
-                deadlockSccs={deadlockSccs}
-                lineAxis={result.settings.line_axis ?? null}
-                exposureBandMargin={result.settings.exposure_band_margin ?? 0.25}
-                onChangeLineAxis={(ax) => updateSettings({ line_axis: ax })}
-                onChangeExposureBandMargin={(m) => updateSettings({ exposure_band_margin: m })}
-                onDismissWarnings={() => {
-                  setAutoRecordWarnings([]);
-                  setRungSummary([]);
-                }}
-                hardwareClusters={hardwareClusters}
-                onChangeSelectionLevel={setSelectionLevel}
-                onToggleMatchGeometry={() => setMatchIdenticalByGeometry((v) => !v)}
-                onToggleGhosts={() => setShowGhosts((v) => !v)}
-                onToggleXray={() => setXrayMode((v) => !v)}
-                onHideSelected={() => hideUnitLeaves(selectedSeqUnitId)}
-                onIsolateSelected={() => isolateUnitLeaves(selectedSeqUnitId)}
-                onUnhideAll={unhideAllLeaves}
-                onUndo={performUndo}
-                onRedo={performRedo}
-                onConfirmBase={confirmSuggestedBase}
-                onSelectStep={setRecStepIdx}
-                onStartNewStep={() => {
-                  const n = recordedSteps.length + 1;
-                  const next: AssemblyStep[] = [
-                    ...recordedSteps,
-                    {
-                      step_number: n,
-                      title: `Step ${n} - Assembly group`,
-                      notes: `Recorded sequence step ${n}.`,
-                      bom: [],
-                      parts: [],
-                      source: 'manual',
-                    },
-                  ];
-                  pushRecordedSteps(next);
-                  setRecStepIdx(next.length - 1);
-                }}
-                onRenameStep={(idx, title) => {
-                  const next = recordedSteps.map((s, i) => (i === idx ? { ...s, title, source: 'manual' as const } : s));
-                  pushRecordedSteps(next);
-                }}
-                onSelectSeqPart={(uid) => {
-                  setSelectedSeqUnitId(uid);
-                  if (!uid) {
-                    setHighlightedLeafIds(new Set());
-                    setSelectedId(null);
-                    return;
-                  }
-                  const sp = recordedSteps.flatMap((s) => s.parts).find((p) => p.unit_id === uid);
-                  if (sp) {
-                    setHighlightedLeafIds(new Set(sp.leaf_ids));
-                    setSelectedId(sp.leaf_ids[0] ?? null);
-                  }
-                }}
-                onRemoveSeqPart={(stepIdx, unitId) => {
-                  const next = recordedSteps
-                    .map((s, i) =>
-                      i === stepIdx ? { ...s, parts: s.parts.filter((p) => p.unit_id !== unitId) } : s
-                    )
-                    .filter((s) => s.parts.length > 0);
-                  pushRecordedSteps(next);
-                  setRecStepIdx((prev) => Math.max(0, Math.min(prev, Math.max(0, next.length - 1))));
-                }}
-                onMoveSeqPart={(fromIdx, unitId, toIdx, toIndex) => {
-                  const next = recordedSteps.map((s) => ({ ...s, parts: [...s.parts] }));
-                  const pIdx = next[fromIdx]?.parts.findIndex((p) => p.unit_id === unitId) ?? -1;
-                  if (pIdx < 0) return;
-                  const targetStepRef = next[toIdx];
-                  const [moved] = next[fromIdx].parts.splice(pIdx, 1);
-                  const resetMoved = fromIdx !== toIdx
-                    ? { ...moved, manual_insertion: false, manual_fingerprint: null }
-                    : moved;
-                  if (toIndex !== undefined) {
-                    const adjIdx = fromIdx === toIdx && pIdx < toIndex ? toIndex - 1 : toIndex;
-                    next[toIdx].parts.splice(Math.max(0, adjIdx), 0, resetMoved);
-                  } else {
-                    next[toIdx].parts.push(resetMoved);
-                  }
-                  const filtered = next.filter((s) => s.parts.length > 0);
-                  pushRecordedSteps(filtered);
-                  const newTargetIdx = filtered.indexOf(targetStepRef);
-                  if (newTargetIdx >= 0) setRecStepIdx(newTargetIdx);
-                  else setRecStepIdx((prev) => Math.max(0, Math.min(prev, Math.max(0, filtered.length - 1))));
-                }}
-                onInsertNode={(node, stepIdx, insertAt) => addNodesToRecorded([node], stepIdx, insertAt)}
-                onUpdatePartDir={(stepIdx, unitId, dir, dist) => {
-                  const next = recordedSteps.map((s, i) =>
-                    i === stepIdx
-                      ? {
-                          ...s,
-                          source: 'manual' as const,
-                          parts: s.parts.map((p) =>
-                            p.unit_id === unitId
-                              ? {
-                                  ...p,
-                                  remove_dir: dir,
-                                  explode_dist: dist ?? p.explode_dist,
-                                  explode_override: true,
-                                  manual_insertion: false,
-                                  manual_fingerprint: null,
-                                }
-                              : p
-                          ),
-                        }
-                      : s
-                  );
-                  pushRecordedSteps(next);
-                }}
-                onAutoRecord={(mode, granularity, strat) =>
-                  handleAutoRecord(mode, granularity, undefined, undefined, strat)
-                }
-                onGroupFastener={handleGroupFastener}
-                onWatchPlayback={() => {
-                  setRecordMode(false);
-                  setSequenceSource('recorded');
-                  setBuildPlaybackMode(true);
-                  setBuildCursor(0);
-                  setBuildPlaying(true);
-                }}
-                onClearSequence={() => {
-                  pushRecordedSteps([]);
-                  setRecStepIdx(0);
-                  setJustAddedUnitIds(new Set());
-                  setHighlightedLeafIds(new Set());
-                  setAutoRecordWarnings([]);
-                  setSequenceDiagnostics([]);
-                  setStrategyScores([]);
-                  setSelectedStrategy(null);
-                  setRungSummary([]);
-                  setRawWarningsCount(0);
-                  setAcceptedManualCount(0);
-                  setValidationNote(null);
-                }}
-                onRequestClearSequence={() => {
-                  showConfirmModal({
-                    title: 'Clear Sequence?',
-                    scopeSummary: 'This will clear all recorded steps and reset the sequence.',
-                    consequences: [
-                      'All recorded steps will be removed',
-                      'Can be undone with Ctrl+Z',
-                    ],
-                    confirmLabel: 'Clear Sequence',
-                    danger: true,
-                    onConfirm: () => {
-                      pushRecordedSteps([]);
-                      setRecStepIdx(0);
-                      setJustAddedUnitIds(new Set());
-                      setHighlightedLeafIds(new Set());
-                      setAutoRecordWarnings([]);
-                      setSequenceDiagnostics([]);
-                      setStrategyScores([]);
-                      setSelectedStrategy(null);
-                      setRungSummary([]);
-                      setRawWarningsCount(0);
-                      setAcceptedManualCount(0);
-                      setValidationNote(null);
-                    },
-                  });
-                }}
-                onHighlightIn3D={(node) => {
-                  const lids = gatherLeafNodes(node).map((l) => l.id);
-                  setHighlightedLeafIds(new Set(lids));
-                  setSelectedId(lids[0] ?? null);
-                }}
-                locateUnitId={locateUnitId}
-                locatedLeafIds={locatedLeafIds}
-                onLocatePart={(id) => handleLocatePart(id, false, 'card')}
-                onFitSelected={handleFitSelected}
-                advancedMode={advancedMode}
-              />
-            ) : tab === 'steps' ? (
-              <StepListEditor
-                advancedMode={advancedMode}
-                steps={activeSteps}
-                activeStepIdx={buildPlaybackMode ? (playbackCounterInfo?.stepIdx ?? 0) : activeStepIdx}
-                canUndo={undoStack.length > 0}
-                canRedo={redoStack.length > 0}
-                validating={validatingSeq}
-                autoFixing={autoFixing}
-                validationNote={validationNote}
-                actionWarnings={autoRecordWarnings}
-                onDismissWarnings={() => {
-                  setAutoRecordWarnings([]);
-                  setRungSummary([]);
-                }}
-                diagnostics={sequenceDiagnostics}
-                rungSummary={rungSummary}
-                rawWarningsCount={rawWarningsCount}
-                acceptedManualCount={acceptedManualCount}
-                onAcceptManual={handleAcceptManualInsertion}
-                joints={detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? []}
-                onConfirmJointGroup={handleConfirmJointGroup}
-                learnedRules={result.settings.learned_rules ?? []}
-                onSaveLearnedRule={handleSaveLearnedRule}
-                onRemoveLearnedRule={handleRemoveLearnedRule}
-                forcedPrecedence={forcedPrecedence}
-                deadlockSccs={deadlockSccs}
-                strategy={result.settings.sequence_strategy ?? 'auto'}
-                onChangeStrategy={(s) => updateSettings({ sequence_strategy: s })}
-                onJumpToDiagnostic={jumpToWarningTarget}
-                reachableNextCount={reachableNextUnitIds.length}
-                hasRecordedSteps={sequenceSource === 'recorded' && recordedSteps.length > 0}
-                autoRecordRunning={
-                  !!autoRecordJob && (autoRecordJob.status === 'queued' || autoRecordJob.status === 'checking')
-                }
-                onResetToAuto={handleResetToAutoBaseline}
-                onRerunSelectedSteps={(stepNums, stratOverride) => {
-                  const topIds = new Set(result.tree.children.map((c) => c.id));
-                  const usesLeaves = activeSteps.some((st) =>
-                    st.parts.some((p) => p.node_type === 'part' && !topIds.has(p.unit_id))
-                  );
-                  void handleAutoRecord('selection', usesLeaves ? 'leaves' : 'units', stepNums, undefined, stratOverride);
-                }}
-                onHighlightReachable={() => {
-                  setHighlightedLeafIds(new Set(reachableLeafSet));
-                  const first = reachableLeafSet.values().next().value as string | undefined;
-                  if (first) {
-                    setSelectedId(first);
-                    setFitSelectedSeq((s) => s + 1);
-                  }
-                }}
-                onUndo={performUndo}
-                onRedo={performRedo}
-                onValidateSequence={handleValidateSequence}
-                onAutoFixSequence={handleAutoFixSequence}
-                onEnterRecordMode={() => {
-                  setBuildPlaybackMode(false);
-                  setBuildPlaying(false);
-                  setIsPlaying(false);
-                  setActiveSub(null);
-                  setRecordMode(true);
-                }}
-                onSelectStep={(idx) => {
-                  if (buildPlaybackMode) {
-                    setBuildPlaying(false);
-                    setBuildCursor(buildModeType === 'step' ? idx : stepBoundaries[idx] ?? 0);
-                  } else {
-                    setActiveSub(null);
-                    setActiveStepIdx(idx);
-                  }
-                }}
-                onHoverPart={setHoveredId}
-                onSelectPart={(id) => handleLocatePart(id, false, 'card')}
-                onFitSelected={handleFitSelected}
-                locateUnitId={locateUnitId}
-                locatedLeafIds={locatedLeafIds}
-                onMovePart={(fromIdx, unitId, toIdx) => {
-                  if (activeSteps[fromIdx]?.locked || activeSteps[toIdx]?.locked) return;
-                  const next = activeSteps.map((s) => ({ ...s, parts: [...s.parts] }));
-                  const pIdx = next[fromIdx].parts.findIndex((p) => p.unit_id === unitId);
-                  if (pIdx < 0) return;
-                  const targetStepRef = next[toIdx];
-                  const activeStepRef = activeStepIdx !== null ? next[activeStepIdx] : null;
-                  const [moved] = next[fromIdx].parts.splice(pIdx, 1);
-                  next[toIdx].parts.push({ ...moved, manual_insertion: false, manual_fingerprint: null });
-                  const filtered = next.filter((s) => s.parts.length > 0);
-                  updateActiveSteps(filtered);
-                  if (activeStepRef) {
-                    const keptIdx = filtered.indexOf(activeStepRef);
-                    setActiveStepIdx(keptIdx >= 0 ? keptIdx : Math.max(0, filtered.indexOf(targetStepRef)));
-                  }
-                }}
-                onReorderStep={(idx, delta) => {
-                  const target = idx + delta;
-                  if (target < 0 || target >= activeSteps.length) return;
-                  if (activeSteps[idx]?.locked || activeSteps[target]?.locked) return;
-                  const next = [...activeSteps];
-                  [next[idx], next[target]] = [next[target], next[idx]];
-                  updateActiveSteps(next);
-                  setActiveStepIdx(target);
-                }}
-                onSplitStep={(idx) => {
-                  const cur = activeSteps[idx];
-                  if (cur.locked || cur.parts.length < 2) return;
-                  const mid = Math.ceil(cur.parts.length / 2);
-                  const s1 = { ...cur, source: 'manual' as const, parts: cur.parts.slice(0, mid) };
-                  const s2 = {
-                    ...cur,
-                    source: 'manual' as const,
-                    title: `${cur.title} (part 2)`,
-                    parts: cur.parts.slice(mid),
-                  };
-                  const next = [...activeSteps];
-                  next.splice(idx, 1, s1, s2);
-                  updateActiveSteps(next);
-                }}
-                onMergeNext={(idx) => {
-                  if (idx >= activeSteps.length - 1) return;
-                  if (activeSteps[idx]?.locked || activeSteps[idx + 1]?.locked) return;
-                  const next = [...activeSteps];
-                  const merged = {
-                    ...next[idx],
-                    source: 'manual' as const,
-                    parts: [...next[idx].parts, ...next[idx + 1].parts],
-                  };
-                  next.splice(idx, 2, merged);
-                  updateActiveSteps(next);
-                }}
-                onToggleLock={(idx) => {
-                  const next = activeSteps.map((step, index) =>
-                    index === idx ? { ...step, locked: !step.locked } : step
-                  );
-                  updateActiveSteps(next);
-                }}
-              />
-            ) : tab === 'tree' ? (
-              <AssemblyTree
-                tree={result.tree}
-                hoveredId={hoveredId}
-                selectedId={selectedId}
-                onHover={setHoveredId}
-                onSelect={setSelectedId}
-              />
-            ) : (
-              <SubassemblyPanel
-                subassemblies={result.subassemblies}
-                singlePartSubassemblies={result.checks.single_part_subassemblies}
-                activeSubassembly={activeSub}
-                explodeFactor={explodeFactor}
-                subassemblyCameras={result.settings.subassembly_cameras ?? {}}
-                hardwareClusters={hardwareClusters}
-                onSelectSubassembly={(sub) => {
-                  setActiveSub(sub);
-                  if (sub) setActiveStepIdx(null);
-                }}
-                onExplodeChange={setExplodeFactor}
-                onSetSubCamera={(subKey) => {
-                  const cam = captureCameraRef.current?.();
-                  if (!cam) return;
-                  updateSettings({
-                    subassembly_cameras: { ...(result.settings.subassembly_cameras ?? {}), [subKey]: cam },
-                  });
-                  setSaveMsg('Sub-assembly camera saved');
-                }}
-                onClearSubCamera={(subKey) => {
-                  const nextCams = { ...(result.settings.subassembly_cameras ?? {}) };
-                  delete nextCams[subKey];
-                  updateSettings({ subassembly_cameras: nextCams });
-                }}
-                onFlattenSub={async (subKey) => {
-                  const nextFlat = Array.from(
-                    new Set([...(result.settings.flattened_subassembly_ids ?? []), subKey])
-                  );
-                  const res = await fetch(`/api/project/${result.file_hash}/subassembly-structure`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      custom_groups: result.settings.custom_subassembly_groups ?? [],
-                      flattened_subassembly_ids: nextFlat,
-                    }),
-                  });
-                  if (res.ok) {
-                    const updated: ImportResult = await res.json();
-                    setResult(updated);
-                    setActiveSub(null);
-                    setSaveMsg('Sub-assembly flattened');
-                  }
-                }}
-                onGroupCluster={async (partNo, leafIds) => {
-                  const nextGroups = [
-                    ...(result.settings.custom_subassembly_groups ?? []),
-                    { group_id: `grp_${Date.now().toString(36)}`, title: `${partNo}_GROUP`, leaf_ids: leafIds },
-                  ];
-                  const res = await fetch(`/api/project/${result.file_hash}/subassembly-structure`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      custom_groups: nextGroups,
-                      flattened_subassembly_ids: result.settings.flattened_subassembly_ids ?? [],
-                    }),
-                  });
-                  if (res.ok) {
-                    const updated: ImportResult = await res.json();
-                    setResult(updated);
-                    setSaveMsg(`Grouped ${partNo}`);
-                  }
-                }}
-              />
-            )}
-          </div>
-
-          {result && (qaWarningCount > 0 || suppressedLeafSet.size > 0) && (
-            <div className="bg-[#FBF3D5] border-t border-[#0B2A4A]/30 text-[11px] text-[#0B2A4A]">
-              <button
-                onClick={() => setShowAllChecks((v) => !v)}
-                className="w-full p-2 flex items-center justify-between gap-2 text-left hover:bg-[#f7ecc5]"
-              >
-                <span className="flex items-center gap-1.5 font-semibold">
-                  <AlertTriangle size={13} className="shrink-0 text-[#E4572E]" />
-                  Model QA Checks ({qaWarningCount} item{qaWarningCount === 1 ? '' : 's'}
-                  {suppressedLeafSet.size > 0 ? `, ${suppressedLeafSet.size} suppressed` : ''})
-                </span>
-                {showAllChecks ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              </button>
-              {showAllChecks && (
-                <div className="px-2.5 pb-2 max-h-44 overflow-auto space-y-1.5 text-[10px]">
-                  {suppressedLeafSet.size > 0 && (
-                    <div className="flex items-center justify-between bg-white/80 rounded px-1.5 py-1 border border-amber-300">
-                      <span>{suppressedLeafSet.size} duplicate leaf(s) suppressed</span>
-                      <button
-                        onClick={() => updateSettings({ suppressed_leaf_ids: [] })}
-                        className="font-semibold text-[#3F7CCB] hover:underline"
-                      >
-                        Restore All
-                      </button>
-                    </div>
-                  )}
-                  {result.checks.duplicates
-                    .filter((d) => !(result.settings.ignored_qa_keys ?? []).includes(`dup:${d.part_no}`))
-                    .map((d, i) => (
-                      <div key={`dup-${i}`} className="bg-white/70 rounded p-1 border border-amber-200 space-y-1">
-                        <div
-                          className="cursor-pointer hover:underline font-medium"
-                          onClick={() => {
-                            const targetId = d.duplicate_pairs[0]?.[0] ?? null;
-                            if (targetId) {
-                              setSelectedId(targetId);
-                              setFitSelectedSeq((s) => s + 1);
-                            }
-                          }}
-                          title="Click to zoom to duplicate instance in 3D"
-                        >
-                          • {d.message}
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {d.duplicate_pairs.length > 0 && (
-                            <button
-                              onClick={() => {
-                                const dupLeaves = d.duplicate_pairs.map((pair) => pair[1]);
-                                updateSettings({
-                                  suppressed_leaf_ids: Array.from(
-                                    new Set([...(result.settings.suppressed_leaf_ids ?? []), ...dupLeaves])
-                                  ),
-                                });
-                              }}
-                              className="px-1.5 py-0.5 rounded bg-[#0B2A4A] text-white font-semibold"
-                            >
-                              Suppress Dup
-                            </button>
-                          )}
-                          <button
-                            onClick={() =>
-                              updateSettings({
-                                ignored_qa_keys: [...(result.settings.ignored_qa_keys ?? []), `dup:${d.part_no}`],
-                              })
-                            }
-                            className="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-600"
-                          >
-                            Ignore
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  {result.checks.unnamed_parts.length > 0 &&
-                    !(result.settings.ignored_qa_keys ?? []).includes('unnamed') && (
-                      <div className="bg-white/70 rounded p-1 border border-amber-200 space-y-1">
-                        <div className="flex items-center justify-between gap-1">
-                          <button
-                            className="text-left hover:underline font-medium"
-                            onClick={() => {
-                              const targetId = result.checks.unnamed_parts[0];
-                              setSelectedId(targetId);
-                              setFitSelectedSeq((s) => s + 1);
-                            }}
-                          >
-                            • Unnamed parts ({result.checks.unnamed_parts.length})
-                          </button>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const targetId = result.checks.unnamed_parts[0];
-                                setSelectedId(targetId);
-                                setFitSelectedSeq((s) => s + 1);
-                                setUnnamedRenameId(targetId);
-                                setUnnamedRenameText(
-                                  result.settings.part_no_overrides?.[targetId] ?? ''
-                                );
-                              }}
-                              className="px-1.5 py-0.5 rounded bg-[#0B2A4A] text-white font-semibold"
-                            >
-                              Rename
-                            </button>
-                            <button
-                              onClick={() =>
-                                updateSettings({ ignored_qa_keys: [...(result.settings.ignored_qa_keys ?? []), 'unnamed'] })
-                              }
-                              className="text-slate-500 hover:underline shrink-0"
-                            >
-                              Ignore
-                            </button>
-                          </div>
-                        </div>
-                        {unnamedRenameId && result.checks.unnamed_parts.includes(unnamedRenameId) && (
-                          <div className="flex items-center gap-1">
-                            <input
-                              type="text"
-                              value={unnamedRenameText}
-                              onChange={(e) => setUnnamedRenameText(e.target.value)}
-                              placeholder="Enter part number override…"
-                              className="flex-1 px-1.5 py-0.5 border border-slate-300 rounded bg-white text-[10px]"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const trimmed = unnamedRenameText.trim();
-                                if (!trimmed) return;
-                                updateSettings({
-                                  part_no_overrides: {
-                                    ...(result.settings.part_no_overrides ?? {}),
-                                    [unnamedRenameId]: trimmed,
-                                  },
-                                });
-                                setUnnamedRenameId(null);
-                                setUnnamedRenameText('');
-                                setSaveMsg(`Renamed part to ${trimmed}`);
-                              }}
-                              className="px-1.5 py-0.5 rounded bg-[#3F7CCB] text-white font-semibold"
-                            >
-                              Save
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  {result.checks.zero_volume_parts.length > 0 &&
-                    !(result.settings.ignored_qa_keys ?? []).includes('zero_vol') && (
-                      <div className="flex items-center justify-between gap-1 bg-white/70 rounded p-1 border border-amber-200">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const firstName = result.checks.zero_volume_parts[0];
-                            const idMatch = firstName.match(/\(([^)]+)\)\s*$/)?.[1];
-                            const bareName = firstName.replace(/\s*\([^)]+\)\s*$/, '').trim();
-                            const leaf = allLeaves.find(
-                              (l) =>
-                                (idMatch && l.id === idMatch) ||
-                                l.part_no === bareName ||
-                                l.step_name === bareName
-                            );
-                            if (leaf) {
-                              setSelectedId(leaf.id);
-                              setFitSelectedSeq((s) => s + 1);
-                            }
-                          }}
-                          className="text-left hover:underline"
-                          title="Click to focus zero-volume part in 3D"
-                        >
-                          • Zero-volume: {result.checks.zero_volume_parts.slice(0, 6).join(', ')}
-                        </button>
-                        <button
-                          onClick={() =>
-                            updateSettings({ ignored_qa_keys: [...(result.settings.ignored_qa_keys ?? []), 'zero_vol'] })
-                          }
-                          className="text-slate-500 hover:underline shrink-0"
-                        >
-                          Ignore
-                        </button>
-                      </div>
-                    )}
-                  {result.checks.no_contact_parts.length > 0 &&
-                    !(result.settings.ignored_qa_keys ?? []).includes('no_contact') && (
-                      <div className="flex items-center justify-between gap-1 bg-white/70 rounded p-1 border border-amber-200">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const firstName = result.checks.no_contact_parts[0];
-                            const idMatch = firstName.match(/\(([^)]+)\)\s*$/)?.[1];
-                            const bareName = firstName.replace(/\s*\([^)]+\)\s*$/, '').trim();
-                            const leaf = allLeaves.find(
-                              (l) =>
-                                (idMatch && l.id === idMatch) ||
-                                l.part_no === bareName ||
-                                l.step_name === bareName
-                            );
-                            if (leaf) {
-                              setSelectedId(leaf.id);
-                              setFitSelectedSeq((s) => s + 1);
-                            }
-                          }}
-                          className="text-left hover:underline"
-                          title="Click to focus isolated part in 3D"
-                        >
-                          • Isolated (no contact): {result.checks.no_contact_parts.slice(0, 6).join(', ')}
-                        </button>
-                        <button
-                          onClick={() =>
-                            updateSettings({ ignored_qa_keys: [...(result.settings.ignored_qa_keys ?? []), 'no_contact'] })
-                          }
-                          className="text-slate-500 hover:underline shrink-0"
-                        >
-                          Ignore
-                        </button>
-                      </div>
-                    )}
-                </div>
-              )}
-              {simReport && (
-                <div className="mt-1.5 flex flex-wrap gap-1.5 max-h-16 overflow-y-auto">
-                    {simReport.disagreements
-                      .filter((d) => d.kind === 'defect' || showToleranceAmbers)
-                      .map((d) => (
-                        <span
-                          key={`${d.step_number}_${d.unit_id}_${d.kind}`}
-                          className="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800"
-                        >
-                          {d.kind === 'defect' ? 'Defect' : 'Tolerance amber'}: Step {d.step_number} {d.part_no}
-                        </span>
-                      ))}
-                </div>
-              )}
-            </div>
-          )}
-        </section>
+                </>
+              );
+            })()}
+          </section>
         )}
 
         {result && (
@@ -4347,519 +3503,264 @@ export function App() {
         <div className="workbench-main-shell flex-1 flex flex-col min-w-0">
           <div className="flex-1 flex min-h-0 min-w-0">
           <main className="flex-1 relative min-h-0 min-w-0">
-            {result && (
-              <div className="workbench-canvas-mode-bar" role="group" aria-label="3D interaction mode" data-testid="canvas-mode-bar">
-                <button
-                  type="button"
-                  data-testid="canvas-mode-edit"
-                  aria-pressed={!recordMode && !buildPlaybackMode}
-                  onClick={() => {
-                    setWorkflowStage('sequence');
-                    selectWorkspaceTab('steps');
-                    setRecordMode(false);
-                    setBuildPlaybackMode(false);
-                    setBuildPlaying(false);
-                    setIsPlaying(false);
-                    setActiveSub(null);
-                    setHighlightedLeafIds(new Set());
-                    if (viewportWidth < 1100) setStepsDrawerOpen(true);
-                  }}
-                  title="Select and edit the sequence; double-click or press F to fit the selected part"
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  data-testid="canvas-mode-record"
-                  aria-pressed={recordMode}
-                  onClick={() => {
-                    setWorkflowStage('sequence');
-                    setTab('steps');
-                    setBuildPlaybackMode(false);
-                    setBuildPlaying(false);
-                    setIsPlaying(false);
-                    setActiveSub(null);
-                    setRecordMode((recording) => {
-                      const next = !recording;
-                      if (!next) setHighlightedLeafIds(new Set());
-                      return next;
-                    });
-                    if (viewportWidth < 1100) setStepsDrawerOpen(true);
-                  }}
-                  title="Click parts in 3D to add them to the active step"
-                >
-                  {recordMode ? 'Stop recording' : 'Record'}
-                </button>
-                <button
-                  type="button"
-                  data-testid="canvas-mode-playback"
-                  aria-pressed={buildPlaybackMode}
-                  onClick={() => {
-                    setRecordMode(false);
-                    setIsPlaying(false);
-                    setActiveSub(null);
-                    setWorkflowStage('sequence');
-                    setTab('steps');
-                    setBuildPlaybackMode((playing) => {
-                      const next = !playing;
-                      if (next) {
-                        setBuildCursor(0);
-                        setBuildPlaying(false);
-                      }
-                      return next;
-                    });
-                    if (viewportWidth < 1100) setStepsDrawerOpen(true);
-                  }}
-                  title="Play through the assembly sequence"
-                >
-                  {buildPlaybackMode ? 'Exit playback' : 'Playback'}
-                </button>
-                <span className="workbench-mode-help">
-                  {recordMode ? 'Click a part to add it' : buildPlaybackMode ? 'Review the sequence in 3D' : 'Select parts in 3D'}
-                </span>
-              </div>
-            )}
             {result ? (
-              <>
-                {recordMode && (
-                  <div className="absolute top-3 left-3 z-10 rounded-lg border border-slate-200 bg-white/95 p-2 shadow-sm">
-                    <div className="mb-1 px-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                      View
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setShowGhosts((ghosts) => !ghosts)}
-                        aria-pressed={showGhosts}
-                        title="Toggle ghosted parts"
-                        className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold ${
-                          showGhosts
-                            ? 'border-[#3F7CCB] bg-blue-50 text-[#0B2A4A]'
-                            : 'border-slate-300 bg-white text-slate-600'
-                        }`}
-                      >
-                        {showGhosts ? <Eye size={12} /> : <EyeOff size={12} />}
-                        Ghosts
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setXrayMode((xray) => !xray)}
-                        aria-pressed={xrayMode}
-                        title="Toggle X-Ray view"
-                        className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold ${
-                          xrayMode
-                            ? 'border-[#3F7CCB] bg-blue-50 text-[#0B2A4A]'
-                            : 'border-slate-300 bg-white text-slate-600'
-                        }`}
-                      >
-                        <Layers size={12} />
-                        X-Ray
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!selectedSeqUnitId) return;
-                          const part = recordedSteps.flatMap((step) => step.parts)
-                            .find((item) => item.unit_id === selectedSeqUnitId);
-                          if (part) setHiddenLeafIds((hidden) => new Set([...hidden, ...part.leaf_ids]));
-                        }}
-                        disabled={!selectedSeqUnitId}
-                        title="Hide selected part"
-                        className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 disabled:opacity-40"
-                      >
-                        Hide
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!selectedSeqUnitId) return;
-                          const part = recordedSteps.flatMap((step) => step.parts)
-                            .find((item) => item.unit_id === selectedSeqUnitId);
-                          if (part) setIsolatedLeafIds(new Set(part.leaf_ids));
-                        }}
-                        disabled={!selectedSeqUnitId}
-                        title="Isolate selected part"
-                        className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 disabled:opacity-40"
-                      >
-                        Isolate
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setHiddenLeafIds(new Set());
-                          setIsolatedLeafIds(null);
-                          setHighlightedLeafIds(new Set());
-                        }}
-                        title="Show all parts"
-                        className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700"
-                      >
-                        Show All
-                      </button>
-                    </div>
-                  </div>
-                )}
-                <CadViewer
-                  fileHash={result.file_hash}
-                  upAxis={result.settings.up_axis}
-                  tree={result.tree}
-                  glbFiles={result.glb_files}
-                  activeSubassembly={activeSub}
-                  activeStep={activeStep}
-                  previousLeafIds={previousLeafIds}
-                  prevMode={prevMode}
-                  explodeFactor={explodeFactor}
-                  hoveredId={hoveredId}
-                  selectedId={selectedId}
-                  hiddenLeafIds={hiddenLeafIds}
-                  isolatedLeafIds={isolatedLeafIds}
-                  suppressedLeafIds={suppressedLeafSet}
-                  reachableLeafIds={reachableLeafSet}
-                  fitSelectedSeq={fitSelectedSeq}
-                  gizmoSpec={activeGizmoSpec}
-                  onMeshLoadingChange={setMeshLoading}
-                  onGizmoChange={(uid, dir, dist) => {
-                    if (!activeStep || activeStepIdx === null) return;
-                    const patched = activeStep.parts.map((p) =>
-                      p.unit_id === uid
-                        ? {
-                            ...p,
-                            remove_dir: dir,
-                            explode_dist: dist,
-                            explode_override: true,
-                            collision_checked: false,
-                            manual_insertion: false,
-                            manual_fingerprint: null,
-                          }
-                        : p
-                    );
-                    const nextSteps = [...activeSteps];
-                    nextSteps[activeStepIdx] = { ...activeStep, source: 'manual', parts: patched };
-                    updateActiveSteps(nextSteps, false);
-                    if (gizmoCheckTimerRef.current) clearTimeout(gizmoCheckTimerRef.current);
-                    gizmoCheckTimerRef.current = setTimeout(() => {
-                      runLivePathCheck(result.file_hash, nextSteps, activeStepIdx, uid, dir);
-                    }, 120);
-                  }}
-                  onGizmoCommit={(uid, dir, dist) => {
-                    if (!activeStep || activeStepIdx === null) return;
-                    const patched = activeStep.parts.map((p) =>
-                      p.unit_id === uid
-                        ? {
-                            ...p,
-                            remove_dir: dir,
-                            explode_dist: dist,
-                            explode_override: true,
-                            manual_insertion: false,
-                            manual_fingerprint: null,
-                          }
-                        : p
-                    );
-                    const nextSteps = [...activeSteps];
-                    nextSteps[activeStepIdx] = { ...activeStep, source: 'manual', parts: patched };
-                    updateActiveSteps(nextSteps, true);
-                  }}
-                  onFitSelected={() => setFitSelectedSeq((s) => s + 1)}
-                  onDoubleClick={handleFitSelected}
-                  locateUnitId={locateUnitId}
-                  locatedLeafIds={locatedLeafIds}
-                  locateStepIdx={locateStepIdx}
-                  locateStepTitle={locateStepTitle}
-                  onGoToStep={(idx) => setActiveStepIdx(idx)}
-                  onHideLeaf={(id) => setHiddenLeafIds((prev) => new Set([...prev, id]))}
-                  onIsolateLeaf={(id) => setIsolatedLeafIds(new Set([id]))}
-                  onShowAllLeaves={() => {
-                    setHiddenLeafIds(new Set());
-                    setIsolatedLeafIds(null);
-                  }}
-                  onLocateInTree={(id) => {
-                    setRecordMode(false);
-                    selectWorkspaceTab('tree');
-                    setSelectedId(id);
-                  }}
-                  onShowHelp={() => setShowHelpModal(true)}
-                  onMeshesSettled={(settledHash) => {
-                    if (thumbCapturedRef.current.has(settledHash)) return;
-                    thumbCapturedRef.current.add(settledHash);
-                    const png = capturePngRef.current?.();
-                    if (!png) return;
-                    fetch(`/api/projects/${settledHash}/thumb`, {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ data_url: png }),
-                    })
-                      .then(() => refreshRecentProjects())
-                      .catch(() => {});
-                  }}
-                  onHover={setHoveredId}
-                  onSelect={(id) => {
-                    handleLocatePart(id, false, '3d');
-                  }}
-                  recordState={recordViewState}
-                  playbackState={buildPlaybackState}
-                  onCaptureReady={(fn) => {
-                    capturePngRef.current = fn;
-                  }}
-                  onCaptureCameraReady={(fn) => {
-                    captureCameraRef.current = fn;
-                  }}
-                />
-                {buildPlaybackMode && playbackCounterInfo && (
-                  <div className="absolute top-3 left-3 space-y-1.5 max-w-md pointer-events-none">
-                    {buildOverlays.counter && (
-                      <div className="inline-block bg-[#0B2A4A] text-white px-3 py-1 rounded-md shadow text-xs font-bold">
-                        Step {playbackCounterInfo.stepNum}/{playbackCounterInfo.totalSteps} — Part{' '}
-                        {playbackCounterInfo.partNum}/{playbackCounterInfo.totalParts}
-                      </div>
-                    )}
-                    {buildOverlays.titleNote && playbackCounterInfo.step && (
-                      <div className="bg-white/95 border border-[#0B2A4A] rounded-lg px-3 py-2 shadow-sm text-xs">
-                        <div className="font-bold text-[#0B2A4A]">{playbackCounterInfo.step.title}</div>
-                        <div className="text-slate-600 mt-0.5">{playbackCounterInfo.step.notes}</div>
-                      </div>
-                    )}
-                    {unsequencedWarningCount > 0 && (
-                      <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded px-2.5 py-1 text-[11px] font-semibold">
-                        Warning: {unsequencedWarningCount} parts were never sequenced.
-                      </div>
-                    )}
-                  </div>
-                )}
-                {!recordMode && !buildPlaybackMode && !activeSub && activeStep && activeStepIdx !== null && (
-                  <ActiveStepInspector
-                    step={activeStep}
-                    modelDiagMm={modelDiagMm}
-                    units={result.settings.units}
-                    defaultPartByUnitId={defaultPartByUnitId}
-                    selectedGizmoUnitId={selectedGizmoUnitId}
-                    gizmoCollisionFree={activeGizmoSpec?.collisionFree ?? gizmoCollisionFree}
-                    gizmoBlockingParts={gizmoBlockingParts}
-                    onSelectGizmoUnit={(uid) => {
-                      setSelectedGizmoUnitId(uid);
-                      setGizmoCollisionFree(null);
-                      setGizmoBlockingParts([]);
-                      if (uid && result && activeStep && activeStepIdx !== null) {
-                        const part = activeStep.parts.find((pp) => pp.unit_id === uid);
-                        if (part) {
-                          runLivePathCheck(result.file_hash, activeSteps, activeStepIdx, uid, part.remove_dir);
+              <CadViewer
+                fileHash={result.file_hash}
+                upAxis={result.settings.up_axis}
+                tree={result.tree}
+                glbFiles={result.glb_files}
+                activeSubassembly={activeSub}
+                activeStep={activeStep}
+                previousLeafIds={previousLeafIds}
+                prevMode={prevMode}
+                explodeFactor={explodeFactor}
+                hoveredId={hoveredId}
+                selectedId={selectedId}
+                hiddenLeafIds={hiddenLeafIds}
+                isolatedLeafIds={isolatedLeafIds}
+                suppressedLeafIds={suppressedLeafSet}
+                reachableLeafIds={reachableLeafSet}
+                fitSelectedSeq={fitSelectedSeq}
+                gizmoSpec={activeGizmoSpec}
+                onMeshLoadingChange={setMeshLoading}
+                onGizmoChange={(uid, dir, dist) => {
+                  if (!inspectorStep || inspectorStepIdx === null) return;
+                  const patched = inspectorStep.parts.map((p) =>
+                    p.unit_id === uid
+                      ? {
+                          ...p,
+                          remove_dir: dir,
+                          explode_dist: dist,
+                          explode_override: true,
+                          collision_checked: false,
+                          manual_insertion: false,
+                          manual_fingerprint: null,
                         }
+                      : p
+                  );
+                  const nextSteps = [...inspectorSteps];
+                  nextSteps[inspectorStepIdx] = { ...inspectorStep, source: 'manual', parts: patched };
+                  commitInspectorSteps(nextSteps, false);
+                  if (gizmoCheckTimerRef.current) clearTimeout(gizmoCheckTimerRef.current);
+                  gizmoCheckTimerRef.current = setTimeout(() => {
+                    runLivePathCheck(result.file_hash, nextSteps, inspectorStepIdx, uid, dir);
+                  }, 120);
+                }}
+                onGizmoCommit={(uid, dir, dist) => {
+                  if (!inspectorStep || inspectorStepIdx === null) return;
+                  const patched = inspectorStep.parts.map((p) =>
+                    p.unit_id === uid
+                      ? {
+                          ...p,
+                          remove_dir: dir,
+                          explode_dist: dist,
+                          explode_override: true,
+                          manual_insertion: false,
+                          manual_fingerprint: null,
+                        }
+                      : p
+                  );
+                  const nextSteps = [...inspectorSteps];
+                  nextSteps[inspectorStepIdx] = { ...inspectorStep, source: 'manual', parts: patched };
+                  commitInspectorSteps(nextSteps, true);
+                }}
+                onFitSelected={() => setFitSelectedSeq((s) => s + 1)}
+                onDoubleClick={handleFitSelected}
+                locateUnitId={locateUnitId}
+                locatedLeafIds={locatedLeafIds}
+                locateStepIdx={locateStepIdx}
+                locateStepTitle={locateStepTitle}
+                onGoToStep={(idx) => setActiveStepIdx(idx)}
+                onHideLeaf={(id) => setHiddenLeafIds((prev) => new Set([...prev, id]))}
+                onIsolateLeaf={(id) => setIsolatedLeafIds(new Set([id]))}
+                onShowAllLeaves={() => {
+                  setHiddenLeafIds(new Set());
+                  setIsolatedLeafIds(null);
+                }}
+                onLocateInTree={(id) => {
+                  setRecordMode(false);
+                  setActivePanelSection('steps');
+                  selectWorkspaceTab('tree');
+                  handleLocatePart(id, false, 'card');
+                }}
+                onShowHelp={() => setShowHelpModal(true)}
+                onThumbnailsReady={setPartThumbnails}
+                onMeshesSettled={(settledHash) => {
+                  if (thumbCapturedRef.current.has(settledHash)) return;
+                  thumbCapturedRef.current.add(settledHash);
+                  const png = capturePngRef.current?.();
+                  if (!png) return;
+                  fetch(`/api/projects/${settledHash}/thumb`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ data_url: png }),
+                  })
+                    .then(() => refreshRecentProjects())
+                    .catch(() => {});
+                }}
+                onHover={setHoveredId}
+                onSelect={(id) => {
+                  handleLocatePart(id, false, '3d');
+                }}
+                recordState={recordViewState}
+                playbackState={buildPlaybackState}
+                onCaptureReady={(fn) => {
+                  capturePngRef.current = fn;
+                }}
+                onCaptureCameraReady={(fn) => {
+                  captureCameraRef.current = fn;
+                }}
+                hudTopLeft={
+                  <HudTopLeft
+                    recordMode={recordMode}
+                    buildPlaybackMode={buildPlaybackMode}
+                    activeSub={activeSub}
+                    buildOverlays={buildOverlays}
+                    playbackCounterInfo={playbackCounterInfo}
+                    unsequencedWarningCount={unsequencedWarningCount}
+                    hiddenLeafIds={hiddenLeafIds}
+                    isolatedLeafIds={isolatedLeafIds}
+                    onShowAll={() => {
+                      setHiddenLeafIds(new Set());
+                      setIsolatedLeafIds(null);
+                      setHighlightedLeafIds(new Set());
+                    }}
+                    pick3dControls={{
+                      activeStepNumber: activeStepIdx !== null ? activeStepIdx + 1 : 1,
+                      selectionLevel,
+                      matchIdenticalByGeometry,
+                      showGhosts,
+                      xrayMode,
+                      hasSelection: Boolean(selectedId || selectedSeqUnitId),
+                      onChangeSelectionLevel: setSelectionLevel,
+                      onToggleMatchGeometry: () => setMatchIdenticalByGeometry((v) => !v),
+                      onToggleGhosts: () => setShowGhosts((v) => !v),
+                      onToggleXray: () => setXrayMode((v) => !v),
+                      onHideSelected: () => hideUnitLeaves(selectedId ?? selectedSeqUnitId),
+                      onIsolateSelected: () => isolateUnitLeaves(selectedId ?? selectedSeqUnitId),
+                      onUnhideAll: unhideAllLeaves,
+                      onStopPick: togglePick3dMode,
+                    }}
+                  />
+                }
+                hudTopCenter={
+                  <HudTopCenter
+                    recordMode={recordMode}
+                    buildPlaybackMode={buildPlaybackMode}
+                    activeStepIdx={activeStepIdx}
+                    locateStepIdx={locateStepIdx}
+                    locateStepTitle={locateStepTitle}
+                    locatePartLabel={locatePartLabel}
+                    onGoToLocatedStep={() => {
+                      if (locateStepIdx !== null) {
+                        setActivePanelSection('steps');
+                        setTab('steps');
+                        setActiveStepIdx(locateStepIdx);
                       }
                     }}
-                    onCaptureCamera={() => captureCameraRef.current?.() ?? null}
-                    onUpdateStep={(updated) => {
-                      const next = [...activeSteps];
-                      next[activeStepIdx] = updated;
-                      updateActiveSteps(next);
+                    onClearLocate={handleClearLocate}
+                    onSetEditMode={() => {
+                      setActivePanelSection('steps');
+                      selectWorkspaceTab('steps');
+                      setRecordMode(false);
+                      setBuildPlaybackMode(false);
+                      setBuildPlaying(false);
+                      setIsPlaying(false);
+                      setActiveSub(null);
+                      setHighlightedLeafIds(new Set());
+                      if (viewportWidth < 1100) setStepsDrawerOpen(true);
                     }}
-                    onApplyIdenticalAllSteps={(templates) => {
-                      let touched = 0;
-                      const next = activeSteps.map((st, idx) => {
-                        if (st.locked && idx !== activeStepIdx) return st;
-                        let stepChanged = false;
-                        const patchedParts = st.parts.map((pt) => {
-                          const tpl = templates[pt.part_no];
-                          if (!tpl) return pt;
-                          stepChanged = true;
-                          touched += 1;
-                          return {
-                            ...pt,
-                            remove_dir: tpl.remove_dir,
-                            explode_dist: tpl.explode_dist,
-                            explode_override: true,
-                            collision_checked: false,
-                          };
-                        });
-                        return stepChanged ? { ...st, source: 'manual' as const, parts: patchedParts } : st;
+                    onSetRecordMode={togglePick3dMode}
+                    onSetPlaybackMode={() => {
+                      setRecordMode(false);
+                      setIsPlaying(false);
+                      setActiveSub(null);
+                      setActivePanelSection('steps');
+                      setTab('steps');
+                      setBuildPlaybackMode((playing) => {
+                        const next = !playing;
+                        if (next) {
+                          setBuildCursor(0);
+                          setBuildPlaying(false);
+                        }
+                        return next;
                       });
-                      updateActiveSteps(next);
-                      setSaveMsg(`Applied explode vectors to ${touched} identical part(s) across unlocked steps`);
+                      if (viewportWidth < 1100) setStepsDrawerOpen(true);
                     }}
-                    locateUnitId={locateUnitId}
-                    locatedLeafIds={locatedLeafIds}
                   />
-                )}
-                {!recordMode && !buildPlaybackMode && activeSub && (
-                  <div className="absolute top-3 left-3 bg-white/95 border border-[#0B2A4A] rounded-lg px-3 py-2 shadow-sm text-xs max-w-sm">
-                    <div className="font-bold text-[#0B2A4A]">
-                      Sub-assembly {activeSub.part_no} (Build {activeSub.qty_per_top_level})
-                    </div>
-                    <div className="text-slate-600 mt-0.5">
-                      Base part (light blue): <strong>{activeSub.base_part_no}</strong> • Remaining parts (blue)
-                    </div>
-                  </div>
-                )}
-              </>
+                }
+              />
             ) : (
-              <div className="home-page w-full h-full overflow-auto p-6 sm:p-8">
-                <div className="home-page-content max-w-5xl mx-auto space-y-6">
-                  <div className="home-page-heading">
-                    <div>
-                      <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#3F7CCB]">STEP-to-Assembly</p>
-                      <h1 className="mt-1 text-2xl font-bold tracking-tight text-[#0B2A4A]">Build clear assembly instructions</h1>
-                      <p className="mt-1 text-sm text-slate-600">Import a STEP assembly or continue a recent project.</p>
-                    </div>
-                  </div>
-
-                  <div className="home-import-card bg-white border border-slate-200 rounded-xl p-6 shadow-sm transition-colors">
-                    <div className="flex flex-col md:flex-row items-center justify-between gap-6">
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="flex-1 flex items-center gap-4 text-left cursor-pointer group"
-                        data-testid="import-dropzone"
-                      >
-                        <div className="w-12 h-12 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center shrink-0 group-hover:bg-sky-100 transition-colors">
-                          <Upload size={22} className="text-[#3F7CCB]" />
-                        </div>
-                        <div>
-                          <div className="text-sm font-bold text-[#0B2A4A] group-hover:text-[#3F7CCB] transition-colors">
-                            Import a STEP assembly
-                          </div>
-                          <div className="text-xs text-slate-500 mt-1">
-                            Drop a .step, .stp, or .stepasm file here, or choose it from your device.
-                          </div>
-                        </div>
-                      </button>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => fileInputRef.current?.click()}
-                          className="px-3.5 py-2 rounded-lg bg-[#0B2A4A] hover:bg-[#133b66] text-white text-xs font-semibold cursor-pointer shadow-sm"
-                          data-testid="choose-step-file"
-                        >
-                          Choose File
-                        </button>
-                        <button
-                          type="button"
-                          onClick={loadSample}
-                          className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0B2A4A] text-xs font-semibold cursor-pointer"
-                          data-testid="load-sample-assembly"
-                        >
-                          Try sample
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  <section className="home-projects-section">
-                    <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
-                      <h2 className="text-xs font-bold uppercase tracking-wide text-slate-600 flex items-center gap-1.5">
-                        <FolderClock size={14} />
-                        Recent projects <span className="font-normal normal-case">({recentProjects.length})</span>
-                      </h2>
-                      <div className="flex items-center gap-2">
-                        {recentProjects.length > 0 && (
-                          <div className="relative">
-                            <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                            <input
-                              type="text"
-                              value={projectFilter}
-                              onChange={(e) => setProjectFilter(e.target.value)}
-                              placeholder="Filter projects..."
-                              className="pl-7 pr-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs text-slate-700 w-48 focus:outline-none focus:border-[#3F7CCB]"
-                            />
-                          </div>
-                        )}
-                        <button
-                          onClick={refreshRecentProjects}
-                          className="text-xs font-semibold text-[#3F7CCB] hover:underline px-1.5 py-1 cursor-pointer"
-                        >
-                          Refresh
-                        </button>
-                      </div>
-                    </div>
-                    {recentProjects.length === 0 ? (
-                      <div className="home-empty-state">
-                        <strong>No projects yet</strong>
-                        <span>Import a STEP assembly above or try the sample to get started.</span>
-                      </div>
-                    ) : filteredRecentProjects.length === 0 ? (
-                      <div className="home-empty-state">
-                        <strong>No matching projects</strong>
-                        <span>Try another project name or source filename.</span>
-                        <button type="button" onClick={() => setProjectFilter('')}>Clear search</button>
-                      </div>
-                    ) : (
-                      <div className="home-project-grid">
-                        {filteredRecentProjects.map((p) => (
-                            <div
-                              key={p.file_hash}
-                              className="home-project-card"
-                            >
-                              <div
-                                className="home-project-thumbnail"
-                              >
-                                {p.thumb_url ? (
-                                  <img
-                                    src={p.thumb_url}
-                                    alt={p.assembly_name}
-                                    className="w-full h-full object-contain bg-white"
-                                  />
-                                ) : (
-                                  <div className="flex flex-col items-center gap-1 text-slate-300">
-                                    <svg width="44" height="44" viewBox="0 0 48 48" fill="none" aria-hidden="true">
-                                      <path d="M24 6L40 15V33L24 42L8 33V15L24 6Z" stroke="currentColor" strokeWidth="2" />
-                                      <path d="M24 6V24M24 24L40 15M24 24L8 15M24 24V42" stroke="currentColor" strokeWidth="1.5" strokeDasharray="3 2" />
-                                    </svg>
-                                    <span className="text-[10px] font-medium text-slate-400">Open to generate preview</span>
-                                  </div>
-                                )}
-                              </div>
-                              <div className="p-3 flex-1 flex flex-col justify-between gap-2.5 text-xs">
-                                <div>
-                                  <div className="flex items-start justify-between gap-2">
-                                    <div className="font-bold text-[#0B2A4A] truncate" title={p.assembly_name}>
-                                      {p.assembly_name}
-                                    </div>
-                                    {p.updated_at && (
-                                      <span className="text-[10px] text-slate-400 shrink-0">
-                                        {new Date(p.updated_at).toLocaleDateString()}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="text-[11px] text-slate-500 truncate mt-0.5">{p.filename}</div>
-                                  <div className="text-[10px] text-slate-600 mt-1.5 flex items-center gap-1.5 flex-wrap">
-                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 font-medium">{p.total_instances} parts</span>
-                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 font-medium">{p.subassembly_count} subs</span>
-                                    {p.recorded_step_count > 0 && (
-                                      <span className="px-1.5 py-0.5 rounded bg-sky-50 text-[#0B2A4A] font-semibold border border-sky-200">
-                                        {p.recorded_step_count} rec steps
-                                      </span>
-                                    )}
-                                    {p.has_draft && (
-                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
-                                        Draft
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                                <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-                                  <button
-                                    onClick={() => handleOpenRecent(p.file_hash)}
-                                    className="px-3 py-1 rounded-md bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[11px] font-semibold cursor-pointer"
-                                    data-testid={`open-project-${p.file_hash}`}
-                                  >
-                                    {p.has_draft ? 'Resume draft' : 'Open project'}
-                                  </button>
-                                  <details className="project-card-menu">
-                                    <summary aria-label={`More actions for ${p.assembly_name}`}>More</summary>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteRecent(p.file_hash)}
-                                    >
-                                      <Trash2 size={13} /> Remove from recent
-                                    </button>
-                                  </details>
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                      </div>
-                    )}
-                  </section>
-                </div>
-              </div>
+              <HomeView
+                recentProjects={recentProjects}
+                filteredRecentProjects={filteredRecentProjects}
+                projectFilter={projectFilter}
+                onFilterChange={setProjectFilter}
+                onChooseFile={() => fileInputRef.current?.click()}
+                onLoadSample={loadSample}
+                onRefreshProjects={refreshRecentProjects}
+                onOpenRecent={handleOpenRecent}
+                onDeleteRecent={handleDeleteRecent}
+              />
             )}
           </main>
+          {result && !buildPlaybackMode && !activeSub && inspectorStep && inspectorStepIdx !== null && (
+            <ActiveStepInspector
+              docked
+              step={inspectorStep}
+              modelDiagMm={modelDiagMm}
+              units={result.settings.units}
+              defaultPartByUnitId={defaultPartByUnitId}
+              selectedGizmoUnitId={selectedGizmoUnitId}
+              gizmoCollisionFree={activeGizmoSpec?.collisionFree ?? gizmoCollisionFree}
+              gizmoBlockingParts={gizmoBlockingParts}
+              onSelectGizmoUnit={(uid) => {
+                setSelectedGizmoUnitId(uid);
+                setGizmoCollisionFree(null);
+                setGizmoBlockingParts([]);
+                if (uid && result && inspectorStep && inspectorStepIdx !== null) {
+                  const part = inspectorStep.parts.find((pp) => pp.unit_id === uid);
+                  if (part) {
+                    runLivePathCheck(result.file_hash, inspectorSteps, inspectorStepIdx, uid, part.remove_dir);
+                  }
+                }
+              }}
+              onCaptureCamera={() => captureCameraRef.current?.() ?? null}
+              onUpdateStep={(updated) => {
+                const next = [...inspectorSteps];
+                next[inspectorStepIdx] = updated;
+                commitInspectorSteps(next, true);
+              }}
+              onApplyIdenticalAllSteps={(templates) => {
+                let touched = 0;
+                const next = inspectorSteps.map((st, idx) => {
+                  if (st.locked && idx !== inspectorStepIdx) return st;
+                  let stepChanged = false;
+                  const patchedParts = st.parts.map((pt) => {
+                    const tpl = templates[pt.part_no];
+                    if (!tpl) return pt;
+                    stepChanged = true;
+                    touched += 1;
+                    return {
+                      ...pt,
+                      remove_dir: tpl.remove_dir,
+                      explode_dist: tpl.explode_dist,
+                      explode_override: true,
+                      collision_checked: false,
+                    };
+                  });
+                  return stepChanged ? { ...st, source: 'manual' as const, parts: patchedParts } : st;
+                });
+                commitInspectorSteps(next, true);
+                setSaveMsg(`Applied explode vectors to ${touched} identical part(s) across unlocked steps`);
+              }}
+              locateUnitId={locateUnitId}
+              locatedLeafIds={locatedLeafIds}
+              partThumbnails={partThumbnails}
+              leafMeshIdByLeafId={leafMeshIdByLeafId}
+              onSelectPart={(id) => handleLocatePart(id, false, 'card')}
+            />
+          )}
           {showSheetPreview && result && (
             <LiveSheetPreview
               fileHash={result.file_hash}
@@ -5008,18 +3909,44 @@ export function App() {
             </div>
           )}
 
-          {result && buildPlaybackMode ? (
-            <BuildPlaybackBar
-              steps={playbackSteps}
-              mode={buildModeType}
+          {result && (
+            <TimelineTransport
+              steps={activeSteps}
+              playbackMode={buildPlaybackMode}
+              onChangePlaybackMode={(enabled) => {
+                setRecordMode(false);
+                setIsPlaying(false);
+                setActiveSub(null);
+                setBuildPlaybackMode(enabled);
+                if (enabled) {
+                  setBuildCursor(0);
+                  setBuildPlaying(false);
+                }
+              }}
+              activeStepIdx={activeStepIdx}
+              isStepPlaying={isPlaying}
+              explodeFactor={explodeFactor}
+              prevMode={prevMode}
+              onSelectStep={(idx) => {
+                setActiveSub(null);
+                setActiveStepIdx(idx);
+              }}
+              onToggleStepPlay={() => {
+                setActiveSub(null);
+                if (activeStepIdx === null) setActiveStepIdx(0);
+                setIsPlaying((p) => !p);
+              }}
+              onExplodeChange={setExplodeFactor}
+              onPrevModeChange={setPrevMode}
+              buildModeType={buildModeType}
               cursor={buildCursor}
               maxCursor={maxBuildCursor}
-              isPlaying={buildPlaying}
+              isBuildPlaying={buildPlaying}
               speed={buildSpeed}
               loop={buildLoop}
               overlays={buildOverlays}
               stepBoundaries={stepBoundaries}
-              onChangeMode={(m) => {
+              onChangeBuildModeType={(m) => {
                 setBuildModeType(m);
                 setBuildCursor(0);
                 setBuildPlaying(false);
@@ -5028,7 +3955,7 @@ export function App() {
                 setBuildPlaying(false);
                 setBuildCursor(Math.max(0, Math.min(maxBuildCursor, c)));
               }}
-              onTogglePlay={() => {
+              onToggleBuildPlay={() => {
                 if (buildCursor >= maxBuildCursor) setBuildCursor(0);
                 setBuildPlaying((p) => !p);
               }}
@@ -5064,33 +3991,6 @@ export function App() {
               onToggleLoop={() => setBuildLoop((l) => !l)}
               onToggleOverlay={(k) => setBuildOverlays((o) => ({ ...o, [k]: !o[k] }))}
             />
-          ) : (
-            result && (
-              <StepTimeline
-                steps={activeSteps}
-                activeStepIdx={activeStepIdx}
-                isPlaying={isPlaying}
-                explodeFactor={explodeFactor}
-                prevMode={prevMode}
-                onSelectStep={(idx) => {
-                  setActiveSub(null);
-                  setActiveStepIdx(idx);
-                }}
-                onTogglePlay={() => {
-                  setActiveSub(null);
-                  if (activeStepIdx === null) setActiveStepIdx(0);
-                  setIsPlaying((p) => !p);
-                }}
-                onExplodeChange={setExplodeFactor}
-                onPrevModeChange={setPrevMode}
-                onOpenBuildPlayback={() => {
-                  setRecordMode(false);
-                  setBuildPlaybackMode(true);
-                  setBuildCursor(0);
-                  setBuildPlaying(false);
-                }}
-              />
-            )
           )}
         </div>
       </div>
@@ -5131,7 +4031,6 @@ export function App() {
           targetHash={result.file_hash}
           targetAssemblyName={result.assembly_name}
           recentProjects={recentProjects}
-          initialSourceHash={carryoverSourceHash}
           onLoadingChange={setRevisionDiffLoading}
           onApplied={(hydrated, { autoPlaceNew, summary }) => {
             applyImportedResult(hydrated);
@@ -5162,560 +4061,36 @@ export function App() {
       )}
 
       {showSettings && result && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="project-settings-title"
-            className="bg-white rounded-lg border border-slate-200 shadow-xl w-[min(560px,calc(100vw-24px))] max-h-[90vh] overflow-y-auto p-4 text-xs space-y-3"
-          >
-            <div id="project-settings-title" className="font-bold text-sm text-[#0B2A4A]">Project Settings</div>
-            <nav className="flex gap-1 border-b border-slate-200" aria-label="Project settings sections">
-              {([
-                ['document', 'Document'],
-                ['assembly', 'Assembly'],
-                ['sequence', 'Sequence'],
-                ['advanced', 'Advanced'],
-              ] as const).map(([section, label]) => (
-                <button
-                  key={section}
-                  type="button"
-                  aria-current={settingsSection === section ? 'page' : undefined}
-                  onClick={() => {
-                    setSettingsSection(section);
-                  }}
-                  className={`min-h-9 border-b-2 px-3 font-semibold ${
-                    settingsSection === section
-                      ? 'border-[#0B2A4A] text-[#0B2A4A]'
-                      : 'border-transparent text-slate-500 hover:text-[#0B2A4A]'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </nav>
-
-            {settingsSection === 'assembly' && (
-              <>
-            <label className="flex items-center justify-between">
-              <span>Up-Axis (Canonical Rotation)</span>
-              <select
-                value={result.settings.up_axis}
-                onChange={(e) => handleQuickRotateUpAxis(e.target.value as UpAxisChoice)}
-                className="border border-slate-300 rounded px-2 py-1"
-              >
-                <option value="+Y">+Y Up (Default)</option>
-                <option value="+Z">+Z Up (CAD Standard)</option>
-                <option value="-Y">-Y Up</option>
-                <option value="-Z">-Z Up</option>
-              </select>
-            </label>
-
-            <label className="flex items-center justify-between">
-              <span>Display Units (canonical mm)</span>
-              <select
-                value={result.settings.units}
-                onChange={(e) => updateSettings({ units: e.target.value as UnitChoice })}
-                className="border border-slate-300 rounded px-2 py-1 w-32"
-              >
-                <option value="mm">mm (Millimeters)</option>
-                <option value="inch">inch (Inches)</option>
-                <option value="m">m (Meters)</option>
-              </select>
-            </label>
-              </>
-            )}
-
-            {settingsSection === 'document' && (
-              <>
-            <label className="flex items-center justify-between">
-              <span>Page Size</span>
-              <select
-                value={result.settings.page_size}
-                onChange={(e) => updateSettings({ page_size: e.target.value as 'A3' | 'A4' })}
-                className="border border-slate-300 rounded px-2 py-1"
-              >
-                <option value="A3">A3 Landscape (420×297 mm)</option>
-                <option value="A4">A4 Landscape (297×210 mm)</option>
-              </select>
-            </label>
-
-            <label className="flex items-center justify-between">
-              <span>Assembly Title</span>
-              <input
-                type="text"
-                value={result.settings.assembly_name_override ?? ''}
-                placeholder={result.raw_assembly_name ?? result.assembly_name}
-                onChange={(e) =>
-                  updateSettings({ assembly_name_override: e.target.value || null })
-                }
-                className="border border-slate-300 rounded px-2 py-1 w-48"
-              />
-            </label>
-
-            <label className="flex items-center justify-between">
-              <span>Company Name (Title Block)</span>
-              <input
-                type="text"
-                value={result.settings.company_name ?? ''}
-                placeholder="Optional"
-                onChange={(e) => updateSettings({ company_name: e.target.value || null })}
-                className="border border-slate-300 rounded px-2 py-1 w-48"
-              />
-            </label>
-
-            <div className="grid grid-cols-2 gap-2">
-              <label className="flex flex-col gap-0.5">
-                <span>Doc No. (D3)</span>
-                <input
-                  type="text"
-                  value={result.settings.doc_number ?? ''}
-                  placeholder="e.g. WI-3400"
-                  onChange={(e) => updateSettings({ doc_number: e.target.value || null })}
-                  className="border border-slate-300 rounded px-2 py-1"
-                />
-              </label>
-              <label className="flex flex-col gap-0.5">
-                <span>Revision</span>
-                <input
-                  type="text"
-                  value={result.settings.revision ?? ''}
-                  placeholder="e.g. Rev B"
-                  onChange={(e) => updateSettings({ revision: e.target.value || null })}
-                  className="border border-slate-300 rounded px-2 py-1"
-                />
-              </label>
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <span>Company Logo (PNG/JPEG ≤256KB)</span>
-              <div className="flex items-center gap-1.5">
-                {result.settings.logo_data_uri && (
-                  <button
-                    onClick={() => updateSettings({ logo_data_uri: null })}
-                    className="px-2 py-0.5 rounded border border-slate-300 text-[10px] hover:bg-slate-50"
-                  >
-                    Clear
-                  </button>
-                )}
-                <label className="px-2 py-1 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer font-semibold text-[11px]">
-                  {result.settings.logo_data_uri ? 'Replace Logo' : 'Upload Logo'}
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      e.target.value = '';
-                      if (!f) return;
-                      const reader = new FileReader();
-                      reader.onload = async () => {
-                        const dataUrl = String(reader.result || '');
-                        const r = await fetch(`/api/project/${result.file_hash}/logo`, {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ data_url: dataUrl }),
-                        });
-                        if (r.ok) {
-                          const d = await r.json();
-                          updateSettings({ logo_data_uri: d.logo_data_uri ?? null });
-                        } else {
-                          setImportError('Logo rejected (only PNG/JPEG up to 256 KB allowed).');
-                        }
-                      };
-                      reader.readAsDataURL(f);
-                    }}
-                  />
-                </label>
-              </div>
-            </div>
-
-            <label className="flex items-center justify-between">
-              <span>Export Language (D5)</span>
-              <select
-                value={result.settings.export_language ?? 'en'}
-                onChange={(e) => updateSettings({ export_language: e.target.value as ExportLanguage })}
-                className="border border-slate-300 rounded px-2 py-1 w-48"
-              >
-                <option value="en">English (en)</option>
-                <option value="de">Deutsch (de)</option>
-                <option value="fr">Français (fr)</option>
-                <option value="es">Español (es)</option>
-                <option value="ta">தமிழ் (ta)</option>
-                <option value="ja">日本語 (ja)</option>
-              </select>
-            </label>
-
-            <label className="flex items-center justify-between">
-              <span>High-Contrast Monochrome Print (D3)</span>
-              <input
-                type="checkbox"
-                checked={!!result.settings.monochrome_print}
-                onChange={(e) => updateSettings({ monochrome_print: e.target.checked })}
-              />
-            </label>
-
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <button
-                onClick={() => {
-                  setShowSettings(false);
-                  setShowBomMetaModal(true);
-                }}
-                className="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-50 font-semibold text-[#0B2A4A]"
-              >
-                Edit BOM Metadata (D2)
-              </button>
-              {recentProjects.filter((rp) => rp.file_hash !== result.file_hash).length > 0 && (
-                <div className="flex items-center gap-1">
-                  <select
-                    value={carryoverSourceHash}
-                    onChange={(e) => setCarryoverSourceHash(e.target.value)}
-                    className="border border-slate-300 rounded px-1.5 py-1 max-w-[130px] text-[10px]"
-                  >
-                    <option value="">Carry over from Rev...</option>
-                    {recentProjects
-                      .filter((rp) => rp.file_hash !== result.file_hash)
-                      .map((rp) => (
-                        <option key={rp.file_hash} value={rp.file_hash}>
-                          {rp.assembly_name}
-                        </option>
-                      ))}
-                  </select>
-                  <button
-                    disabled={!carryoverSourceHash}
-                    onClick={async () => {
-                      if (!carryoverSourceHash) return;
-                      const r = await fetch(`/api/project/${result.file_hash}/revision-carryover`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ source_hash: carryoverSourceHash }),
-                      });
-                      if (r.ok) {
-                        const data = await r.json();
-                        applyImportedResult(data.result);
-                        setShowSettings(false);
-                        setSaveMsg(`Carried over ${data.report?.matched_count ?? 0} matches`);
-                      } else {
-                        const err = await r.json().catch(() => ({}));
-                        setImportError(err?.detail || `Revision carry-over failed (HTTP ${r.status}).`);
-                      }
-                    }}
-                    className="px-2 py-1 rounded bg-[#3F7CCB] text-white font-semibold text-[10px] disabled:opacity-40"
-                  >
-                    Apply
-                  </button>
-                </div>
-              )}
-            </div>
-              </>
-            )}
-
-            {(settingsSection === 'sequence' || settingsSection === 'advanced') && (
-              <div className="space-y-3">
-                {settingsSection === 'sequence' ? (
-                  <>
-                    <label className="flex items-center justify-between gap-3">
-                      <span>Default generation strategy</span>
-                      <select
-                        value={result.settings.sequence_strategy ?? 'auto'}
-                        onChange={(e) => updateSettings({ sequence_strategy: e.target.value as SequenceStrategyChoice })}
-                        className="max-w-56 border border-slate-300 rounded px-2 py-1"
-                      >
-                        <option value="auto">Automatic (recommended)</option>
-                        <option value="outside_in">Outside-in</option>
-                        <option value="bottom_up">Bottom-up</option>
-                        <option value="exposure_peel">Exposure peel</option>
-                        <option value="subassembly_first">Subassembly first</option>
-                        <option value="mounting_tree_dfs">Mounting tree (depth-first)</option>
-                        <option value="mounting_tree_bfs">Mounting tree (breadth-first)</option>
-                      </select>
-                    </label>
-                    <label className="flex items-center justify-between gap-3">
-                      <span>Part profile</span>
-                      <select
-                        value={result.settings.category_profile ?? 'generic'}
-                        onChange={(e) => updateSettings({ category_profile: e.target.value as CategoryProfileChoice })}
-                        className="max-w-56 border border-slate-300 rounded px-2 py-1"
-                      >
-                        <option value="generic">General assembly</option>
-                        <option value="enclosure">Enclosure</option>
-                        <option value="mechanical_frame">Mechanical frame</option>
-                        <option value="electrical_panel">Electrical panel</option>
-                      </select>
-                    </label>
-                    <label className="flex items-center justify-between gap-3">
-                      <span>Fastener placement</span>
-                      <select
-                        value={result.settings.fastener_order ?? 'after_host'}
-                        onChange={(e) => updateSettings({ fastener_order: e.target.value as 'after_host' | 'batch_end' })}
-                        className="max-w-56 border border-slate-300 rounded px-2 py-1"
-                      >
-                        <option value="after_host">After each host part</option>
-                        <option value="batch_end">At the end of each group</option>
-                      </select>
-                    </label>
-                    <label className="flex items-center justify-between">
-                      <span>Contact tolerance (mm)</span>
-                      <input
-                        type="number"
-                        min={0.2}
-                        max={20}
-                        step={0.5}
-                        value={result.settings.tolerance_mm}
-                        onChange={(e) => updateSettings({ tolerance_mm: Math.max(0.2, parseFloat(e.target.value) || 2.0) })}
-                        className="border border-slate-300 rounded px-2 py-1 w-20"
-                      />
-                    </label>
-                    <label className="flex items-center justify-between">
-                      <span>Max parts per step</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={30}
-                        value={result.settings.max_parts_per_step}
-                        onChange={(e) => updateSettings({ max_parts_per_step: Math.max(1, parseInt(e.target.value, 10) || 8) })}
-                        className="border border-slate-300 rounded px-2 py-1 w-20"
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      onClick={handleRecomputeDirections}
-                      className="w-full min-h-9 rounded border border-slate-300 hover:bg-slate-50 font-semibold text-[#0B2A4A]"
-                    >
-                      Recompute directions (preserve overrides)
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <label className="flex items-center justify-between">
-                      <span>Lock camera across steps</span>
-                      <input
-                        type="checkbox"
-                        checked={result.settings.lock_camera}
-                        onChange={(e) => updateSettings({ lock_camera: e.target.checked })}
-                      />
-                    </label>
-                    <p className="text-slate-500">
-                      Advanced display and solver tuning stays here so the everyday setup remains focused.
-                    </p>
-                  </>
-                )}
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
-              <button
-                onClick={copyDiagnostics}
-                className="px-2.5 py-1.5 rounded border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold flex items-center gap-1"
-              >
-                <Copy size={12} />
-                Copy Diagnostics
-              </button>
-              <button
-                onClick={async () => {
-                  if (dirty) await saveProject();
-                  setShowSettings(false);
-                }}
-                className="px-3 py-1.5 rounded bg-[#0B2A4A] text-white font-semibold"
-              >
-                Save &amp; Close
-              </button>
-            </div>
-          </div>
-        </div>
+        <ProjectSettingsModal
+          result={result}
+          settingsSection={settingsSection}
+          advancedMode={advancedMode}
+          dirty={dirty}
+          onChangeSection={setSettingsSection}
+          onToggleAdvancedMode={(next) => {
+            setAdvancedMode(next);
+            saveUserPreferences({ advanced_mode: next });
+          }}
+          onUpdateSettings={(patch) => updateSettings(patch)}
+          onRotateUpAxis={(nextAxis) => void handleQuickRotateUpAxis(nextAxis)}
+          onRecomputeDirections={() => void handleRecomputeDirections()}
+          onOpenBomMetaModal={() => setShowBomMetaModal(true)}
+          onSetImportError={setImportError}
+          onCopyDiagnostics={() => void copyDiagnostics()}
+          onSaveProject={saveProject}
+          onClose={() => setShowSettings(false)}
+        />
       )}
 
       {showBomMetaModal && result && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-white rounded-lg border border-slate-200 shadow-xl w-[640px] max-h-[82vh] flex flex-col p-4 text-xs space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-sm text-[#0B2A4A]">BOM Enrichment &amp; Part Roles</span>
-              <div className="flex items-center gap-2">
-                <label className="px-2 py-1 rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 text-[11px] font-semibold text-[#0B2A4A] cursor-pointer">
-                  Import CSV/XLSX
-                  <input
-                    type="file"
-                    accept=".csv,.tsv,.xlsx"
-                    className="hidden"
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (!f || !result) return;
-                      const fd = new FormData();
-                      fd.append('file', f);
-                      const resp = await fetch(`/api/project/${result.file_hash}/bom-import-preview-file`, {
-                        method: 'POST',
-                        body: fd,
-                      });
-                      if (resp.ok) {
-                        setBomPreviewData(await resp.json());
-                      }
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
-                <button
-                  onClick={() => {
-                    setBomPreviewData(null);
-                    setShowBomMetaModal(false);
-                  }}
-                  className="text-slate-400 hover:text-slate-700"
-                >
-                  <X size={16} />
-                </button>
-              </div>
-            </div>
-            {bomPreviewData && (
-              <div className="p-2 rounded border border-blue-200 bg-blue-50/70 space-y-1.5 text-[11px]">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[#0B2A4A]">
-                    BOM Preview: {bomPreviewData.matched.length} matched, {bomPreviewData.unmatched.length} unmatched
-                  </span>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateSettings({
-                          role_overrides: {
-                            ...(result.settings.role_overrides ?? {}),
-                            ...bomPreviewData.proposed_role_overrides,
-                          },
-                          part_metadata: {
-                            ...(result.settings.part_metadata ?? {}),
-                            ...Object.fromEntries(
-                              Object.entries(bomPreviewData.proposed_part_metadata).map(([k, patch]) => [
-                                k,
-                                { ...(result.settings.part_metadata?.[k] ?? {}), ...patch },
-                              ])
-                            ),
-                          },
-                        });
-                        setBomPreviewData(null);
-                        setSaveMsg(`Applied ${bomPreviewData.matched.length} confirmed BOM updates`);
-                      }}
-                      className="px-2 py-0.5 rounded bg-[#0B2A4A] text-white font-semibold"
-                    >
-                      Apply Confirmed
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setBomPreviewData(null)}
-                      className="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-700"
-                    >
-                      Discard
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-            <div className="flex-1 overflow-auto border border-slate-200 rounded">
-              <table className="w-full text-left border-collapse text-[11px]">
-                <thead className="bg-slate-100 sticky top-0 text-[#0B2A4A]">
-                  <tr>
-                    <th className="p-1.5 border-b">Part No.</th>
-                    <th className="p-1.5 border-b">Role</th>
-                    <th className="p-1.5 border-b">Material</th>
-                    <th className="p-1.5 border-b">Finish</th>
-                    <th className="p-1.5 border-b">Vendor</th>
-                    <th className="p-1.5 border-b">Source</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.top_level_bom.map((b) => {
-                    const pm: PartMeta = (result.settings.part_metadata ?? {})[b.part_no] ?? {};
-                    const currentRole = (result.settings.role_overrides ?? {})[b.part_no] ?? '';
-                    const setMeta = (patch: Partial<PartMeta>) =>
-                      updateSettings({
-                        part_metadata: {
-                          ...(result.settings.part_metadata ?? {}),
-                          [b.part_no]: { ...pm, ...patch },
-                        },
-                      });
-                    return (
-                      <tr key={`${b.part_no}-${b.step_name}`} className="border-b border-slate-100">
-                        <td className="p-1.5 font-semibold text-[#0B2A4A]">{b.part_no}</td>
-                        <td className="p-1">
-                          <select
-                            value={currentRole}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              const nextRoles = { ...(result.settings.role_overrides ?? {}) };
-                              if (!val) {
-                                delete nextRoles[b.part_no];
-                              } else {
-                                nextRoles[b.part_no] = val as 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door' | 'fastener';
-                              }
-                              updateSettings({ role_overrides: nextRoles });
-                            }}
-                            aria-label={`Role for ${b.part_no}`}
-                            className="px-1 py-0.5 border border-slate-200 rounded bg-white"
-                          >
-                            <option value="">(Auto)</option>
-                            <option value="base">Base</option>
-                            <option value="upright">Upright / Frame</option>
-                            <option value="deck">Deck / Shelf</option>
-                            <option value="inner">Inner / Core</option>
-                            <option value="panel">Panel / Cover</option>
-                            <option value="door">Door / Closure</option>
-                            <option value="fastener">Fastener</option>
-                          </select>
-                        </td>
-                        <td className="p-1">
-                          <input
-                            type="text"
-                            value={pm.material ?? ''}
-                            onChange={(e) => setMeta({ material: e.target.value || null })}
-                            className="w-full px-1.5 py-0.5 border border-slate-200 rounded"
-                            placeholder="e.g. 304 SS"
-                          />
-                        </td>
-                        <td className="p-1">
-                          <input
-                            type="text"
-                            value={pm.finish ?? ''}
-                            onChange={(e) => setMeta({ finish: e.target.value || null })}
-                            className="w-full px-1.5 py-0.5 border border-slate-200 rounded"
-                            placeholder="e.g. Powder"
-                          />
-                        </td>
-                        <td className="p-1">
-                          <input
-                            type="text"
-                            value={pm.vendor ?? ''}
-                            onChange={(e) => setMeta({ vendor: e.target.value || null })}
-                            className="w-full px-1.5 py-0.5 border border-slate-200 rounded"
-                            placeholder="McMaster"
-                          />
-                        </td>
-                        <td className="p-1">
-                          <select
-                            value={pm.make_or_buy ?? ''}
-                            onChange={(e) => setMeta({ make_or_buy: e.target.value as '' | 'make' | 'buy' })}
-                            className="px-1 py-0.5 border border-slate-200 rounded"
-                          >
-                            <option value="">-</option>
-                            <option value="make">Make</option>
-                            <option value="buy">Buy</option>
-                          </select>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={async () => {
-                  if (dirty) await saveProject();
-                  setShowBomMetaModal(false);
-                }}
-                className="px-3 py-1.5 rounded bg-[#0B2A4A] text-white font-semibold"
-              >
-                Save &amp; Close
-              </button>
-            </div>
-          </div>
-        </div>
+        <BomMetaModal
+          result={result}
+          dirty={dirty}
+          onUpdateSettings={(patch) => updateSettings(patch)}
+          onSaveProject={saveProject}
+          onSetSaveMsg={setSaveMsg}
+          onClose={() => setShowBomMetaModal(false)}
+        />
       )}
 
       {showHelpModal && (
@@ -5727,9 +4102,13 @@ export function App() {
             className="bg-white rounded-lg border border-slate-200 shadow-xl w-[360px] p-4 text-xs space-y-2.5"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
               <span className="font-bold text-sm text-[#0B2A4A]">Keyboard Shortcuts</span>
-              <button onClick={() => setShowHelpModal(false)} className="text-slate-400 hover:text-slate-700">
+              <button
+                onClick={() => setShowHelpModal(false)}
+                className="p-1 rounded hover:bg-slate-100 text-slate-500"
+                aria-label="Close"
+              >
                 <X size={15} />
               </button>
             </div>
@@ -5788,3 +4167,5 @@ export function App() {
 }
 
 export default App;
+
+

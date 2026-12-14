@@ -6,11 +6,13 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
 import sys
 import threading
 import time
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Optional
@@ -1029,22 +1031,49 @@ def _prepare_solver_context(
     contact_tol_mm: float,
     up_vec: np.ndarray,
     cache_cg: bool = True,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ):
+    if cancel_check and cancel_check():
+        raise RuntimeError("Cancelled by user.")
     mesh_cache: dict[str, trimesh.Trimesh] = {}
     intersector_cache: dict[str, object] = {}
     mesh_dir = cache_dir / file_hash / "meshes"
-    for mesh_id in glb_files:
-        p = mesh_dir / f"{mesh_id}.glb"
-        if p.exists():
-            try:
-                scene_or_mesh = trimesh.load(str(p), force="mesh")
-                if isinstance(scene_or_mesh, trimesh.Trimesh):
-                    proxy = decimate_mesh_to(scene_or_mesh, 2500, max_reduction=0.995)
-                    mesh_cache[mesh_id] = proxy
-                    intersector_cache[mesh_id] = _build_intersector(proxy)
-            except Exception:
-                pass
 
+    def _load_one_proxy(mesh_id: str) -> tuple[str, Optional[trimesh.Trimesh], Optional[object]]:
+        if cancel_check and cancel_check():
+            raise RuntimeError("Cancelled by user.")
+        p = mesh_dir / f"{mesh_id}.glb"
+        if not p.exists():
+            return mesh_id, None, None
+        try:
+            scene_or_mesh = trimesh.load(str(p), force="mesh")
+            if isinstance(scene_or_mesh, trimesh.Trimesh):
+                proxy = decimate_mesh_to(scene_or_mesh, 2500, max_reduction=0.995)
+                return mesh_id, proxy, _build_intersector(proxy)
+        except Exception:
+            pass
+        return mesh_id, None, None
+
+    if len(glb_files) >= 4:
+        workers = min(8, max(2, os.cpu_count() or 4), len(glb_files))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for mid, proxy, inter in pool.map(_load_one_proxy, glb_files):
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Cancelled by user.")
+                if proxy is not None and inter is not None:
+                    mesh_cache[mid] = proxy
+                    intersector_cache[mid] = inter
+    else:
+        for mesh_id in glb_files:
+            if cancel_check and cancel_check():
+                raise RuntimeError("Cancelled by user.")
+            mid, proxy, inter = _load_one_proxy(mesh_id)
+            if proxy is not None and inter is not None:
+                mesh_cache[mid] = proxy
+                intersector_cache[mid] = inter
+
+    if cancel_check and cancel_check():
+        raise RuntimeError("Cancelled by user.")
     boxes = [_unit_bbox(u) for u in units]
     centers = np.array([0.5 * (b[0] + b[1]) for b in boxes])
     pts_list = [_sample_unit_points(u, mesh_cache) for u in units]
@@ -1253,8 +1282,10 @@ def _find_blocking_obstacles_for_dir(
             ):
                 continue
         unit_blocked = False
-        for bmin, bmax, inv_mat, mid in unit_leaf_records[j]:
-            if not _swept_ray_hits_aabb(pts, d, bmin, bmax, max_dist, margin=margin, contact_eps=contact_eps):
+        leaf_recs = unit_leaf_records[j]
+        skip_leaf_aabb = (unit_boxes is not None and len(leaf_recs) == 1)
+        for bmin, bmax, inv_mat, mid in leaf_recs:
+            if not skip_leaf_aabb and not _swept_ray_hits_aabb(pts, d, bmin, bmax, max_dist, margin=margin, contact_eps=contact_eps):
                 continue
             mesh = mesh_cache.get(mid or "")
             if mesh is None:
@@ -1410,7 +1441,12 @@ def _find_two_segment_escape(
     return None
 
 
-def _compute_unit_exposures(units, ctx, tolerance_mm: float) -> list[float]:
+def _compute_unit_exposures(
+    units,
+    ctx,
+    tolerance_mm: float,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[float]:
     """Spherical exposure per unit in [0,1]: fraction of CANDIDATE_DIRS with no blocker.
 
     0.0 = fully buried (every direction hits another unit), 1.0 = outer cover/door
@@ -1427,19 +1463,28 @@ def _compute_unit_exposures(units, ctx, tolerance_mm: float) -> list[float]:
     except Exception:
         return [1.0] * n
     all_idx = set(range(n))
-    exposures: list[float] = []
-    for bi in range(n):
+    dir_vecs = [np.asarray(d, dtype=np.float64) for d in CANDIDATE_DIRS]
+    inv_total = 1.0 / float(len(dir_vecs))
+
+    def _unit_exposure(bi: int) -> float:
         open_dirs = 0
-        for d in CANDIDATE_DIRS:
+        for d_vec in dir_vecs:
+            if cancel_check and cancel_check():
+                raise RuntimeError("Cancelled by user.")
             blockers = _find_blocking_obstacles_for_dir(
-                bi, np.asarray(d, dtype=np.float64), all_idx, pts_list,
+                bi, d_vec, all_idx, pts_list,
                 unit_leaf_records, boxes, geom.model_diag, tolerance_mm,
                 mesh_cache, intersector_cache, stop_after=1,
             )
             if not blockers:
                 open_dirs += 1
-        exposures.append(open_dirs / float(len(CANDIDATE_DIRS)))
-    return exposures
+        return open_dirs * inv_total
+
+    if n >= 8:
+        workers = min(6, max(2, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_unit_exposure, range(n)))
+    return [_unit_exposure(bi) for bi in range(n)]
 
 
 def _get_unit_exposures(units, ctx, cache_dir: Path, file_hash: str, tolerance_mm: float,
@@ -1477,7 +1522,10 @@ def _get_cached_solver_context(
     eff_tol: float,
     eff_up: str,
     build_axis: Optional[list[float]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ):
+    if cancel_check and cancel_check():
+        raise RuntimeError("Cancelled by user.")
     geom_digest = _get_geometry_digest(units, up_axis=eff_up, build_axis=build_axis)
     b_sig = tuple(round(float(x), 4) for x in build_axis) if build_axis else None
     key = (str(cache_dir), file_hash, eff_up, b_sig, round(eff_tol, 4), tuple(u.id for u in units), geom_digest)
@@ -1486,14 +1534,18 @@ def _get_cached_solver_context(
         if hit is not None:
             _SOLVER_CTX_CACHE.move_to_end(key)
             return hit[0], hit[1]
-    ctx = _facade_override('_prepare_solver_context', _prepare_solver_context)(
+    prep_fn = _facade_override('_prepare_solver_context', _prepare_solver_context)
+    prep_kwargs = {"cache_cg": True}
+    if cancel_check is not None:
+        prep_kwargs["cancel_check"] = cancel_check
+    ctx = prep_fn(
         units,
         cache_dir,
         file_hash,
         glb_files,
         eff_tol,
         _up_vector(eff_up, build_axis),
-        cache_cg=True,
+        **prep_kwargs,
     )
     with _SOLVER_CACHE_LOCK:
         _SOLVER_CTX_CACHE[key] = (list(units), ctx)

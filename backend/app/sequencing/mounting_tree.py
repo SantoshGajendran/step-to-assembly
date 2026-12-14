@@ -36,8 +36,8 @@ from ..step_parser import PARSER_VERSION
 from ..u3d_writer import decimate_mesh_to
 from ..sequence_scorer import score_candidate
 
-from .classifiers import _classify_all_units
-from .core import TIER_BASE, TIER_INNER, TIER_PANEL, _find_collision_free_dir
+from .classifiers import _classify_all_units, _detect_assembly_patterns, _detect_joints_from_geometry
+from .core import TIER_BASE, TIER_DOOR, TIER_INNER, TIER_PANEL, _find_collision_free_dir
 from .step_builder import _materialize_steps_from_order
 
 
@@ -279,6 +279,168 @@ def build_mounting_tree(
     )
 
 
+def extract_hierarchical_subassembly_plans(
+    units: list[AssemblyNode],
+    ctx,
+    mounting_tree: MountingTree,
+    tiers: list[int],
+    joints: Optional[list[JointSpec]] = None,
+    patterns: Optional[dict[str, list[dict]]] = None,
+    tolerance_mm: float = 2.0,
+) -> tuple[list[dict], dict[int, str]]:
+    """
+    Identify valid leaf-to-branch off-line subassemblies from `MountingTree`.
+    A branch qualifies as an off-line subassembly only when it has >=2 parts,
+    internal joint/pattern cohesion, and a collision-free insertion path against
+    the main anchor. Returns `(plans, station_overrides_by_unit_idx)`.
+    """
+    if not units or not mounting_tree.nodes or ctx is None or len(ctx) < 11:
+        return [], {}
+    (
+        mesh_cache,
+        intersector_cache,
+        boxes,
+        centers,
+        geom,
+        _adj,
+        _enclosed_by,
+        _encloses,
+        pts_list,
+        unit_leaf_records,
+        principal_axes,
+    ) = ctx
+    id_to_idx = {u.id: i for i, u in enumerate(units)}
+    root_idx = id_to_idx.get(mounting_tree.root_unit_id)
+    node_by_id = {nd.unit_id: nd for nd in mounting_tree.nodes}
+
+    # Index joints & patterns for station inference
+    joint_pairs: set[tuple[int, int]] = set()
+    press_units: set[int] = set()
+    for j in joints or []:
+        fi = id_to_idx.get(j.fastener_unit_id)
+        hi = id_to_idx.get(j.host_unit_id)
+        if fi is not None and hi is not None:
+            joint_pairs.add((hi, fi))
+            if j.kind == "press":
+                press_units.add(fi)
+                press_units.add(hi)
+    for bs in (patterns or {}).get("bearing_shaft", []):
+        for k in ("bearing_idx", "shaft_idx"):
+            if bs.get(k) is not None:
+                press_units.add(int(bs[k]))
+    weld_units = {
+        int(uidx)
+        for w in (patterns or {}).get("weldment", [])
+        for uidx in w.get("unit_indices", [])
+    }
+
+    def _collect_branch(start_id: str) -> list[int]:
+        out: list[int] = []
+        stack = [start_id]
+        seen: set[str] = set()
+        while stack:
+            uid = stack.pop()
+            if uid in seen:
+                continue
+            seen.add(uid)
+            idx = id_to_idx.get(uid)
+            if idx is not None:
+                out.append(idx)
+            nd = node_by_id.get(uid)
+            if nd is not None:
+                for cid in nd.child_unit_ids:
+                    if cid not in seen:
+                        stack.append(cid)
+        return out
+
+    plans: list[dict] = []
+    station_overrides: dict[int, str] = {}
+    claimed: set[int] = set()
+    if root_idx is not None:
+        claimed.add(root_idx)
+
+    # Walk direct children of root and deeper branch roots (shallowest non-root cohesive branches first)
+    root_node = node_by_id.get(mounting_tree.root_unit_id)
+    bfs_q = deque(list(root_node.child_unit_ids) if root_node else [])
+    while bfs_q:
+        branch_root_id = bfs_q.popleft()
+        br_idx = id_to_idx.get(branch_root_id)
+        if br_idx is None or br_idx in claimed:
+            continue
+        branch_indices = [i for i in _collect_branch(branch_root_id) if i not in claimed]
+        if len(branch_indices) < 2:
+            nd = node_by_id.get(branch_root_id)
+            if nd:
+                bfs_q.extend(nd.child_unit_ids)
+            continue
+
+        branch_set = set(branch_indices)
+        has_internal_joint = any(
+            (a in branch_set and b in branch_set) for a, b in joint_pairs
+        ) or any(
+            (node_by_id.get(units[i].id) is not None and node_by_id[units[i].id].parent_reason == "joint")
+            for i in branch_indices
+            if i != br_idx
+        )
+        has_pattern = any(i in press_units or i in weld_units for i in branch_indices)
+        if not (has_internal_joint or has_pattern):
+            nd = node_by_id.get(branch_root_id)
+            if nd:
+                bfs_q.extend(nd.child_unit_ids)
+            continue
+
+        # Rigid insertion check: can branch root insert against anchor without obstruction?
+        anchor_obs = {root_idx} if root_idx is not None else set()
+        if anchor_obs:
+            _, is_free, _ = _find_collision_free_dir(
+                br_idx,
+                anchor_obs,
+                pts_list,
+                unit_leaf_records,
+                centers,
+                geom.model_center,
+                geom.model_diag,
+                geom.up_vec,
+                tolerance_mm,
+                mesh_cache,
+                intersector_cache,
+                principal_ax=principal_axes[br_idx],
+                unit_boxes=boxes,
+                include_diagonals=True,
+            )
+            if not is_free:
+                nd = node_by_id.get(branch_root_id)
+                if nd:
+                    bfs_q.extend(nd.child_unit_ids)
+                continue
+
+        if any(i in press_units for i in branch_indices):
+            station = "Press-fit station"
+        elif any(i in weld_units for i in branch_indices):
+            station = "Welding cell"
+        else:
+            station = "Subassembly bench"
+
+        claimed.update(branch_set)
+        for i in branch_indices:
+            station_overrides[i] = station
+        plans.append({
+            "root_idx": br_idx,
+            "root_id": units[br_idx].id,
+            "unit_indices": sorted(branch_indices),
+            "unit_ids": [units[i].id for i in sorted(branch_indices)],
+            "station": station,
+        })
+
+    # Tag main-line anchor / closures when unassigned
+    if root_idx is not None and root_idx not in station_overrides:
+        station_overrides[root_idx] = "Frame jig"
+    for i in range(len(units)):
+        if i not in station_overrides and tiers[i] == TIER_DOOR:
+            station_overrides[i] = "Final assembly"
+    return plans, station_overrides
+
+
 def solve_mounting_tree_sequence(
     strategy_id: Literal["mounting_tree_dfs", "mounting_tree_bfs"],
     units: list[AssemblyNode],
@@ -296,6 +458,8 @@ def solve_mounting_tree_sequence(
     step_source: Literal["auto", "manual"] = "auto",
     cancel_check: Optional[Callable[[], bool]] = None,
     custom_subassembly_groups: Optional[list] = None,
+    joints: Optional[list[JointSpec]] = None,
+    patterns: Optional[dict[str, list[dict]]] = None,
 ) -> list[dict]:
     """Linearize the mounting tree with parent/cross-edge hard prerequisites."""
     n = len(units)
@@ -495,6 +659,21 @@ def solve_mounting_tree_sequence(
         placed.add(selected_idx)
         assembly_order.append((selected_idx, selected_dir, selected_free))
 
+    eff_joints = list(joints) if joints is not None else _detect_joints_from_geometry(units, ctx)
+    eff_patterns = (
+        patterns
+        if patterns is not None
+        else _detect_assembly_patterns(units, ctx, joints=eff_joints, tiers=tiers, anchor_idx=root_idx)
+    )
+    subassy_plans, station_overrides = extract_hierarchical_subassembly_plans(
+        units, ctx, mounting_tree, tiers, joints=eff_joints, patterns=eff_patterns, tolerance_mm=tolerance_mm
+    )
+    grouped_subassy = [
+        set(p["unit_indices"])
+        for p in subassy_plans
+        if set(p["unit_indices"]).issubset(active)
+    ]
+
     return _materialize_steps_from_order(
         assembly_order,
         units,
@@ -505,8 +684,11 @@ def solve_mounting_tree_sequence(
         min_parts_per_step,
         max_parts_per_step,
         tolerance_mm,
-        [],
+        grouped_subassy,
         start_step_num,
         step_source,
+        patterns=eff_patterns,
+        joints=eff_joints,
+        station_overrides=station_overrides,
     )
 

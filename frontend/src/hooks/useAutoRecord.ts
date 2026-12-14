@@ -208,7 +208,10 @@ export function useAutoRecord(deps: AutoRecordDeps) {
         setAutoRecordWarnings([jd.error || 'Auto-Record failed. Review sequence rules and try again.']);
         break;
       }
-      if (jd.status === 'cancelled') break;
+      if (jd.status === 'cancelled') {
+        setValidationNote('Auto-Record cancelled.');
+        break;
+      }
       await new Promise((r) => setTimeout(r, 250));
     }
   };

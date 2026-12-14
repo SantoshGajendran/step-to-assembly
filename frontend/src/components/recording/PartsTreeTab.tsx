@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Crosshair, Search } from 'lucide-react';
 import type { AssemblyNode } from '../../types';
+import { PartIcon } from '../PartIcon';
 
 function collectLeafIds(node: AssemblyNode): string[] {
   if (node.node_type === 'part') return [node.id];
@@ -24,9 +25,20 @@ const RecordTreeNode: React.FC<{
   depth: number;
   search: string;
   sequencedLeafIds: Set<string>;
+  partThumbnails?: Record<string, string>;
+  leafMeshIdByLeafId?: Record<string, string>;
   onHighlightIn3D: (node: AssemblyNode) => void;
   onAddNode: (node: AssemblyNode) => void;
-}> = ({ node, depth, search, sequencedLeafIds, onHighlightIn3D, onAddNode }) => {
+}> = ({
+  node,
+  depth,
+  search,
+  sequencedLeafIds,
+  partThumbnails,
+  leafMeshIdByLeafId,
+  onHighlightIn3D,
+  onAddNode,
+}) => {
   const [open, setOpen] = useState(false);
   const visible = useMemo(() => matchesFilter(node, search), [node, search]);
   const leafIds = useMemo(() => collectLeafIds(node), [node]);
@@ -59,21 +71,28 @@ const RecordTreeNode: React.FC<{
               {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
             </span>
           ) : null}
-          <span
-            className={`px-1 py-0.2 rounded text-[10px] font-bold shrink-0 ${
-              isSub
-                ? isFull
+          {isSub ? (
+            <span
+              className={`px-1 py-0.2 rounded text-[10px] font-bold shrink-0 ${
+                isFull
                   ? 'bg-emerald-100 text-emerald-800'
                   : isPartial
                   ? 'bg-amber-100 text-amber-800'
                   : 'bg-[#8FA9D0]/40 text-[#0B2A4A]'
-                : isFull
-                ? 'bg-emerald-100 text-emerald-800'
-                : 'bg-slate-200 text-slate-700'
-            }`}
-          >
-            {isSub ? `${seqCount}/${leafIds.length}` : isFull ? 'DONE' : 'PART'}
-          </span>
+              }`}
+            >
+              {seqCount}/{leafIds.length}
+            </span>
+          ) : (
+            <PartIcon
+              meshId={node.mesh_id}
+              leafIds={[node.id]}
+              partThumbnails={partThumbnails}
+              leafMeshIdByLeafId={leafMeshIdByLeafId}
+              size={18}
+              label={node.part_no || node.step_name}
+            />
+          )}
           <span className="truncate font-medium text-slate-800">{node.part_no || node.step_name}</span>
         </div>
 
@@ -107,6 +126,8 @@ const RecordTreeNode: React.FC<{
               depth={depth + 1}
               search={search}
               sequencedLeafIds={sequencedLeafIds}
+              partThumbnails={partThumbnails}
+              leafMeshIdByLeafId={leafMeshIdByLeafId}
               onHighlightIn3D={onHighlightIn3D}
               onAddNode={onAddNode}
             />
@@ -125,6 +146,8 @@ export const PartsTreeTab: React.FC<{
   totalLeafCount: number;
   remainingLeafCount: number;
   sequencedLeafIds: Set<string>;
+  partThumbnails?: Record<string, string>;
+  leafMeshIdByLeafId?: Record<string, string>;
   onSearchChange: (q: string) => void;
   onHighlightIn3D: (node: AssemblyNode) => void;
   onAddNode: (node: AssemblyNode) => void;
@@ -136,6 +159,8 @@ export const PartsTreeTab: React.FC<{
   totalLeafCount,
   remainingLeafCount,
   sequencedLeafIds,
+  partThumbnails,
+  leafMeshIdByLeafId,
   onSearchChange,
   onHighlightIn3D,
   onAddNode,
@@ -160,6 +185,8 @@ export const PartsTreeTab: React.FC<{
           depth={0}
           search={treeSearch}
           sequencedLeafIds={sequencedLeafIds}
+          partThumbnails={partThumbnails}
+          leafMeshIdByLeafId={leafMeshIdByLeafId}
           onHighlightIn3D={onHighlightIn3D}
           onAddNode={onAddNode}
         />

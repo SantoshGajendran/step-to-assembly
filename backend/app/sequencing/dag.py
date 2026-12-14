@@ -6,11 +6,13 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
 import sys
 import threading
 import time
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Optional
@@ -258,12 +260,16 @@ def build_precedence_dag(
     }
 
 
+_TRAP_GRAPH_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+
+
 def _build_trap_graph(
     units: list[AssemblyNode],
     ctx,
     tiers: list[int],
     tolerance_mm: float,
     time_budget_s: float = 3.5,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> tuple[dict[int, set[int]], dict[int, set[int]], dict[int, int]]:
     """
     Build bbox-pruned directed trap graph: A -> B when placing A blocks B on open cardinal paths.
@@ -277,6 +283,18 @@ def _build_trap_graph(
     if n <= 1:
         return traps, trapped_by, {}
 
+    trap_key = (id(geom), round(float(tolerance_mm), 4), tuple(tiers), tuple(u.id for u in units))
+    with _EXPOSURE_CACHE_LOCK:
+        cached_tg = _TRAP_GRAPH_CACHE.get(trap_key)
+        if cached_tg is not None:
+            _TRAP_GRAPH_CACHE.move_to_end(trap_key)
+            c_traps, c_trapped, c_closing = cached_tg
+            return (
+                {k: set(v) for k, v in c_traps.items()},
+                {k: set(v) for k, v in c_trapped.items()},
+                dict(c_closing),
+            )
+
     t0 = time.time()
     axes_6 = [
         np.array([0.0, 1.0, 0.0]),
@@ -287,20 +305,22 @@ def _build_trap_graph(
         np.array([0.0, -1.0, 0.0]),
     ]
     pad = max(5.0, tolerance_mm * 2.5)
+    b_mins = np.array([b[0] for b in boxes], dtype=np.float64)
+    b_maxs = np.array([b[1] for b in boxes], dtype=np.float64)
+    completed_all = True
     for b_idx in range(n):
+        if cancel_check and cancel_check():
+            raise RuntimeError("Cancelled by user.")
         if time.time() - t0 > time_budget_s:
+            completed_all = False
             break
-        b0, b1 = boxes[b_idx]
-        cand_obs: set[int] = set()
-        for a_idx in range(n):
-            if a_idx == b_idx:
-                continue
-            a0, a1 = boxes[a_idx]
-            ov_xy = (a1[0] >= b0[0] - pad and a0[0] <= b1[0] + pad) and (a1[1] >= b0[1] - pad and a0[1] <= b1[1] + pad)
-            ov_xz = (a1[0] >= b0[0] - pad and a0[0] <= b1[0] + pad) and (a1[2] >= b0[2] - pad and a0[2] <= b1[2] + pad)
-            ov_yz = (a1[1] >= b0[1] - pad and a0[1] <= b1[1] + pad) and (a1[2] >= b0[2] - pad and a0[2] <= b1[2] + pad)
-            if ov_xy or ov_xz or ov_yz:
-                cand_obs.add(a_idx)
+        b0, b1 = b_mins[b_idx], b_maxs[b_idx]
+        ov_x = (b_maxs[:, 0] >= b0[0] - pad) & (b_mins[:, 0] <= b1[0] + pad)
+        ov_y = (b_maxs[:, 1] >= b0[1] - pad) & (b_mins[:, 1] <= b1[1] + pad)
+        ov_z = (b_maxs[:, 2] >= b0[2] - pad) & (b_mins[:, 2] <= b1[2] + pad)
+        ov_mask = (ov_x & ov_y) | (ov_x & ov_z) | (ov_y & ov_z)
+        ov_mask[b_idx] = False
+        cand_obs = set(int(x) for x in np.where(ov_mask)[0])
         for d in axes_6:
             blks = _find_blocking_obstacles_for_dir(
                 b_idx, d, cand_obs, pts_list, unit_leaf_records, boxes,
@@ -323,10 +343,28 @@ def _build_trap_graph(
         if len(traps[best]) >= 2:
             closing_by_tier[t] = best
 
+    if completed_all:
+        with _EXPOSURE_CACHE_LOCK:
+            _TRAP_GRAPH_CACHE[trap_key] = (
+                {k: set(v) for k, v in traps.items()},
+                {k: set(v) for k, v in trapped_by.items()},
+                dict(closing_by_tier),
+            )
+            while len(_TRAP_GRAPH_CACHE) > 16:
+                _TRAP_GRAPH_CACHE.popitem(last=False)
+
     return traps, trapped_by, closing_by_tier
 
 
-def _build_blocking_graph(units, ctx, holders, tolerance_mm: float, max_units: int = 160) -> dict:
+def _build_blocking_graph(
+    units,
+    ctx,
+    holders,
+    tolerance_mm: float,
+    max_units: int = 160,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    time_budget_s: Optional[float] = None,
+) -> dict:
     """26-direction blocking graph over top-level units (report-only; no solver effect).
 
     Reuses CANDIDATE_DIRS (the same 26 directions the solver tests) via
@@ -370,22 +408,53 @@ def _build_blocking_graph(units, ctx, holders, tolerance_mm: float, max_units: i
     forced: list[list] = []
     forced_adj: dict[int, set[int]] = {i: set() for i in range(n)}
     all_idx = set(range(n))
+    dir_vecs = [np.asarray(d, dtype=np.float64) for d in CANDIDATE_DIRS]
+    bg_t0 = time.time()
 
-    for bi, b in enumerate(units):
-        holders_b = set(holders[bi] or set()) if holders is not None and bi < len(holders) else set()
+    def _scan_unit(bi: int) -> tuple[int, list[list[str]], int, set[int]]:
+        per_dir: list[list[str]] = []
         best_count: Optional[int] = None
         best_blockers: set[int] = set()
-        for di, d in enumerate(CANDIDATE_DIRS):
+        for d_vec in dir_vecs:
+            if cancel_check and cancel_check():
+                raise RuntimeError("Cancelled by user.")
+            if time_budget_s is not None and (time.time() - bg_t0) > time_budget_s:
+                raise TimeoutError("blocking_graph_budget_exceeded")
             blockers = _find_blocking_obstacles_for_dir(
-                bi, np.asarray(d, dtype=np.float64), all_idx, pts_list,
+                bi, d_vec, all_idx, pts_list,
                 unit_leaf_records, boxes, geom.model_diag, tolerance_mm,
                 mesh_cache, intersector_cache, stop_after=6,
             )
             bset = {int(x) for x in blockers}
-            blocking[dir_labels[di]][b.id] = sorted(units[j].id for j in bset)
+            per_dir.append(sorted(units[j].id for j in bset))
             if best_count is None or len(bset) < best_count:
                 best_count = len(bset)
-                best_blockers = set(bset)
+                best_blockers = bset
+        return bi, per_dir, (best_count if best_count is not None else 0), best_blockers
+
+    try:
+        if n >= 8:
+            workers = min(6, max(2, os.cpu_count() or 4))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                scan_rows = list(pool.map(_scan_unit, range(n)))
+        else:
+            scan_rows = [_scan_unit(bi) for bi in range(n)]
+    except TimeoutError:
+        return {"complete": False, "reason": "time_budget_exceeded",
+                "forced_precedence": [], "deadlock_sccs": [], "blocking": {},
+                "onion_layers": [], "unit_layer": {}, "non_separable_groups": []}
+
+    unit_exposures: list[float] = [0.0] * n
+    inv_dirs = 1.0 / float(max(1, len(dir_labels)))
+    for bi, per_dir, best_count, best_blockers in scan_rows:
+        b = units[bi]
+        holders_b = set(holders[bi] or set()) if holders is not None and bi < len(holders) else set()
+        open_cnt = 0
+        for di, blk_list in enumerate(per_dir):
+            blocking[dir_labels[di]][b.id] = blk_list
+            if not blk_list:
+                open_cnt += 1
+        unit_exposures[bi] = open_cnt * inv_dirs
         # Minimum-blocker forced edges (1-2 blockers, none a gravity holder of b).
         if best_count in (1, 2) and not (best_blockers & holders_b):
             for aj in sorted(best_blockers):
@@ -504,6 +573,7 @@ def _build_blocking_graph(units, ctx, holders, tolerance_mm: float, max_units: i
         "onion_layers": onion_layers,
         "unit_layer": unit_layer,
         "non_separable_groups": non_separable_groups,
+        "unit_exposures": unit_exposures,
     }
     with _EXPOSURE_CACHE_LOCK:
         _BLOCKING_GRAPH_CACHE[bg_key] = bg_out
