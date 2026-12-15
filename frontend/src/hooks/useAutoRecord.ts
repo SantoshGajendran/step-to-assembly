@@ -138,9 +138,27 @@ export function useAutoRecord(deps: AutoRecordDeps) {
     setAutoRecordJob(jobInit);
     setStrategyScores([]);
 
+    let pollFailures = 0;
     while (deps.uploadTokenRef.current === uploadTok && autoRecordTokenRef.current === recTok && !ctrl.signal.aborted) {
-      const jr = await fetch(`/api/jobs/${jobInit.job_id}`, { signal: ctrl.signal });
-      const jd: JobStatus = await jr.json();
+      let jd: JobStatus;
+      try {
+        const jr = await fetch(`/api/jobs/${jobInit.job_id}`, { signal: ctrl.signal });
+        if (!jr.ok) {
+          throw new Error(`Auto-Record polling failed (HTTP ${jr.status})`);
+        }
+        jd = await jr.json();
+        pollFailures = 0;
+      } catch (err) {
+        if (ctrl.signal.aborted) break;
+        pollFailures += 1;
+        if (pollFailures >= 3) {
+          setAutoRecordWarnings([err instanceof Error ? err.message : 'Auto-Record polling failed.']);
+          setAutoRecordJob(null);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 400 * pollFailures));
+        continue;
+      }
       if (deps.uploadTokenRef.current !== uploadTok || autoRecordTokenRef.current !== recTok) break;
       setAutoRecordJob(jd);
       if (jd.status !== 'done' && jd.status !== 'error' && jd.status !== 'cancelled') {

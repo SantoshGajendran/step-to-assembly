@@ -1161,7 +1161,9 @@ export const ActiveStepInspector: React.FC<{
     }
   }, [locateUnitId, locatedLeafIds, step.parts]);
 
+  const isLocked = Boolean(step.locked);
   const updatePart = (unitId: string, patch: Partial<StepPart>, overrideFlag = true) => {
+    if (isLocked) return;
     const revokesManual = patch.remove_dir !== undefined;
     onUpdateStep({
       ...step,
@@ -1188,7 +1190,7 @@ export const ActiveStepInspector: React.FC<{
     getPatch: (part: StepPart) => Partial<StepPart>,
     includeIdentical = false
   ) => {
-    if (selectedParts.length === 0) return;
+    if (isLocked || selectedParts.length === 0) return;
     const selectedByPartNo = new Map<string, StepPart>();
     for (const part of selectedParts) {
       if (!selectedByPartNo.has(part.part_no)) selectedByPartNo.set(part.part_no, part);
@@ -1235,7 +1237,9 @@ export const ActiveStepInspector: React.FC<{
         <div className="flex items-center gap-1">
           {onCaptureCamera && (
             <button
+              disabled={isLocked}
               onClick={() => {
+                if (isLocked) return;
                 if (step.camera) {
                   onUpdateStep({ ...step, camera: null });
                 } else {
@@ -1243,16 +1247,25 @@ export const ActiveStepInspector: React.FC<{
                   if (cam) onUpdateStep({ ...step, camera: cam });
                 }
               }}
-              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold flex items-center gap-0.5 border ${
+              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold flex items-center gap-0.5 border disabled:opacity-50 disabled:cursor-not-allowed ${
                 step.camera
                   ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
                   : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
               }`}
-              title={step.camera ? 'Clear saved custom sheet camera' : 'Save current 3D view as sheet camera'}
+              title={isLocked ? 'Unlock step to edit camera' : step.camera ? 'Clear saved custom sheet camera' : 'Save current 3D view as sheet camera'}
             >
               <Camera size={10} />
               {step.camera ? 'Cam ✓' : 'Cam'}
             </button>
+          )}
+          {isLocked && (
+            <span
+              className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-300 flex items-center gap-0.5 uppercase"
+              title="Step is locked; unlock to edit"
+            >
+              <Lock size={9} />
+              Locked
+            </span>
           )}
           {step.source && (
             <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-100 text-slate-600 uppercase">
@@ -1267,16 +1280,18 @@ export const ActiveStepInspector: React.FC<{
           <input
             type="text"
             value={step.title}
+            disabled={isLocked}
             onChange={(e) => onUpdateStep({ ...step, source: 'manual', title: e.target.value })}
             aria-label="Step title"
-            className="w-full px-2 py-1 text-xs font-bold text-[#0B2A4A] border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB]"
+            className="w-full px-2 py-1 text-xs font-bold text-[#0B2A4A] border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB] disabled:bg-slate-100 disabled:text-slate-500"
           />
           <textarea
             rows={2}
             value={step.notes}
+            disabled={isLocked}
             onChange={(e) => onUpdateStep({ ...step, source: 'manual', notes: e.target.value })}
             aria-label="Step notes"
-            className="w-full px-2 py-1 text-[11px] text-slate-700 border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB]"
+            className="w-full px-2 py-1 text-[11px] text-slate-700 border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB] disabled:bg-slate-100 disabled:text-slate-500"
           />
 
           {/* Shop-Floor SOP Metadata (D1) */}
@@ -1295,6 +1310,7 @@ export const ActiveStepInspector: React.FC<{
               <div className="mt-1.5 space-y-1 text-[10px]">
                 <input
                   type="text"
+                  disabled={isLocked}
                   placeholder="Tools (comma-separated, e.g. 10mm socket, Hex 4)"
                   value={(step.tools_required ?? []).join(', ')}
                   onChange={(e) =>
@@ -1307,18 +1323,20 @@ export const ActiveStepInspector: React.FC<{
                         .filter(Boolean),
                     })
                   }
-                  className="w-full px-1.5 py-0.5 border border-slate-300 rounded bg-white"
+                  className="w-full px-1.5 py-0.5 border border-slate-300 rounded bg-white disabled:bg-slate-100"
                 />
                 <div className="grid grid-cols-2 gap-1">
                   <input
                     type="text"
+                    disabled={isLocked}
                     placeholder="Torque (e.g. 12 Nm)"
                     value={step.torque_spec ?? ''}
                     onChange={(e) => onUpdateStep({ ...step, source: 'manual', torque_spec: e.target.value || null })}
-                    className="px-1.5 py-0.5 border border-slate-300 rounded bg-white"
+                    className="px-1.5 py-0.5 border border-slate-300 rounded bg-white disabled:bg-slate-100"
                   />
                   <input
                     type="number"
+                    disabled={isLocked}
                     min={1}
                     placeholder="Est. mins"
                     value={step.estimated_minutes ?? ''}
@@ -1326,15 +1344,16 @@ export const ActiveStepInspector: React.FC<{
                       const n = parseInt(e.target.value, 10);
                       onUpdateStep({ ...step, source: 'manual', estimated_minutes: Number.isNaN(n) ? null : Math.max(1, n) });
                     }}
-                    className="px-1.5 py-0.5 border border-slate-300 rounded bg-white"
+                    className="px-1.5 py-0.5 border border-slate-300 rounded bg-white disabled:bg-slate-100"
                   />
                 </div>
                 <input
                   type="text"
+                  disabled={isLocked}
                   placeholder="Safety warning (optional)"
                   value={step.safety_warning ?? ''}
                   onChange={(e) => onUpdateStep({ ...step, source: 'manual', safety_warning: e.target.value || null })}
-                  className="w-full px-1.5 py-0.5 border border-red-200 rounded bg-white"
+                  className="w-full px-1.5 py-0.5 border border-red-200 rounded bg-white disabled:bg-slate-100"
                 />
               </div>
             )}
@@ -1343,7 +1362,7 @@ export const ActiveStepInspector: React.FC<{
           <div className="font-bold text-[10px] uppercase text-slate-500 mb-1">
             Parts &amp; Explode Vectors ({step.parts.length})
           </div>
-          {selectedParts.length > 0 && (
+          {selectedParts.length > 0 && !isLocked && (
             <div className="mb-1.5 p-1.5 rounded border border-blue-200 bg-blue-50/70 space-y-1">
               <div className="flex items-center justify-between gap-1">
                 <span className="text-[10px] font-semibold text-[#0B2A4A]">
@@ -1488,6 +1507,7 @@ export const ActiveStepInspector: React.FC<{
                     <div className="flex items-center gap-1.5 min-w-0">
                       <input
                         type="checkbox"
+                        disabled={isLocked}
                         checked={selectedPartIds.has(p.unit_id)}
                         onChange={(e) => {
                           const checked = e.target.checked;
@@ -1546,8 +1566,9 @@ export const ActiveStepInspector: React.FC<{
                         )}
                         {onSelectGizmoUnit && (
                           <button
+                            disabled={isLocked}
                             onClick={() => onSelectGizmoUnit(isGizmoActive ? null : p.unit_id)}
-                            className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border disabled:opacity-50 disabled:cursor-not-allowed ${
                               isGizmoActive
                                 ? 'bg-[#E4572E] text-white border-[#E4572E]'
                                 : 'bg-white border-slate-300 text-slate-600 hover:bg-slate-100'
@@ -1592,8 +1613,9 @@ export const ActiveStepInspector: React.FC<{
                           return (
                             <button
                               key={ax.label}
+                              disabled={isLocked}
                               onClick={() => updatePart(p.unit_id, { remove_dir: ax.vec })}
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border disabled:opacity-50 disabled:cursor-not-allowed ${
                                 isActiveAxis
                                   ? 'bg-[#3F7CCB] text-white border-[#3F7CCB]'
                                   : 'bg-white border-slate-300 hover:bg-[#3F7CCB] hover:text-white'
@@ -1605,15 +1627,17 @@ export const ActiveStepInspector: React.FC<{
                         })}
                         <input
                           type="range"
+                          disabled={isLocked}
                           min={0}
                           max={maxDist}
                           step={stepDist}
                           value={Math.min(maxDist, p.explode_dist)}
                           onChange={(e) => updatePart(p.unit_id, { explode_dist: parseFloat(e.target.value) })}
-                          className="flex-1 min-w-[60px] accent-[#E4572E]"
+                          className="flex-1 min-w-[60px] accent-[#E4572E] disabled:opacity-50"
                         />
                         {p.explode_override && defaultPartByUnitId?.get(p.unit_id) && (
                           <button
+                            disabled={isLocked}
                             onClick={() => {
                               const def = defaultPartByUnitId.get(p.unit_id)!;
                               updatePart(
@@ -1622,7 +1646,7 @@ export const ActiveStepInspector: React.FC<{
                                 false
                               );
                             }}
-                            className="px-1 py-0.5 rounded text-[9px] font-semibold bg-slate-200 hover:bg-slate-300 text-slate-700"
+                            className="px-1 py-0.5 rounded text-[9px] font-semibold bg-slate-200 hover:bg-slate-300 text-slate-700 disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             Reset
                           </button>

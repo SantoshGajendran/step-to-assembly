@@ -105,6 +105,7 @@ from .simulator import (
     compute_simulation_badge,
     compute_step_state_hash,
     load_simulation_report,
+    save_simulation_report,
     simulate_sequence,
 )
 from .sequence_scorer import reset_weights, update_pairwise
@@ -1296,7 +1297,7 @@ def _load_raw_cached_result(file_hash: str) -> ImportResult:
     if not p.exists():
         raise HTTPException(status_code=404, detail="Cached STEP result not found")
     # Track active project for cache pruning protection
-    _active_project_hashes[file_hash] = time.monotonic()
+    _job_manager.touch_active_project(file_hash)
     return ImportResult.model_validate_json(p.read_text(encoding="utf-8"))
 
 
@@ -1304,7 +1305,7 @@ def _load_cached_result(file_hash: str) -> ImportResult:
     raw = _load_raw_cached_result(file_hash)
     proj_path = Path(raw.project_file_path) if raw.project_file_path else (CACHE_DIR / file_hash / "project.json")
     # Track active project for cache pruning protection
-    _active_project_hashes[file_hash] = time.monotonic()
+    _job_manager.touch_active_project(file_hash)
     return _hydrate_project_result(raw, proj_path)
 
 
@@ -1929,11 +1930,34 @@ def _effective_solver_up_axis(settings: Optional[ProjectSettings]) -> str:
     return "+Y"
 
 
+def _hydrate_for_live_settings(
+    file_hash: str,
+    req_settings: Optional[ProjectSettings],
+) -> tuple[ImportResult, ProjectSettings]:
+    """Hydrate saved project or re-rotate raw tree once when live settings override up_axis."""
+    raw_result = _load_raw_cached_result(file_hash)
+    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+    saved_res = _hydrate_project_result(raw_result, proj_path)
+    if req_settings is None:
+        return saved_res, saved_res.settings
+    eff_settings = req_settings.model_copy(
+        update={"up_axis_suggested": req_settings.up_axis_suggested or saved_res.settings.up_axis_suggested}
+    )
+    if eff_settings.up_axis == saved_res.settings.up_axis:
+        return saved_res, eff_settings
+    # Rotate directly from unrotated raw_result so already-hydrated trees are never double-rotated
+    base_raw = raw_result.model_copy(update={"project_file_path": str(proj_path)})
+    if base_raw.settings.up_axis_suggested is None:
+        base_raw.settings = base_raw.settings.model_copy(update={"up_axis_suggested": saved_res.settings.up_axis_suggested})
+    hydrated = apply_up_axis_to_result(base_raw, eff_settings.up_axis)
+    hydrated.settings = eff_settings
+    return hydrated, eff_settings
+
+
 @app.post("/api/project/{file_hash}/validate-sequence")
 def api_validate_sequence(file_hash: str, req: ValidateSequenceRequest):
     """Validate manual steps against support DAG & cached BVH without reordering steps (C1)."""
-    result = _load_cached_result(file_hash)
-    eff_settings = req.settings or result.settings
+    result, eff_settings = _hydrate_for_live_settings(file_hash, req.settings)
     out = validate_manual_sequence(
         result.tree,
         CACHE_DIR,
@@ -1972,8 +1996,8 @@ class SimulateJobRequest(BaseModel):
 @app.post("/api/project/{file_hash}/simulate", response_model=SimulationReport)
 def api_simulate_sequence(file_hash: str, req: ValidateSequenceRequest):
     """Run independent full-resolution kinematic simulation & validator disagreement audit."""
-    result = _load_cached_result(file_hash)
-    eff_settings = req.settings or result.settings
+    result, eff_settings = _hydrate_for_live_settings(file_hash, req.settings)
+    solver_up = _effective_solver_up_axis(eff_settings)
     val_out = validate_manual_sequence(
         result.tree,
         CACHE_DIR,
@@ -1981,7 +2005,8 @@ def api_simulate_sequence(file_hash: str, req: ValidateSequenceRequest):
         result.glb_files,
         req.steps,
         settings=eff_settings,
-        up_axis=_effective_solver_up_axis(eff_settings),
+        up_axis=solver_up,
+        include_blocking_graph=False,
     )
     return simulate_sequence(
         result.tree,
@@ -1992,6 +2017,7 @@ def api_simulate_sequence(file_hash: str, req: ValidateSequenceRequest):
         settings=eff_settings,
         state_source="live_request",
         validator_out=val_out,
+        up_axis=solver_up,
     )
 
 
@@ -2015,10 +2041,12 @@ def start_simulate_job(file_hash: str, req: SimulateJobRequest):
             )
         state_src: Literal["live_request", "saved_project"] = "saved_project"
     else:
-        eff_settings = req.settings or saved_res.settings
+        saved_res, eff_settings = _hydrate_for_live_settings(file_hash, req.settings)
         eff_steps = req.steps
         state_src = "live_request"
 
+    solver_up = _effective_solver_up_axis(eff_settings)
+    expected_state_hash = compute_step_state_hash(saved_res.tree, eff_steps, eff_settings, variant_id=target_vid)
     job_id = f"sim_{str(uuid.uuid4())[:8]}"
     snap = _register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued simulation"))
 
@@ -2034,7 +2062,8 @@ def start_simulate_job(file_hash: str, req: SimulateJobRequest):
                 saved_res.glb_files,
                 eff_steps,
                 settings=eff_settings,
-                up_axis=_effective_solver_up_axis(eff_settings),
+                up_axis=solver_up,
+                include_blocking_graph=False,
             )
             rep = simulate_sequence(
                 saved_res.tree,
@@ -2043,12 +2072,31 @@ def start_simulate_job(file_hash: str, req: SimulateJobRequest):
                 saved_res.glb_files,
                 eff_steps,
                 settings=eff_settings,
-                state_source=state_src,
+                state_source="live_request",
                 validator_out=val_out,
                 progress_cb=cb,
                 cancel_check=lambda: _is_job_cancelled(job_id),
                 variant_id=target_vid,
+                up_axis=solver_up,
             )
+            rep = rep.model_copy(update={"state_source": state_src})
+            if req.use_saved:
+                with _get_hash_lock(_validate_file_hash(file_hash)):
+                    cur_raw = _load_raw_cached_result(file_hash)
+                    cur_proj = Path(cur_raw.project_file_path) if cur_raw.project_file_path else (CACHE_DIR / file_hash / "project.json")
+                    cur_saved = _hydrate_project_result(cur_raw, cur_proj)
+                    if target_vid:
+                        _, cur_steps, cur_settings, _ = _resolve_variant_context(cur_saved, variant_id=target_vid)
+                    else:
+                        cur_settings = cur_saved.settings
+                        cur_steps = (
+                            cur_saved.recorded_sequence.steps
+                            if (req.sequence_source == "recorded" and cur_saved.recorded_sequence and cur_saved.recorded_sequence.steps)
+                            else cur_saved.steps
+                        )
+                    cur_state_hash = compute_step_state_hash(cur_saved.tree, cur_steps, cur_settings, variant_id=target_vid)
+                    if cur_state_hash == expected_state_hash:
+                        save_simulation_report(CACHE_DIR, saved_res.file_hash, rep, variant_id=target_vid)
             _cache_simulation_report(job_id, rep)
             _update_job(job_id, status="done", progress=100.0, stage=f"Simulated {len(rep.steps)} steps ({rep.verdict})")
         except Exception as exc:
@@ -2118,8 +2166,7 @@ def _run_auto_fix_core(
     req: ValidateSequenceRequest,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict:
-    result = _load_cached_result(file_hash)
-    eff_settings = req.settings or result.settings
+    result, eff_settings = _hydrate_for_live_settings(file_hash, req.settings)
     saved_report = load_simulation_report(CACHE_DIR, result.file_hash)
     if saved_report is not None and saved_report.step_state_hash != compute_step_state_hash(
         result.tree, req.steps, eff_settings
@@ -2197,8 +2244,7 @@ def get_auto_fix_result(job_id: str):
 @app.post("/api/project/{file_hash}/check-path")
 def api_check_single_path(file_hash: str, req: CheckPathRequest):
     """Real-time clearance check for a single unit vector used by the 3D Explode Arrow Gizmo (C2)."""
-    result = _load_cached_result(file_hash)
-    eff_settings = req.settings or result.settings
+    result, eff_settings = _hydrate_for_live_settings(file_hash, req.settings)
     return check_single_part_path(
         result.tree,
         CACHE_DIR,
@@ -2208,7 +2254,7 @@ def api_check_single_path(file_hash: str, req: CheckPathRequest):
         req.remove_dir,
         req.obstacle_unit_ids,
         settings=eff_settings,
-        up_axis=None,
+        up_axis=_effective_solver_up_axis(eff_settings),
         allow_empty_obstacles=req.allow_empty_obstacles,
     )
 
@@ -2538,62 +2584,84 @@ async def import_stepasm_bundle(file: UploadFile = File(...)):
 @app.post("/api/project/{file_hash}/recompute-directions", response_model=ImportResult)
 def recompute_directions(file_hash: str):
     """Recompute non-overridden explode vectors on the canonical up-axis-rotated tree."""
-    raw_result = _load_raw_cached_result(file_hash)
-    proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
-    current = _hydrate_project_result(raw_result, proj_path)
-
-    fresh_auto = [
-        AssemblyStep(**s)
-        for s in generate_assembly_sequence(
-            current.tree,
-            CACHE_DIR,
-            current.file_hash,
-            current.glb_files,
-            max_parts_per_step=current.settings.max_parts_per_step,
-            contact_tol_mm=current.settings.tolerance_mm,
-            settings=current.settings,
-            up_axis="+Y",
-        )
-    ]
-    fresh_by_unit = {sp.unit_id: sp for st in fresh_auto for sp in st.parts}
-
-    def _refresh_steps(step_list: list[AssemblyStep]) -> list[AssemblyStep]:
-        out: list[AssemblyStep] = []
-        for st in step_list:
-            new_parts = []
-            for sp in st.parts:
-                if sp.explode_override or sp.unit_id not in fresh_by_unit:
-                    new_parts.append(sp)
-                else:
-                    f = fresh_by_unit[sp.unit_id]
-                    new_parts.append(
-                        sp.model_copy(
-                            update={
-                                "center": f.center,
-                                "remove_dir": f.remove_dir,
-                                "explode_dist": f.explode_dist,
-                                "collision_checked": f.collision_checked,
-                                "collision_free": f.collision_free,
-                            }
-                        )
-                    )
-            out.append(st.model_copy(update={"parts": new_parts}))
-        return recompute_step_boms(out, current.tree)
-
-    updated_steps = _refresh_steps(current.steps)
-    updated_rec = None
-    if current.recorded_sequence is not None:
-        updated_rec = current.recorded_sequence.model_copy(
-            update={"steps": _refresh_steps(current.recorded_sequence.steps)}
-        )
-
     with _get_hash_lock(_validate_file_hash(file_hash)):
+        raw_result = _load_raw_cached_result(file_hash)
+        proj_path = Path(raw_result.project_file_path) if raw_result.project_file_path else (CACHE_DIR / file_hash / "project.json")
+        current = _hydrate_project_result(raw_result, proj_path)
+
+        fresh_auto = [
+            AssemblyStep(**s)
+            for s in generate_assembly_sequence(
+                current.tree,
+                CACHE_DIR,
+                current.file_hash,
+                current.glb_files,
+                max_parts_per_step=current.settings.max_parts_per_step,
+                contact_tol_mm=current.settings.tolerance_mm,
+                settings=current.settings,
+                up_axis="+Y",
+            )
+        ]
+        fresh_by_unit = {sp.unit_id: sp for st in fresh_auto for sp in st.parts}
+
+        def _refresh_steps(step_list: list[AssemblyStep]) -> list[AssemblyStep]:
+            out: list[AssemblyStep] = []
+            for st in step_list:
+                new_parts = []
+                for sp in st.parts:
+                    if sp.explode_override or sp.unit_id not in fresh_by_unit:
+                        new_parts.append(sp)
+                    else:
+                        f = fresh_by_unit[sp.unit_id]
+                        new_parts.append(
+                            sp.model_copy(
+                                update={
+                                    "center": f.center,
+                                    "remove_dir": f.remove_dir,
+                                    "explode_dist": f.explode_dist,
+                                    "collision_checked": f.collision_checked,
+                                    "collision_free": f.collision_free,
+                                }
+                            )
+                        )
+                out.append(st.model_copy(update={"parts": new_parts}))
+            return recompute_step_boms(out, current.tree)
+
+        updated_steps = _refresh_steps(current.steps)
+        updated_rec = None
+        if current.recorded_sequence is not None:
+            updated_rec = current.recorded_sequence.model_copy(
+                update={
+                    "steps": _refresh_steps(current.recorded_sequence.steps),
+                    "raw_steps": (
+                        _refresh_steps(current.recorded_sequence.raw_steps)
+                        if current.recorded_sequence.raw_steps
+                        else current.recorded_sequence.raw_steps
+                    ),
+                }
+            )
+        updated_variants = [
+            bv.model_copy(
+                update={
+                    "steps": _refresh_steps(bv.steps),
+                    "raw_steps": (
+                        _refresh_steps(bv.raw_steps)
+                        if bv.raw_steps
+                        else bv.raw_steps
+                    ),
+                }
+            )
+            for bv in current.build_variants
+        ]
+
         pf = ProjectFile(
             schema_version=CURRENT_PROJECT_SCHEMA_VERSION,
             file_hash=file_hash,
             filename=raw_result.filename,
             steps=updated_steps,
             recorded_sequence=updated_rec,
+            build_variants=updated_variants,
+            active_variant_id=current.active_variant_id,
             settings=current.settings,
             up_axis_at_save=current.settings.up_axis,
         )
@@ -2876,92 +2944,96 @@ def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
                 ),
             )
             now_iso = datetime.now(timezone.utc).isoformat()
-            variants = list(result.build_variants)
-            strat_used = out.get("selected_strategy") or req.strategy or effective_settings.sequence_strategy
-            prof_used = req.category_profile or effective_settings.category_profile
-            fast_used = req.fastener_order or effective_settings.fastener_order
-            target_vid = req.variant_id or result.active_variant_id
-            if req.target_mode == "new_variant" or not variants:
-                new_vid = f"var_{uuid.uuid4().hex[:8]}"
-                new_vname = (req.variant_name or "").strip() or f"Auto ({strat_used})"
-                new_bv = BuildVariant(
-                    variant_id=new_vid,
-                    name=new_vname,
-                    description=f"Auto-recorded using {strat_used}",
-                    is_baseline=False,
-                    steps=steps_objs,
-                    raw_steps=raw_steps_objs,
-                    provenance=provenance,
-                    sequence_strategy=req.strategy or effective_settings.sequence_strategy,
-                    category_profile=prof_used,
-                    fastener_order=fast_used,
-                    line_axis=effective_settings.line_axis,
-                    exposure_band_margin=effective_settings.exposure_band_margin,
-                    strategy_alternatives=list(out.get("strategy_scores", []) or []),
-                    created_at=now_iso,
-                    updated_at=now_iso,
-                )
-                variants.append(new_bv)
-                next_active_vid = new_vid
-            else:
-                idx_v = next((i for i, v in enumerate(variants) if v.variant_id == target_vid and not v.is_baseline), None)
-                if idx_v is not None:
-                    variants[idx_v] = variants[idx_v].model_copy(
-                        update={
-                            "steps": steps_objs,
-                            "raw_steps": raw_steps_objs,
-                            "provenance": provenance,
-                            "sequence_strategy": req.strategy or effective_settings.sequence_strategy,
-                            "category_profile": prof_used,
-                            "fastener_order": fast_used,
-                            "line_axis": effective_settings.line_axis,
-                            "exposure_band_margin": effective_settings.exposure_band_margin,
-                            "strategy_alternatives": list(out.get("strategy_scores", []) or []),
-                            "updated_at": now_iso,
-                        }
-                    )
-                    next_active_vid = target_vid
-                else:
-                    new_vid = f"rec_{uuid.uuid4().hex[:6]}"
-                    new_vname = (req.variant_name or "").strip() or f"Custom Build ({strat_used})"
-                    variants.append(
-                        BuildVariant(
-                            variant_id=new_vid,
-                            name=new_vname,
-                            description=f"Auto-recorded using {strat_used}",
-                            is_baseline=False,
-                            steps=steps_objs,
-                            raw_steps=raw_steps_objs,
-                            provenance=provenance,
-                            sequence_strategy=req.strategy or effective_settings.sequence_strategy,
-                            category_profile=prof_used,
-                            fastener_order=fast_used,
-                            line_axis=effective_settings.line_axis,
-                            exposure_band_margin=effective_settings.exposure_band_margin,
-                            strategy_alternatives=list(out.get("strategy_scores", []) or []),
-                            created_at=now_iso,
-                            updated_at=now_iso,
-                        )
-                    )
-                    next_active_vid = new_vid
-
-            updated_res = result.model_copy(
-                update={
-                    "recorded_sequence": RecordedSequence(
+            with _get_hash_lock(_validate_file_hash(file_hash)):
+                latest_raw = _load_raw_cached_result(file_hash)
+                latest_proj = Path(latest_raw.project_file_path) if latest_raw.project_file_path else (CACHE_DIR / file_hash / "project.json")
+                latest_res = _hydrate_project_result(latest_raw, latest_proj)
+                variants = list(latest_res.build_variants)
+                strat_used = out.get("selected_strategy") or req.strategy or effective_settings.sequence_strategy
+                prof_used = req.category_profile or effective_settings.category_profile
+                fast_used = req.fastener_order or effective_settings.fastener_order
+                target_vid = req.variant_id or latest_res.active_variant_id
+                if req.target_mode == "new_variant" or not variants:
+                    new_vid = f"var_{uuid.uuid4().hex[:8]}"
+                    new_vname = (req.variant_name or "").strip() or f"Auto ({strat_used})"
+                    new_bv = BuildVariant(
+                        variant_id=new_vid,
+                        name=new_vname,
+                        description=f"Auto-recorded using {strat_used}",
+                        is_baseline=False,
                         steps=steps_objs,
                         raw_steps=raw_steps_objs,
                         provenance=provenance,
+                        sequence_strategy=req.strategy or effective_settings.sequence_strategy,
+                        category_profile=prof_used,
+                        fastener_order=fast_used,
+                        line_axis=effective_settings.line_axis,
+                        exposure_band_margin=effective_settings.exposure_band_margin,
+                        strategy_alternatives=list(out.get("strategy_scores", []) or []),
+                        created_at=now_iso,
                         updated_at=now_iso,
-                    ),
-                    "build_variants": variants,
-                    "active_variant_id": next_active_vid,
-                    "mounting_tree": (
-                        MountingTree.model_validate(out["mounting_tree"])
-                        if out.get("mounting_tree")
-                        else None
-                    ),
-                }
-            )
+                    )
+                    variants.append(new_bv)
+                    next_active_vid = new_vid
+                else:
+                    idx_v = next((i for i, v in enumerate(variants) if v.variant_id == target_vid and not v.is_baseline), None)
+                    if idx_v is not None:
+                        variants[idx_v] = variants[idx_v].model_copy(
+                            update={
+                                "steps": steps_objs,
+                                "raw_steps": raw_steps_objs,
+                                "provenance": provenance,
+                                "sequence_strategy": req.strategy or effective_settings.sequence_strategy,
+                                "category_profile": prof_used,
+                                "fastener_order": fast_used,
+                                "line_axis": effective_settings.line_axis,
+                                "exposure_band_margin": effective_settings.exposure_band_margin,
+                                "strategy_alternatives": list(out.get("strategy_scores", []) or []),
+                                "updated_at": now_iso,
+                            }
+                        )
+                        next_active_vid = target_vid
+                    else:
+                        new_vid = f"rec_{uuid.uuid4().hex[:6]}"
+                        new_vname = (req.variant_name or "").strip() or f"Custom Build ({strat_used})"
+                        variants.append(
+                            BuildVariant(
+                                variant_id=new_vid,
+                                name=new_vname,
+                                description=f"Auto-recorded using {strat_used}",
+                                is_baseline=False,
+                                steps=steps_objs,
+                                raw_steps=raw_steps_objs,
+                                provenance=provenance,
+                                sequence_strategy=req.strategy or effective_settings.sequence_strategy,
+                                category_profile=prof_used,
+                                fastener_order=fast_used,
+                                line_axis=effective_settings.line_axis,
+                                exposure_band_margin=effective_settings.exposure_band_margin,
+                                strategy_alternatives=list(out.get("strategy_scores", []) or []),
+                                created_at=now_iso,
+                                updated_at=now_iso,
+                            )
+                        )
+                        next_active_vid = new_vid
+
+                updated_res = latest_res.model_copy(
+                    update={
+                        "recorded_sequence": RecordedSequence(
+                            steps=steps_objs,
+                            raw_steps=raw_steps_objs,
+                            provenance=provenance,
+                            updated_at=now_iso,
+                        ),
+                        "build_variants": variants,
+                        "active_variant_id": next_active_vid,
+                        "mounting_tree": (
+                            MountingTree.model_validate(out["mounting_tree"])
+                            if out.get("mounting_tree")
+                            else None
+                        ),
+                    }
+                )
             with _jobs_lock:
                 _auto_record_meta[job_id] = {
                     "support_warnings": out["support_warnings"],

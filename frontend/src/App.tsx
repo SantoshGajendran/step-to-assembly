@@ -133,6 +133,7 @@ function createStepListOps(
       commitSteps(next, true);
     },
     removePart: (stepIdx: number, unitId: string) => {
+      if (stepsList[stepIdx]?.locked) return;
       const next = stepsList
         .map((s, i) => (i === stepIdx ? { ...s, parts: s.parts.filter((p) => p.unit_id !== unitId) } : s))
         .filter((s) => s.parts.length > 0);
@@ -235,7 +236,19 @@ export function App() {
   const thumbCapturedRef = useRef<Set<string>>(new Set());
   const captureCameraRef = useRef<(() => StepCamera | null) | null>(null);
   const gizmoCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const livePathAbortRef = useRef<AbortController | null>(null);
+  const livePathSeqRef = useRef(0);
   const uploadTokenRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (gizmoCheckTimerRef.current) {
+        clearTimeout(gizmoCheckTimerRef.current);
+        gizmoCheckTimerRef.current = null;
+      }
+      livePathAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const updateViewportWidth = () => setViewportWidth(window.innerWidth);
@@ -440,7 +453,13 @@ export function App() {
   const [buildPlaybackMode, setBuildPlaybackMode] = useState(false);
   const [buildModeType, setBuildModeType] = useState<'part' | 'step'>('part');
   const [buildCursor, setBuildCursor] = useState(0);
+  const buildCursorRef = useRef(0);
+  const lastPausedSlotRef = useRef<number | null>(null);
   const [buildPlaying, setBuildPlaying] = useState(false);
+
+  useEffect(() => {
+    buildCursorRef.current = buildCursor;
+  }, [buildCursor]);
   const [buildSpeed, setBuildSpeed] = useState(1);
   const [buildLoop, setBuildLoop] = useState(false);
   const [buildOverlays, setBuildOverlays] = useState<PlaybackOverlays>({
@@ -515,7 +534,14 @@ export function App() {
     if (!result) return;
     setUndoStack((prev) => [
       ...prev.slice(-29),
-      { sequenceSource, autoSteps: result.steps, recordedSteps, settings: result.settings },
+      {
+        sequenceSource,
+        autoSteps: result.steps,
+        recordedSteps,
+        settings: result.settings,
+        activeVariantId,
+        buildVariants: result.build_variants ? [...result.build_variants] : undefined,
+      },
     ]);
     setRedoStack([]);
   };
@@ -1226,14 +1252,21 @@ export function App() {
       autoSteps: result.steps,
       recordedSteps,
       settings: result.settings,
+      activeVariantId,
+      buildVariants: result.build_variants ? [...result.build_variants] : undefined,
     };
     setRedoStack((r) => [...r.slice(-29), curSnap]);
     setUndoStack((u) => u.slice(0, -1));
     setSequenceSource(prevSnap.sequenceSource);
+    if (prevSnap.activeVariantId !== undefined) {
+      setActiveVariantId(prevSnap.activeVariantId);
+    }
     const nextSettings = prevSnap.settings ?? result.settings;
     setResult({
       ...result,
       steps: prevSnap.autoSteps,
+      build_variants: prevSnap.buildVariants ?? result.build_variants,
+      active_variant_id: prevSnap.activeVariantId !== undefined ? prevSnap.activeVariantId : result.active_variant_id,
       settings: nextSettings,
       units: nextSettings.units,
       assembly_name: nextSettings.assembly_name_override || result.raw_assembly_name || result.assembly_name,
@@ -1251,14 +1284,21 @@ export function App() {
       autoSteps: result.steps,
       recordedSteps,
       settings: result.settings,
+      activeVariantId,
+      buildVariants: result.build_variants ? [...result.build_variants] : undefined,
     };
     setUndoStack((u) => [...u.slice(-29), curSnap]);
     setRedoStack((r) => r.slice(0, -1));
     setSequenceSource(nxtSnap.sequenceSource);
+    if (nxtSnap.activeVariantId !== undefined) {
+      setActiveVariantId(nxtSnap.activeVariantId);
+    }
     const nextSettings = nxtSnap.settings ?? result.settings;
     setResult({
       ...result,
       steps: nxtSnap.autoSteps,
+      build_variants: nxtSnap.buildVariants ?? result.build_variants,
+      active_variant_id: nxtSnap.activeVariantId !== undefined ? nxtSnap.activeVariantId : result.active_variant_id,
       settings: nextSettings,
       units: nextSettings.units,
       assembly_name: nextSettings.assembly_name_override || result.raw_assembly_name || result.assembly_name,
@@ -1343,6 +1383,8 @@ export function App() {
         sequence_source: sequenceSource,
         steps: result.steps,
         recorded_steps: recordedSteps,
+        build_variants: syncVariantsOnSave(result, recordedSteps),
+        active_variant_id: activeVariantId,
         settings: result.settings,
         undo_stack: undoStack.slice(-30).map((s) => ({ ...s })),
         redo_stack: redoStack.slice(-30).map((s) => ({ ...s })),
@@ -1354,7 +1396,7 @@ export function App() {
       }).catch(() => {});
     }, 2500);
     return () => clearTimeout(timer);
-  }, [result, dirty, pendingDraft, sequenceSource, recordedSteps, undoStack, redoStack]);
+  }, [result, dirty, pendingDraft, sequenceSource, recordedSteps, activeVariantId, syncVariantsOnSave, undoStack, redoStack]);
 
   const copyDiagnostics = async () => {
     const payload = {
@@ -1426,7 +1468,6 @@ export function App() {
     }
   }, []);
 
-  const activeStepsFingerprint = useMemo(() => JSON.stringify(activeSteps), [activeSteps]);
   const isExportRunning = Boolean(
     exportJob && exportJob.status !== 'done' && exportJob.status !== 'error' && exportJob.status !== 'cancelled'
   );
@@ -1439,7 +1480,11 @@ export function App() {
     if (!bv) return;
     const applyVariantLocally = (hydratedRes: ImportResult) => {
       const targetBv = (hydratedRes.build_variants ?? []).find((v) => v.variant_id === nextVid) ?? bv;
-      setResult(hydratedRes);
+      setResult({
+        ...hydratedRes,
+        steps: targetBv.is_baseline && targetBv.steps.length > 0 ? targetBv.steps : hydratedRes.steps,
+        active_variant_id: nextVid,
+      });
       setActiveVariantId(nextVid);
       if (targetBv.is_baseline) {
         setSequenceSource('automatic');
@@ -1469,7 +1514,8 @@ export function App() {
         return;
       }
     }
-    applyVariantLocally({ ...result, active_variant_id: nextVid });
+    const syncedVariants = dirty ? syncVariantsOnSave(result, recordedSteps) : result.build_variants;
+    applyVariantLocally({ ...result, build_variants: syncedVariants, active_variant_id: nextVid });
   };
 
   const handleCreateVariant = async (name: string, sourceMode: 'duplicate' | 'baseline' | 'empty') => {
@@ -1628,6 +1674,10 @@ export function App() {
     unitId: string,
     removeDir: [number, number, number]
   ) => {
+    livePathAbortRef.current?.abort();
+    const controller = new AbortController();
+    livePathAbortRef.current = controller;
+    const reqSeq = ++livePathSeqRef.current;
     const obs = getObstacleIdsForPart(stepsList, stepIdx, unitId);
     fetch(`/api/project/${fileHash}/check-path`, {
       method: 'POST',
@@ -1639,9 +1689,11 @@ export function App() {
         settings: result?.settings ?? null,
         allow_empty_obstacles: true,
       }),
+      signal: controller.signal,
     })
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d) => {
+        if (controller.signal.aborted || livePathSeqRef.current !== reqSeq) return;
         setGizmoCollisionFree(!!d.collision_free);
         setGizmoBlockingParts(Array.isArray(d.blocking_part_nos) ? d.blocking_part_nos : []);
       })
@@ -2068,9 +2120,32 @@ export function App() {
       });
       sIdx = 0;
     }
-    const clampedIdx = Math.max(0, Math.min(next.length - 1, sIdx));
-    if (insertAt !== undefined) {
-      next[clampedIdx].parts.splice(insertAt, 0, ...newParts);
+    let clampedIdx = Math.max(0, Math.min(next.length - 1, sIdx));
+    let insertPos = insertAt;
+    if (next[clampedIdx]?.locked) {
+      const nextUnlocked = next.findIndex((st, idx) => idx > clampedIdx && !st.locked);
+      if (nextUnlocked >= 0) {
+        clampedIdx = nextUnlocked;
+      } else {
+        const anyUnlocked = next.findIndex((st) => !st.locked);
+        if (anyUnlocked >= 0) {
+          clampedIdx = anyUnlocked;
+        } else {
+          next.push({
+            step_number: next.length + 1,
+            title: `Step ${next.length + 1}`,
+            notes: `Assembly step ${next.length + 1}.`,
+            bom: [],
+            parts: [],
+            source: 'manual',
+          });
+          clampedIdx = next.length - 1;
+        }
+      }
+      insertPos = undefined;
+    }
+    if (insertPos !== undefined) {
+      next[clampedIdx].parts.splice(insertPos, 0, ...newParts);
     } else {
       next[clampedIdx].parts.push(...newParts);
     }
@@ -2308,6 +2383,11 @@ export function App() {
     return map;
   }, [simReport]);
 
+  const flatSimParts = useMemo(
+    () => (simReport ? simReport.steps.flatMap((sr) => sr.parts) : []),
+    [simReport]
+  );
+
   const maxBuildCursor = buildModeType === 'part' ? totalPlaybackParts : playbackSteps.length;
 
   useEffect(() => {
@@ -2315,42 +2395,57 @@ export function App() {
     let rafId = 0;
     let lastTs = performance.now();
     const tick = (now: number) => {
-      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      const dt = Math.max(0, Math.min(0.1, (now - lastTs) / 1000));
       lastTs = now;
-      setBuildCursor((prev) => {
-        const next = prev + dt * buildSpeed * (buildModeType === 'part' ? 1.15 : 0.65);
-        if (pauseOnViolation && simReport) {
-          const prevSlot = Math.floor(prev);
-          const nextSlot = Math.floor(next);
-          if (nextSlot > prevSlot) {
-            if (buildModeType === 'step') {
-              const sr = simReport.steps[prevSlot];
-              if (sr && (sr.verdict === 'red' || sr.verdict === 'amber')) {
-                setBuildPlaying(false);
-                return prevSlot + 0.99;
-              }
-            } else {
-              const flatParts = simReport.steps.flatMap((sr) => sr.parts);
-              const pr = flatParts[prevSlot];
-              if (pr && (pr.verdict === 'red' || pr.verdict === 'amber')) {
-                setBuildPlaying(false);
-                return prevSlot + 0.99;
-              }
+      const prev = buildCursorRef.current;
+      const next = prev + dt * buildSpeed * (buildModeType === 'part' ? 1.15 : 0.65);
+      if (pauseOnViolation && simReport) {
+        const prevSlot = Math.floor(prev);
+        const nextSlot = Math.floor(next);
+        if (nextSlot > prevSlot && lastPausedSlotRef.current !== prevSlot) {
+          if (buildModeType === 'step') {
+            const sr = simReport.steps[prevSlot];
+            if (sr && (sr.verdict === 'red' || sr.verdict === 'amber')) {
+              lastPausedSlotRef.current = prevSlot;
+              const pausedPos = prevSlot + 0.99;
+              buildCursorRef.current = pausedPos;
+              setBuildCursor(pausedPos);
+              setBuildPlaying(false);
+              return;
+            }
+          } else {
+            const pr = flatSimParts[prevSlot];
+            if (pr && (pr.verdict === 'red' || pr.verdict === 'amber')) {
+              lastPausedSlotRef.current = prevSlot;
+              const pausedPos = prevSlot + 0.99;
+              buildCursorRef.current = pausedPos;
+              setBuildCursor(pausedPos);
+              setBuildPlaying(false);
+              return;
             }
           }
         }
-        if (next >= maxBuildCursor) {
-          if (buildLoop) return 0;
+      }
+      if (next >= maxBuildCursor) {
+        if (buildLoop) {
+          lastPausedSlotRef.current = null;
+          buildCursorRef.current = 0;
+          setBuildCursor(0);
+        } else {
+          buildCursorRef.current = maxBuildCursor;
+          setBuildCursor(maxBuildCursor);
           setBuildPlaying(false);
-          return maxBuildCursor;
+          return;
         }
-        return next;
-      });
+      } else {
+        buildCursorRef.current = next;
+        setBuildCursor(next);
+      }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [buildPlaybackMode, buildPlaying, buildSpeed, buildLoop, buildModeType, maxBuildCursor, pauseOnViolation, simReport]);
+  }, [buildPlaybackMode, buildPlaying, buildSpeed, buildLoop, buildModeType, maxBuildCursor, pauseOnViolation, simReport, flatSimParts]);
 
   const buildPlaybackState: BuildPlaybackState = useMemo(
     () => ({
@@ -2383,8 +2478,9 @@ export function App() {
   const playbackCounterInfo = useMemo(() => {
     if (!buildPlaybackMode || playbackSteps.length === 0) return null;
     if (buildModeType === 'step') {
-      const sIdx = Math.min(playbackSteps.length - 1, Math.floor(buildCursor));
+      const sIdx = Math.max(0, Math.min(playbackSteps.length - 1, Math.floor(buildCursor || 0)));
       const st = playbackSteps[sIdx];
+      if (!st) return null;
       const partNum = Math.min(totalPlaybackParts, (stepBoundaries[sIdx] ?? 0) + st.parts.length);
       return {
         stepIdx: sIdx,
@@ -2395,7 +2491,7 @@ export function App() {
         step: st,
       };
     }
-    const pIdx = Math.min(totalPlaybackParts - 1, Math.floor(buildCursor));
+    const pIdx = Math.max(0, Math.min(Math.max(0, totalPlaybackParts - 1), Math.floor(buildCursor || 0)));
     let sIdx = 0;
     for (let i = 0; i < stepBoundaries.length; i++) {
       if (pIdx >= stepBoundaries[i]) sIdx = i;
@@ -3000,6 +3096,14 @@ export function App() {
                         ...prev,
                         steps: d.steps,
                         settings: d.settings,
+                        build_variants:
+                          d.build_variants && d.build_variants.length > 0
+                            ? d.build_variants
+                            : prev.build_variants,
+                        active_variant_id:
+                          d.active_variant_id !== undefined
+                            ? d.active_variant_id
+                            : prev.active_variant_id,
                         recorded_sequence:
                           recArr.length > 0
                             ? { steps: recArr, updated_at: d.saved_at }
@@ -3007,6 +3111,9 @@ export function App() {
                       }
                     : prev
                 );
+                if (d.active_variant_id !== undefined) {
+                  setActiveVariantId(d.active_variant_id ?? null);
+                }
                 setRecordedSteps(recArr);
                 setSequenceSource(d.sequence_source);
                 const parseSnapList = (arr: Array<Record<string, unknown>>): GlobalUndoEntry[] =>
@@ -3020,6 +3127,8 @@ export function App() {
                         autoSteps: autoS,
                         recordedSteps: rec,
                         settings: u.settings as ProjectSettings | undefined,
+                        activeVariantId: u.activeVariantId as string | null | undefined,
+                        buildVariants: u.buildVariants as ImportResult['build_variants'] | undefined,
                       };
                     })
                     .filter((x) => Array.isArray(x.recordedSteps) && Array.isArray(x.autoSteps));
@@ -3523,8 +3632,26 @@ export function App() {
                 fitSelectedSeq={fitSelectedSeq}
                 gizmoSpec={activeGizmoSpec}
                 onMeshLoadingChange={setMeshLoading}
-                onGizmoChange={(uid, dir, dist) => {
-                  if (!inspectorStep || inspectorStepIdx === null) return;
+                onGizmoChange={(uid, dir, _dist) => {
+                  if (!inspectorStep || inspectorStepIdx === null || inspectorStep.locked) return;
+                  if (gizmoCheckTimerRef.current) clearTimeout(gizmoCheckTimerRef.current);
+                  gizmoCheckTimerRef.current = setTimeout(() => {
+                    runLivePathCheck(result.file_hash, inspectorSteps, inspectorStepIdx, uid, dir);
+                  }, 120);
+                }}
+                onGizmoCancel={() => {
+                  if (gizmoCheckTimerRef.current) {
+                    clearTimeout(gizmoCheckTimerRef.current);
+                    gizmoCheckTimerRef.current = null;
+                  }
+                  livePathAbortRef.current?.abort();
+                }}
+                onGizmoCommit={(uid, dir, dist) => {
+                  if (!inspectorStep || inspectorStepIdx === null || inspectorStep.locked) return;
+                  if (gizmoCheckTimerRef.current) {
+                    clearTimeout(gizmoCheckTimerRef.current);
+                    gizmoCheckTimerRef.current = null;
+                  }
                   const patched = inspectorStep.parts.map((p) =>
                     p.unit_id === uid
                       ? {
@@ -3540,29 +3667,8 @@ export function App() {
                   );
                   const nextSteps = [...inspectorSteps];
                   nextSteps[inspectorStepIdx] = { ...inspectorStep, source: 'manual', parts: patched };
-                  commitInspectorSteps(nextSteps, false);
-                  if (gizmoCheckTimerRef.current) clearTimeout(gizmoCheckTimerRef.current);
-                  gizmoCheckTimerRef.current = setTimeout(() => {
-                    runLivePathCheck(result.file_hash, nextSteps, inspectorStepIdx, uid, dir);
-                  }, 120);
-                }}
-                onGizmoCommit={(uid, dir, dist) => {
-                  if (!inspectorStep || inspectorStepIdx === null) return;
-                  const patched = inspectorStep.parts.map((p) =>
-                    p.unit_id === uid
-                      ? {
-                          ...p,
-                          remove_dir: dir,
-                          explode_dist: dist,
-                          explode_override: true,
-                          manual_insertion: false,
-                          manual_fingerprint: null,
-                        }
-                      : p
-                  );
-                  const nextSteps = [...inspectorSteps];
-                  nextSteps[inspectorStepIdx] = { ...inspectorStep, source: 'manual', parts: patched };
                   commitInspectorSteps(nextSteps, true);
+                  runLivePathCheck(result.file_hash, nextSteps, inspectorStepIdx, uid, dir);
                 }}
                 onFitSelected={() => setFitSelectedSeq((s) => s + 1)}
                 onDoubleClick={handleFitSelected}
@@ -3879,7 +3985,15 @@ export function App() {
                 <div className="mt-1.5 flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
                   {simReport.steps.flatMap((sr, sIdx) =>
                     sr.parts
-                      .filter((pr) => pr.verdict !== 'green')
+                      .filter(
+                        (pr) =>
+                          pr.verdict === 'red' ||
+                          (pr.verdict === 'amber' &&
+                            (showToleranceAmbers ||
+                              !pr.supported ||
+                              !pr.fastener_after_host_ok ||
+                              !pr.tool_access_ok))
+                      )
                       .map((pr) => (
                         <button
                           key={`${sr.step_number}_${pr.unit_id}`}
@@ -3919,6 +4033,8 @@ export function App() {
                 setActiveSub(null);
                 setBuildPlaybackMode(enabled);
                 if (enabled) {
+                  lastPausedSlotRef.current = null;
+                  buildCursorRef.current = 0;
                   setBuildCursor(0);
                   setBuildPlaying(false);
                 }
@@ -3947,44 +4063,75 @@ export function App() {
               overlays={buildOverlays}
               stepBoundaries={stepBoundaries}
               onChangeBuildModeType={(m) => {
+                lastPausedSlotRef.current = null;
                 setBuildModeType(m);
+                buildCursorRef.current = 0;
                 setBuildCursor(0);
                 setBuildPlaying(false);
               }}
               onChangeCursor={(c) => {
+                lastPausedSlotRef.current = null;
                 setBuildPlaying(false);
-                setBuildCursor(Math.max(0, Math.min(maxBuildCursor, c)));
+                const clamped = Math.max(0, Math.min(maxBuildCursor, c));
+                buildCursorRef.current = clamped;
+                setBuildCursor(clamped);
               }}
               onToggleBuildPlay={() => {
-                if (buildCursor >= maxBuildCursor) setBuildCursor(0);
+                if (buildCursorRef.current >= maxBuildCursor) {
+                  lastPausedSlotRef.current = null;
+                  buildCursorRef.current = 0;
+                  setBuildCursor(0);
+                }
                 setBuildPlaying((p) => !p);
               }}
               onPrevPart={() => {
+                lastPausedSlotRef.current = null;
                 setBuildPlaying(false);
-                setBuildCursor((c) => Math.max(0, Math.floor(c) - 1));
+                setBuildCursor((c) => {
+                  const v = Math.max(0, Math.floor(c) - 1);
+                  buildCursorRef.current = v;
+                  return v;
+                });
               }}
               onNextPart={() => {
+                lastPausedSlotRef.current = null;
                 setBuildPlaying(false);
-                setBuildCursor((c) => Math.min(maxBuildCursor, Math.floor(c) + 1));
+                setBuildCursor((c) => {
+                  const v = Math.min(maxBuildCursor, Math.floor(c) + 1);
+                  buildCursorRef.current = v;
+                  return v;
+                });
               }}
               onPrevStep={() => {
+                lastPausedSlotRef.current = null;
                 setBuildPlaying(false);
                 if (buildModeType === 'step') {
-                  setBuildCursor((c) => Math.max(0, Math.floor(c) - 1));
+                  setBuildCursor((c) => {
+                    const v = Math.max(0, Math.floor(c) - 1);
+                    buildCursorRef.current = v;
+                    return v;
+                  });
                 } else {
                   const curIdx = playbackCounterInfo?.stepIdx ?? 0;
-                  setBuildCursor(stepBoundaries[Math.max(0, curIdx - 1)] ?? 0);
+                  const v = stepBoundaries[Math.max(0, curIdx - 1)] ?? 0;
+                  buildCursorRef.current = v;
+                  setBuildCursor(v);
                 }
               }}
               onNextStep={() => {
+                lastPausedSlotRef.current = null;
                 setBuildPlaying(false);
                 if (buildModeType === 'step') {
-                  setBuildCursor((c) => Math.min(maxBuildCursor, Math.floor(c) + 1));
+                  setBuildCursor((c) => {
+                    const v = Math.min(maxBuildCursor, Math.floor(c) + 1);
+                    buildCursorRef.current = v;
+                    return v;
+                  });
                 } else {
                   const curIdx = playbackCounterInfo?.stepIdx ?? 0;
-                  setBuildCursor(
-                    curIdx + 1 < stepBoundaries.length ? stepBoundaries[curIdx + 1] : maxBuildCursor
-                  );
+                  const v = curIdx + 1 < stepBoundaries.length ? stepBoundaries[curIdx + 1] : maxBuildCursor;
+                  buildCursorRef.current = v;
+                  setBuildCursor(v);
                 }
               }}
               onChangeSpeed={setBuildSpeed}

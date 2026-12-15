@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AssemblyStep,
   ImportResult,
@@ -23,6 +23,29 @@ export function useSimulation(
   const activeSimulationJobRef = useRef<string | null>(null);
   const simulatedFileHashRef = useRef<string | null>(null);
 
+  const simSettingsKey = useMemo(() => {
+    const s = result?.settings;
+    if (!s) return '';
+    return JSON.stringify({
+      up_axis: s.up_axis,
+      build_axis: s.build_axis ?? null,
+      tolerance_mm: s.tolerance_mm,
+      fit_tolerance_mm: s.fit_tolerance_mm,
+      solver_rule_version: s.solver_rule_version ?? 3,
+      suppressed_leaf_ids: s.suppressed_leaf_ids ?? [],
+      anchor_unit_id: s.anchor_unit_id ?? null,
+      anchor_instance_path: s.anchor_instance_path ?? null,
+      anchor_part_no: s.anchor_part_no ?? null,
+      role_overrides: s.role_overrides ?? {},
+      joints: s.joints ?? [],
+      sequence_strategy: s.sequence_strategy,
+      category_profile: s.category_profile,
+      fastener_order: s.fastener_order,
+      line_axis: s.line_axis ?? null,
+      exposure_band_margin: s.exposure_band_margin,
+    });
+  }, [result?.settings]);
+
   useEffect(() => {
     simTokenRef.current += 1;
     if (activeSimulationJobRef.current) {
@@ -44,7 +67,7 @@ export function useSimulation(
       assumptions: [],
     });
     setSimJob(null);
-  }, [result?.file_hash, result?.tree, result?.settings, activeSteps, sequenceSource, activeVariantId]);
+  }, [result?.file_hash, result?.tree, simSettingsKey, activeSteps, sequenceSource, activeVariantId]);
 
   const handleCancelSimulation = async () => {
     simTokenRef.current += 1;
@@ -83,15 +106,42 @@ export function useSimulation(
       activeSimulationJobRef.current = job.job_id;
       setSimJob(job);
 
-      while (job.status === 'queued' || job.status === 'checking' || job.status === 'parsing') {
+      let pollFailures = 0;
+      while (
+        job.status === 'queued' ||
+        job.status === 'checking' ||
+        job.status === 'parsing' ||
+        job.status === 'tessellating'
+      ) {
         await new Promise((r) => setTimeout(r, 450));
         if (simTokenRef.current !== token) return;
-        const pollRes = await fetch(`/api/jobs/${job.job_id}`);
-        if (!pollRes.ok) break;
-        job = await pollRes.json();
-        setSimJob(job);
+        try {
+          const pollRes = await fetch(`/api/jobs/${job.job_id}`);
+          if (!pollRes.ok) {
+            throw new Error(`Simulation status check failed (HTTP ${pollRes.status})`);
+          }
+          job = await pollRes.json();
+          pollFailures = 0;
+          setSimJob(job);
+        } catch (pollErr) {
+          pollFailures += 1;
+          if (pollFailures >= 3) {
+            throw pollErr instanceof Error ? pollErr : new Error('Simulation polling failed');
+          }
+          await new Promise((r) => setTimeout(r, 350 * pollFailures));
+        }
       }
       if (simTokenRef.current !== token) return;
+      if (job.status === 'error') {
+        activeSimulationJobRef.current = null;
+        setSimJob(job);
+        return;
+      }
+      if (job.status === 'cancelled') {
+        activeSimulationJobRef.current = null;
+        setSimJob(null);
+        return;
+      }
       if (job.status === 'done') {
         simulatedFileHashRef.current = result.file_hash;
         const repRes = await fetch(`/api/jobs/${job.job_id}/simulate-report`);
@@ -105,7 +155,7 @@ export function useSimulation(
         if (badgeRes.ok) {
           const bData: SimulationBadge = await badgeRes.json();
           let resolvedBadge = bData;
-          if (bData.status === 'not_simulated' && loadedRep) {
+          if ((bData.status === 'not_simulated' || (dirty && bData.status === 'stale')) && loadedRep) {
             const unchk = loadedRep.unchecked_items?.length ?? 0;
             const ok = loadedRep.verdict === 'green' || loadedRep.verdict === 'amber';
             resolvedBadge = {

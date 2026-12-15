@@ -590,12 +590,11 @@ def _solve_forward_strategy(
                     rem_holders[dep] = max(0, rem_holders[dep] - 1)
             dir_cache.pop(u_pick, None)
             for k in list(dir_cache.keys()):
-                if dir_cache[k][1]:
-                    if _find_blocking_obstacles_for_dir(
-                        k, dir_cache[k][0], {u_pick}, pts_list, unit_leaf_records, boxes,
-                        geom.model_diag, tolerance_mm, mesh_cache, intersector_cache, stop_after=0
-                    ):
-                        dir_cache.pop(k, None)
+                if _find_blocking_obstacles_for_dir(
+                    k, dir_cache[k][0], {u_pick}, pts_list, unit_leaf_records, boxes,
+                    geom.model_diag, tolerance_mm, mesh_cache, intersector_cache, stop_after=0
+                ):
+                    dir_cache.pop(k, None)
             assembly_order.append((u_pick, rdir, is_free))
             prev_u = u_pick
             prev_dir = rdir

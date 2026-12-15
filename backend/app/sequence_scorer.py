@@ -25,6 +25,7 @@ DEFAULT_WEIGHTS = {
     },
     "updates_count": 0,
 }
+_DEFAULT_WEIGHTS_DICT: dict[str, float] = dict(DEFAULT_WEIGHTS["weights"])
 
 
 def load_weights(cache_dir: Path, profile: str = "generic") -> dict:
@@ -62,8 +63,7 @@ def reset_weights(cache_dir: Path) -> dict:
 
 
 def score_candidate(features: dict[str, float], profile: str = "generic", cache_dir: Optional[Path] = None) -> float:
-    data = load_weights(cache_dir) if cache_dir is not None else json.loads(json.dumps(DEFAULT_WEIGHTS))
-    weights = data["weights"]
+    weights = load_weights(cache_dir, profile)["weights"] if cache_dir is not None else _DEFAULT_WEIGHTS_DICT
     keys = sorted(set(features) | set(weights))
     f = np.asarray([float(features.get(k, 0.0)) for k in keys], dtype=np.float64)
     w = np.asarray([float(weights.get(k, 0.0)) for k in keys], dtype=np.float64)

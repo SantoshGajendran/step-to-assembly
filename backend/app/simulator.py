@@ -9,11 +9,13 @@ near-misses, adaptive path stepping (anti-tunneling), and a dual metric:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -47,8 +49,56 @@ logger = logging.getLogger(__name__)
 
 _PREFIX_CACHE_LOCKS_GUARD = threading.Lock()
 _PREFIX_CACHE_LOCKS: dict[str, threading.Lock] = {}
+_PREFIX_CACHE_ORDER_LOCK = threading.Lock()
 _PREFIX_CACHE_ACCESS_ORDER: "OrderedDict[str, int]" = OrderedDict()
 _PREFIX_CACHE_ACCESS_SEQ = 0
+
+
+def _get_process_peak_ram_mb() -> Optional[float]:
+    """Return process peak/resident memory in MiB without requiring external dependencies."""
+    try:
+        import psutil  # type: ignore
+
+        mem = psutil.Process().memory_info()
+        peak_bytes = getattr(mem, "peak_wset", None) or mem.rss
+        return round(float(peak_bytes) / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            h_proc = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(h_proc, ctypes.byref(pmc), pmc.cb):
+                val = pmc.PeakWorkingSetSize or pmc.WorkingSetSize
+                if val > 0:
+                    return round(float(val) / (1024.0 * 1024.0), 2)
+        except Exception:
+            pass
+    try:
+        import resource  # type: ignore
+
+        ru = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if ru > 0:
+            div = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+            return round(ru / div, 2)
+    except Exception:
+        pass
+    return None
 
 _UNIT_DATA_CACHE_LOCK = threading.Lock()
 _UNIT_DATA_CACHE: "OrderedDict[tuple, tuple[dict[str, dict], dict[str, tuple[str, str]], dict[str, str]]]" = OrderedDict()
@@ -90,10 +140,11 @@ def _load_prefix_entry(cache_dir: Path, file_hash: str, prefix_hash: str) -> Opt
         except OSError as exc:
             logger.warning("Could not refresh simulation prefix cache age for %s: %s", path.name, exc)
         global _PREFIX_CACHE_ACCESS_SEQ
-        _PREFIX_CACHE_ACCESS_SEQ += 1
-        key = str(path)
-        _PREFIX_CACHE_ACCESS_ORDER[key] = _PREFIX_CACHE_ACCESS_SEQ
-        _PREFIX_CACHE_ACCESS_ORDER.move_to_end(key)
+        with _PREFIX_CACHE_ORDER_LOCK:
+            _PREFIX_CACHE_ACCESS_SEQ += 1
+            key = str(path)
+            _PREFIX_CACHE_ACCESS_ORDER[key] = _PREFIX_CACHE_ACCESS_SEQ
+            _PREFIX_CACHE_ACCESS_ORDER.move_to_end(key)
         return entry["step_report"]
 
 
@@ -114,23 +165,26 @@ def _store_prefix_entry(
         try:
             atomic_write_text(path, json.dumps(payload, separators=(",", ":"), sort_keys=True))
             global _PREFIX_CACHE_ACCESS_SEQ
-            _PREFIX_CACHE_ACCESS_SEQ += 1
             key = str(path)
-            _PREFIX_CACHE_ACCESS_ORDER[key] = _PREFIX_CACHE_ACCESS_SEQ
-            _PREFIX_CACHE_ACCESS_ORDER.move_to_end(key)
+            with _PREFIX_CACHE_ORDER_LOCK:
+                _PREFIX_CACHE_ACCESS_SEQ += 1
+                _PREFIX_CACHE_ACCESS_ORDER[key] = _PREFIX_CACHE_ACCESS_SEQ
+                _PREFIX_CACHE_ACCESS_ORDER.move_to_end(key)
+                order_snapshot = list(_PREFIX_CACHE_ACCESS_ORDER.keys())
             entries = list(directory.glob("*.json"))
             if len(entries) > MAX_PREFIX_CACHE_ENTRIES:
-                tracked = {
-                    str(entry): entry
-                    for entry in entries
-                }
+                tracked = {str(entry): entry for entry in entries}
                 stale_count = len(entries) - MAX_PREFIX_CACHE_ENTRIES
-                recent_keys = [
-                    tracked_key
-                    for tracked_key in _PREFIX_CACHE_ACCESS_ORDER
-                    if tracked_key in tracked
+                ordered_evict: list[str] = [k for k in order_snapshot if k in tracked and k != key]
+                seen_evict = set(ordered_evict)
+                # Fallback after process restart or untracked files: oldest mtime first
+                untracked_disk = [
+                    str(entry)
+                    for entry in sorted(entries, key=lambda p: p.stat().st_mtime_ns if p.exists() else 0)
+                    if str(entry) not in seen_evict and str(entry) != key
                 ]
-                for stale_key in recent_keys[:stale_count]:
+                ordered_evict.extend(untracked_disk)
+                for stale_key in ordered_evict[:stale_count]:
                     stale_path = tracked.get(stale_key)
                     if stale_path is None:
                         continue
@@ -138,6 +192,8 @@ def _store_prefix_entry(
                         stale_path.unlink()
                     except OSError as exc:
                         logger.warning("Could not evict simulation prefix cache entry %s: %s", stale_path.name, exc)
+                    with _PREFIX_CACHE_ORDER_LOCK:
+                        _PREFIX_CACHE_ACCESS_ORDER.pop(stale_key, None)
         except OSError as exc:
             logger.warning("Could not persist simulation prefix cache entry %s: %s", path.name, exc)
 
@@ -219,6 +275,17 @@ def _segments_intersect_triangles_vec(
 ) -> bool:
     """Vectorized Möller-Trumbore segment-vs-triangle batch test (returns True on any hit)."""
     if len(seg_starts) == 0 or len(tris) == 0:
+        return False
+    if len(seg_starts) * len(tris) > 250_000 and len(seg_starts) > 64:
+        chunk = 64
+        for start_i in range(0, len(seg_starts), chunk):
+            if _segments_intersect_triangles_vec(
+                seg_starts[start_i : start_i + chunk],
+                seg_ends[start_i : start_i + chunk],
+                tris,
+                eps=eps,
+            ):
+                return True
         return False
     # Broad-phase per-segment AABB against per-triangle AABB
     s_min = np.minimum(seg_starts, seg_ends) - eps
@@ -338,32 +405,51 @@ def _triangles_intersect(
     )
 
 
-def _is_point_inside_mesh(
+def _point_containment_state(
     pt: np.ndarray,
     mesh_b: trimesh.Trimesh,
     tris_b: np.ndarray,
     bounds_b: tuple[np.ndarray, np.ndarray],
-) -> bool:
-    """Containment check that works for both watertight and open/non-watertight CAD shells."""
+) -> Literal["inside", "outside", "indeterminate"]:
+    """Containment state distinguishing closed watertight solids from non-watertight shells."""
     bmin_b, bmax_b = bounds_b
     if np.any(pt < bmin_b - 1e-4) or np.any(pt > bmax_b + 1e-4):
-        return False
+        return "outside"
     if mesh_b.is_watertight:
         try:
-            return bool(mesh_b.contains(pt.reshape(1, 3))[0])
+            return "inside" if bool(mesh_b.contains(pt.reshape(1, 3))[0]) else "outside"
         except Exception:
             pass
     if len(tris_b) == 0:
-        return False
-    # 6-direction ray-parity majority vote against tris_b (robust even for open-bottom shells)
+        return "outside"
+    # 6-direction ray-parity majority vote against tris_b (with perpendicular AABB pre-cull per ray)
     span = float(np.linalg.norm(bmax_b - bmin_b)) + 10.0
-    dirs = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], dtype=np.float64)
+    dirs = (
+        (0, 1.0, np.array([1.0, 0.0, 0.0], dtype=np.float64)),
+        (0, -1.0, np.array([-1.0, 0.0, 0.0], dtype=np.float64)),
+        (1, 1.0, np.array([0.0, 1.0, 0.0], dtype=np.float64)),
+        (1, -1.0, np.array([0.0, -1.0, 0.0], dtype=np.float64)),
+        (2, 1.0, np.array([0.0, 0.0, 1.0], dtype=np.float64)),
+        (2, -1.0, np.array([0.0, 0.0, -1.0], dtype=np.float64)),
+    )
+    tb_min = tris_b.min(axis=1)
+    tb_max = tris_b.max(axis=1)
     odd_votes = 0
-    for d in dirs:
+    for ax, sgn, d in dirs:
+        k1 = (ax + 1) % 3
+        k2 = (ax + 2) % 3
+        aabb_mask = (
+            (tb_min[:, k1] - 1e-5 <= pt[k1]) & (tb_max[:, k1] + 1e-5 >= pt[k1])
+            & (tb_min[:, k2] - 1e-5 <= pt[k2]) & (tb_max[:, k2] + 1e-5 >= pt[k2])
+            & ((tb_max[:, ax] > pt[ax] + 1e-5) if sgn > 0 else (tb_min[:, ax] < pt[ax] - 1e-5))
+        )
+        if not np.any(aabb_mask):
+            continue
+        tris_sub = tris_b[aabb_mask]
         # Count hits along ray pt -> pt + d*span using vectorized Möller-Trumbore
-        v0 = tris_b[:, 0, :]
-        e1 = tris_b[:, 1, :] - v0
-        e2 = tris_b[:, 2, :] - v0
+        v0 = tris_sub[:, 0, :]
+        e1 = tris_sub[:, 1, :] - v0
+        e2 = tris_sub[:, 2, :] - v0
         h = np.cross(np.broadcast_to(d, e2.shape), e2)
         a = np.einsum("ij,ij->i", e1, h)
         non_par = np.abs(a) > 1e-9
@@ -384,7 +470,21 @@ def _is_point_inside_mesh(
         hits = int(np.sum((t > 1e-5) & (t < span)))
         if hits % 2 == 1:
             odd_votes += 1
-    return odd_votes >= 4
+    if odd_votes >= 4:
+        return "inside"
+    if odd_votes == 0:
+        return "outside"
+    return "indeterminate"
+
+
+def _is_point_inside_mesh(
+    pt: np.ndarray,
+    mesh_b: trimesh.Trimesh,
+    tris_b: np.ndarray,
+    bounds_b: tuple[np.ndarray, np.ndarray],
+) -> bool:
+    """Containment check that works for both watertight and open/non-watertight CAD shells."""
+    return _point_containment_state(pt, mesh_b, tris_b, bounds_b) == "inside"
 
 
 def _coplanar_sliding_overlap(
@@ -510,13 +610,18 @@ _FASTENER_NAME_RE = re.compile(
 )
 
 
-def _up_vector_from_settings(settings: ProjectSettings) -> np.ndarray:
-    """Resolve active build/up vector from settings.build_axis or settings.up_axis."""
+def _up_vector_from_settings(
+    settings: ProjectSettings,
+    up_axis_override: Optional[str] = None,
+) -> np.ndarray:
+    """Resolve active build/up vector from settings.build_axis, solver up_axis override, or settings.up_axis."""
     if getattr(settings, "build_axis", None) and len(settings.build_axis) == 3:
         v = np.array(settings.build_axis, dtype=np.float64)
         n = float(np.linalg.norm(v))
         if n > 1e-8:
             return v / n
+    if up_axis_override and up_axis_override in _AXIS_DIR_MAP:
+        return _AXIS_DIR_MAP[up_axis_override]
     return _AXIS_DIR_MAP.get(settings.up_axis or "+Y", np.array([0.0, 1.0, 0.0], dtype=np.float64))
 
 
@@ -655,6 +760,7 @@ def _check_fastener_after_host(
 
     # 1. Explicit joint host lookup (JointSpec: host_unit_id + mate_unit_ids)
     explicit_hosts: list[str] = []
+    self_cycle_note = ""
     for j in settings.joints or []:
         fastener_ids = list(dict.fromkeys(
             [j.fastener_unit_id] + list(getattr(j, "fastener_unit_ids", []) or [])
@@ -664,16 +770,21 @@ def _check_fastener_after_host(
                 [x for x in ([j.host_unit_id] + list(j.mate_unit_ids or [])) if x and x != uid]
             )
         elif uid == j.host_unit_id:
-            explicit_hosts.append(j.fastener_unit_id)
+            # Never make a joint's host wait on its own fastener (prevents host<->fastener self-cycle)
+            self_cycle_note = f"Joint {j.joint_id} host-fastener cycle prevented"
+            continue
         elif uid in (j.mate_unit_ids or []):
-            explicit_hosts.append(j.host_unit_id)
+            if j.host_unit_id and j.host_unit_id != uid and j.host_unit_id not in fastener_ids:
+                explicit_hosts.append(j.host_unit_id)
 
     placed_set = set(placed_ids_before)
     if explicit_hosts:
         missing = [h for h in explicit_hosts if h not in placed_set]
         if missing:
             return False, explicit_hosts, f"Fastener placed before host(s): {missing}"
-        return True, explicit_hosts, ""
+        return True, explicit_hosts, self_cycle_note
+    if self_cycle_note:
+        return True, [], self_cycle_note
 
     # 2. Geometric proximity host inference among non-fastener units
     ud = unit_data.get(uid)
@@ -893,6 +1004,7 @@ def simulate_sequence(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     variant_id: Optional[str] = None,
+    up_axis: Optional[str] = None,
 ) -> SimulationReport:
     """Run independent kinematic simulation across all steps using full-resolution meshes."""
     return _simulate_sequence_impl(
@@ -908,6 +1020,7 @@ def simulate_sequence(
         progress_cb=progress_cb,
         cancel_check=cancel_check,
         variant_id=variant_id,
+        up_axis=up_axis,
     )
 
 
@@ -928,6 +1041,7 @@ def _simulate_sequence_impl(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     variant_id: Optional[str] = None,
+    up_axis: Optional[str] = None,
 ) -> SimulationReport:
     t_start = time.perf_counter()
     eff_settings = settings or ProjectSettings()
@@ -1007,16 +1121,17 @@ def _simulate_sequence_impl(
                     logger.warning("Could not load simulation mesh %s: %s", mid, exc)
                     return mid, None, ("corrupt", f"Mesh could not be loaded: {exc}")
 
-            if len(glb_files) >= 4:
-                workers = min(8, max(2, os.cpu_count() or 4), len(glb_files))
+            sorted_glb_ids = sorted(glb_files)
+            if len(sorted_glb_ids) >= 4:
+                workers = min(8, max(2, os.cpu_count() or 4), len(sorted_glb_ids))
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for mid, tm, err in pool.map(_load_sim_mesh, glb_files):
+                    for mid, tm, err in pool.map(_load_sim_mesh, sorted_glb_ids):
                         if tm is not None:
                             raw_meshes[mid] = tm
                         elif err is not None:
                             mesh_load_errors[mid] = err
             else:
-                for mid in glb_files:
+                for mid in sorted_glb_ids:
                     _mid, tm, err = _load_sim_mesh(mid)
                     if tm is not None:
                         raw_meshes[_mid] = tm
@@ -1121,12 +1236,13 @@ def _simulate_sequence_impl(
     placed_rt = rtree_index.Index(properties=p_rt)
     placed_ids: list[str] = []
     id_to_rt_idx: dict[str, int] = {}
+    rt_idx_to_uid: list[str] = []
 
     step_reports: list[SimulationStepReport] = []
     green_cnt, amber_cnt, red_cnt = 0, 0, 0
     total_pairs_checked, kept_pairs_checked = 0, 0
     total_steps = max(1, len(steps))
-    up_vec = _up_vector_from_settings(eff_settings)
+    up_vec = _up_vector_from_settings(eff_settings, up_axis_override=up_axis)
     all_unit_ids = [u.id for u in units]
     anchor_uid = getattr(eff_settings, "anchor_unit_id", None) or (steps[0].parts[0].unit_id if steps and steps[0].parts else None)
 
@@ -1134,6 +1250,7 @@ def _simulate_sequence_impl(
         "cache_schema": PREFIX_CACHE_SCHEMA_VERSION,
         "simulator_version": SIMULATOR_VERSION,
         "parser_version": PARSER_VERSION,
+        "solver_up_axis": up_axis or eff_settings.up_axis,
         "project_state": compute_step_state_hash(tree, [], eff_settings),
     }
     running_prefix_h = hashlib.sha256(json.dumps(base_cfg_payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
@@ -1172,8 +1289,9 @@ def _simulate_sequence_impl(
                     placed_ids.append(pr.unit_id)
                     if ud is not None and len(ud["tris"]) > 0 and pr.unit_id not in id_to_rt_idx:
                         b0, b1 = ud["bounds"]
-                        rt_i = len(id_to_rt_idx)
+                        rt_i = len(rt_idx_to_uid)
                         id_to_rt_idx[pr.unit_id] = rt_i
+                        rt_idx_to_uid.append(pr.unit_id)
                         placed_rt.insert(rt_i, (b0[0], b0[1], b0[2], b1[0], b1[1], b1[2]))
                 dirs_c = [
                     np.array(sp.remove_dir or [0.0, 1.0, 0.0], dtype=np.float64)
@@ -1291,7 +1409,7 @@ def _simulate_sequence_impl(
             confidence: Literal["confirmed", "heuristic", "guessed"] = "confirmed"
             if not supported or (is_fast and not confirmed_fastener_order) or tool_required:
                 confidence = "heuristic"
-            if (tool_required and not tool_checked) or (intended_joint_hit and not intended_joint_confirmed):
+            if tool_required and not tool_checked:
                 confidence = "guessed"
 
             if ud is None or len(ud["tris"]) == 0 or not placed_ids:
@@ -1343,10 +1461,11 @@ def _simulate_sequence_impl(
                     red_cnt += 1
                     step_verdict = "red"
                 placed_ids.append(uid)
-                if ud is not None and len(ud["tris"]) > 0:
+                if ud is not None and len(ud["tris"]) > 0 and uid not in id_to_rt_idx:
                     b0, b1 = ud["bounds"]
-                    rt_i = len(id_to_rt_idx)
+                    rt_i = len(rt_idx_to_uid)
                     id_to_rt_idx[uid] = rt_i
+                    rt_idx_to_uid.append(uid)
                     placed_rt.insert(rt_i, (b0[0], b0[1], b0[2], b1[0], b1[1], b1[2]))
                 continue
 
@@ -1362,7 +1481,7 @@ def _simulate_sequence_impl(
             pad = max(1.0, fit_tol * 2.0)
             cand_rt = list(placed_rt.intersection((sw_min[0] - pad, sw_min[1] - pad, sw_min[2] - pad,
                                                    sw_max[0] + pad, sw_max[1] + pad, sw_max[2] + pad)))
-            cand_uids = [placed_ids[idx] for idx in cand_rt if idx < len(placed_ids)]
+            cand_uids = [rt_idx_to_uid[idx] for idx in sorted(cand_rt) if idx < len(rt_idx_to_uid)]
             total_pairs_checked += len(placed_ids)
             kept_pairs_checked += len(cand_uids)
 
@@ -1370,6 +1489,7 @@ def _simulate_sequence_impl(
             # Check if start of explode_dist is already colliding -> explode_too_short
             start_off = np.array(segs[0].start_offset, dtype=np.float64)
             explode_too_short = False
+            indeterminate_containment = False
             for cuid in cand_uids:
                 intended_pair, _, _ = intended_map[cuid]
                 if intended_pair:
@@ -1381,7 +1501,10 @@ def _simulate_sequence_impl(
                 )
                 if not hit_start and len(ud["pts"]) > 0:
                     pt_c = 0.5 * (ud["bounds"][0] + ud["bounds"][1]) + start_off
-                    hit_start = _is_point_inside_mesh(pt_c, cud["mesh"], cud["tris"], cud["bounds"])
+                    cont_start = _point_containment_state(pt_c, cud["mesh"], cud["tris"], cud["bounds"])
+                    hit_start = cont_start == "inside"
+                    if cont_start == "indeterminate":
+                        indeterminate_containment = True
                 if hit_start:
                     explode_too_short = True
                     break
@@ -1438,9 +1561,13 @@ def _simulate_sequence_impl(
                             )
                             if not hit_now and near_miss and not is_final_seated:
                                 hit_now = _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off, seg_dir)
-                            if not hit_now and near_miss and len(ud["pts"]) > 0:
+                            if not hit_now and len(ud["pts"]) > 0:
                                 pt_c = 0.5 * (ud["bounds"][0] + ud["bounds"][1]) + off
-                                hit_now = _is_point_inside_mesh(pt_c, cud["mesh"], cud["tris"], cud["bounds"])
+                                cont_state = _point_containment_state(pt_c, cud["mesh"], cud["tris"], cud["bounds"])
+                                if cont_state == "inside":
+                                    hit_now = True
+                                elif cont_state == "indeterminate" and not intended_pair:
+                                    indeterminate_containment = True
                             if hit_now:
                                 step_clr = 0.0
                                 lpen = _local_interference_depth(ud["pts"], off, cud["mesh"], cud["tree"], seg_dir)
@@ -1456,25 +1583,40 @@ def _simulate_sequence_impl(
                                 if not is_final_seated and not (0.0 < lpen <= fit_tol):
                                     # Bisection refinement (< 0.02mm resolution) along seg_dir to clear obstacle
                                     hi = max(fit_tol, seg_len * 0.25)
+                                    pt_c0 = 0.5 * (ud["bounds"][0] + ud["bounds"][1]) + off
                                     for _ in range(12):
+                                        cand_off = off + seg_dir * hi
+                                        still_inside = (
+                                            len(ud["pts"]) > 0
+                                            and cud["mesh"].is_watertight
+                                            and _point_containment_state(pt_c0 + seg_dir * hi, cud["mesh"], cud["tris"], cud["bounds"]) == "inside"
+                                        )
                                         if (
-                                            not _triangles_intersect(
-                                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=off + seg_dir * hi,
+                                            not still_inside
+                                            and not _triangles_intersect(
+                                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=cand_off,
                                                 tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
                                             )
-                                            and not _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off + seg_dir * hi, seg_dir)
+                                            and not _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], cand_off, seg_dir)
                                         ):
                                             break
                                         hi *= 2.0
                                     lo = 0.0
                                     for _ in range(14):
                                         mid = 0.5 * (lo + hi)
+                                        cand_off = off + seg_dir * mid
+                                        still_inside = (
+                                            len(ud["pts"]) > 0
+                                            and cud["mesh"].is_watertight
+                                            and _point_containment_state(pt_c0 + seg_dir * mid, cud["mesh"], cud["tris"], cud["bounds"]) == "inside"
+                                        )
                                         if (
-                                            _triangles_intersect(
-                                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=off + seg_dir * mid,
+                                            still_inside
+                                            or _triangles_intersect(
+                                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=cand_off,
                                                 tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
                                             )
-                                            or _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off + seg_dir * mid, seg_dir)
+                                            or _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], cand_off, seg_dir)
                                         ):
                                             lo = mid
                                         else:
@@ -1491,6 +1633,10 @@ def _simulate_sequence_impl(
                         next_t = t_pos + ds / max(1e-6, seg_len)
                         t_pos = 1.0 if (t_pos < 1.0 and next_t > 1.0) else next_t
 
+            # Re-evaluate confidence after path-sampling updates intended_joint_* and containment state
+            if (tool_required and not tool_checked) or (intended_joint_hit and not intended_joint_confirmed) or indeterminate_containment:
+                confidence = "guessed"
+
             # Single tolerance policy verdict
             if max_retract > fit_tol or max_local_pen > fit_tol:
                 verdict: Literal["green", "amber", "red"] = "red"
@@ -1502,10 +1648,13 @@ def _simulate_sequence_impl(
                 verdict = "amber"
             elif intended_joint_hit:
                 verdict = "green" if intended_joint_confirmed else "amber"
+            elif indeterminate_containment:
+                verdict = "amber"
             else:
                 verdict = "green"
 
             hit_part_nos = [unit_by_id[h].part_no if h in unit_by_id else h for h in hit_uids]
+            eff_local_pen = max(max_local_pen, intended_joint_pen)
             reason = (
                 (
                     f"Clear path through confirmed {intended_joint_kind or 'joint'} fit"
@@ -1518,7 +1667,9 @@ def _simulate_sequence_impl(
                 )
                 if verdict == "green"
                 else (
-                    f"Tight fit within {fit_tol:.2f}mm (local={max_local_pen:.2f}mm, retract={max_retract:.2f}mm)"
+                    "Indeterminate non-watertight containment (split ray parity)"
+                    if (verdict == "amber" and indeterminate_containment and max_retract == 0.0 and eff_local_pen == 0.0 and not hit_uids)
+                    else f"Tight fit within {fit_tol:.2f}mm (local={eff_local_pen:.2f}mm, retract={max_retract:.2f}mm)"
                     if verdict == "amber"
                     else f"Collision with {', '.join(hit_part_nos[:3])} (retract={max_retract:.2f}mm, local={max_local_pen:.2f}mm)"
                 )
@@ -1584,10 +1735,12 @@ def _simulate_sequence_impl(
                 )
             )
             placed_ids.append(uid)
-            b0, b1 = ud["bounds"]
-            rt_i = len(id_to_rt_idx)
-            id_to_rt_idx[uid] = rt_i
-            placed_rt.insert(rt_i, (b0[0], b0[1], b0[2], b1[0], b1[1], b1[2]))
+            if uid not in id_to_rt_idx:
+                b0, b1 = ud["bounds"]
+                rt_i = len(rt_idx_to_uid)
+                id_to_rt_idx[uid] = rt_i
+                rt_idx_to_uid.append(uid)
+                placed_rt.insert(rt_i, (b0[0], b0[1], b0[2], b1[0], b1[1], b1[2]))
 
         # Joint transitions + reorientation for this step
         placed_set_now = set(placed_ids)
@@ -1768,7 +1921,7 @@ def _simulate_sequence_impl(
         disagreements=disagreements,
         total_elapsed_s=round(time.perf_counter() - t_start, 3),
         pruning_ratio=pruning_ratio,
-        peak_ram_mb=None,
+        peak_ram_mb=_get_process_peak_ram_mb(),
         green_count=green_cnt,
         amber_count=amber_cnt,
         red_count=red_cnt,

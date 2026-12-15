@@ -579,6 +579,7 @@ def solve_mounting_tree_sequence(
     )
 
     placed = set(fixed)
+    solved_active = set(active)
     assembly_order: list[tuple[int, np.ndarray, bool]] = []
     rank_by_id = {unit_id: rank for rank, unit_id in enumerate(traversal)}
     while active:
@@ -645,7 +646,7 @@ def solve_mounting_tree_sequence(
                 selected_idx, selected_dir, selected_free = idx, rdir, True
                 break
             if blockers < selected_blockers:
-                selected_blockers = blockers
+                selected_idx, selected_dir, selected_free, selected_blockers = idx, rdir, False, blockers
 
         if selected_idx is None:
             raise ValueError(
@@ -671,7 +672,7 @@ def solve_mounting_tree_sequence(
     grouped_subassy = [
         set(p["unit_indices"])
         for p in subassy_plans
-        if set(p["unit_indices"]).issubset(active)
+        if set(p["unit_indices"]).issubset(solved_active)
     ]
 
     return _materialize_steps_from_order(

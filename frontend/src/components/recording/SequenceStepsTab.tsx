@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, Lock, X } from 'lucide-react';
 import type { AssemblyStep, StepPart, UnitChoice } from '../../types';
 import { formatDim, fromDisplayUnits, toDisplayUnits } from '../../utils/units';
 import { PartIcon } from '../PartIcon';
@@ -94,11 +94,15 @@ export const SequenceStepsTab: React.FC<{
             (p.confidence !== null && p.confidence !== undefined && p.confidence < 0.6) ||
             (p.collision_free === false && !p.manual_insertion)
         );
+        const isLocked = Boolean(st.locked);
         return (
           <div
             key={`${st.step_number}-${sIdx}`}
-            onDragOver={(e) => e.preventDefault()}
+            onDragOver={(e) => {
+              if (!isLocked) e.preventDefault();
+            }}
             onDrop={(e) => {
+              if (isLocked) return;
               e.preventDefault();
               const raw = e.dataTransfer.getData('application/json');
               if (!raw) return;
@@ -106,7 +110,9 @@ export const SequenceStepsTab: React.FC<{
               if (d.unitId) onMoveSeqPart(d.fromStepIdx, d.unitId, sIdx);
             }}
             className={`rounded-lg border p-2 ${
-              isTarget
+              isLocked
+                ? 'border-amber-200 bg-slate-50/80'
+                : isTarget
                 ? 'border-[#3F7CCB] bg-blue-50/40'
                 : stepHasWarning
                 ? 'border-amber-300 bg-amber-50/30'
@@ -125,21 +131,32 @@ export const SequenceStepsTab: React.FC<{
                 {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
               </button>
               <button
+                disabled={isLocked}
                 onClick={() => onSelectStep(sIdx)}
-                className={`px-1.5 py-0.5 rounded text-[11px] font-bold shrink-0 ${
+                className={`px-1.5 py-0.5 rounded text-[11px] font-bold shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${
                   isTarget ? 'bg-[#3F7CCB] text-white' : 'bg-slate-200 text-slate-700'
                 }`}
-                title="Add clicked parts to this step"
+                title={isLocked ? 'Locked step cannot accept parts' : 'Add clicked parts to this step'}
               >
                 S{st.step_number}
               </button>
               <input
                 type="text"
                 value={st.title}
+                disabled={isLocked}
                 onChange={(e) => onRenameStep(sIdx, e.target.value)}
                 aria-label={`Step ${st.step_number} title`}
-                className="flex-1 min-w-0 px-1.5 py-0.5 text-[11px] font-bold text-[#0B2A4A] bg-transparent border border-transparent hover:border-slate-300 focus:border-[#3F7CCB] focus:bg-white rounded focus:outline-none"
+                className="flex-1 min-w-0 px-1.5 py-0.5 text-[11px] font-bold text-[#0B2A4A] bg-transparent border border-transparent hover:border-slate-300 focus:border-[#3F7CCB] focus:bg-white rounded focus:outline-none disabled:opacity-70"
               />
+              {isLocked && (
+                <span
+                  className="px-1 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold uppercase inline-flex items-center gap-0.5 shrink-0"
+                  title="Step locked"
+                >
+                  <Lock size={9} />
+                  Locked
+                </span>
+              )}
               <span className="text-[10px] text-slate-400 shrink-0">({st.parts.length})</span>
               {st.source && (
                 <span className="px-1 py-0.2 rounded bg-slate-100 text-slate-500 text-[10px] font-semibold uppercase shrink-0">
@@ -163,15 +180,22 @@ export const SequenceStepsTab: React.FC<{
                 return (
                   <div
                     key={p.unit_id}
-                    draggable
+                    draggable={!isLocked}
                     onDragStart={(e) => {
+                      if (isLocked) {
+                        e.preventDefault();
+                        return;
+                      }
                       e.dataTransfer.setData(
                         'application/json',
                         JSON.stringify({ fromStepIdx: sIdx, unitId: p.unit_id })
                       );
                     }}
-                    onDragOver={(e) => e.preventDefault()}
+                    onDragOver={(e) => {
+                      if (!isLocked) e.preventDefault();
+                    }}
                     onDrop={(e) => {
+                      if (isLocked) return;
                       e.preventDefault();
                       e.stopPropagation();
                       const raw = e.dataTransfer.getData('application/json');
@@ -240,31 +264,34 @@ export const SequenceStepsTab: React.FC<{
                       </div>
                       <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                         <button
+                          disabled={isLocked}
                           onClick={() => onSetInsertTarget({ stepIdx: sIdx, index: pIdx })}
-                          className="px-1 rounded text-[11px] text-slate-500 hover:bg-slate-200"
-                          title="Insert next clicked/selected part before this"
+                          className="px-1 rounded text-[11px] text-slate-500 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={isLocked ? 'Locked step' : 'Insert next clicked/selected part before this'}
                         >
                           +Before
                         </button>
                         <button
+                          disabled={isLocked}
                           onClick={() => onSetEditingDirUnitId(isEditingDir ? null : p.unit_id)}
-                          className="px-1 rounded text-[11px] text-[#3F7CCB] hover:bg-blue-100 font-semibold"
-                          title="Override install direction"
+                          className="px-1 rounded text-[11px] text-[#3F7CCB] hover:bg-blue-100 font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={isLocked ? 'Locked step' : 'Override install direction'}
                         >
                           Dir
                         </button>
                         <button
+                          disabled={isLocked}
                           onClick={() => onRemoveSeqPart(sIdx, p.unit_id)}
                           aria-label={`Remove ${p.part_no} from step ${st.step_number}`}
-                          className="p-0.5 rounded text-red-600 hover:bg-red-100"
-                          title="Remove from sequence"
+                          className="p-0.5 rounded text-red-600 hover:bg-red-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={isLocked ? 'Locked step' : 'Remove from sequence'}
                         >
                           <X size={11} />
                         </button>
                       </div>
                     </div>
 
-                    {isEditingDir && (
+                    {isEditingDir && !isLocked && (
                       <div className="mt-1.5 pt-1.5 border-t border-slate-200 space-y-1" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center gap-1 flex-wrap">
                           {AXES.map((ax) => {

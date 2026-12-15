@@ -1428,12 +1428,15 @@ def _find_two_segment_escape(
         )
         if short_blks:
             continue
-        shifted_pts = [p + d1 * shift_mag for p in pts_list]
+        shifted_pts = list(pts_list)
+        shifted_pts[idx] = pts_list[idx] + d1 * shift_mag
+        shifted_boxes = list(boxes)
+        shifted_boxes[idx] = (boxes[idx][0] + d1 * shift_mag, boxes[idx][1] + d1 * shift_mag)
         for l2, d2 in ortho:
             if abs(float(np.dot(d1, d2))) > 0.9:
                 continue
             rem_blks = _find_blocking_obstacles_for_dir(
-                idx, d2, obstacles, shifted_pts, unit_leaf_records, boxes,
+                idx, d2, obstacles, shifted_pts, unit_leaf_records, shifted_boxes,
                 model_diag, tolerance_mm, mesh_cache, intersector_cache, stop_after=0,
             )
             if not rem_blks:

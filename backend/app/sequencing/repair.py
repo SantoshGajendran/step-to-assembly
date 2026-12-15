@@ -228,6 +228,7 @@ def validate_manual_sequence(
     settings: Optional[ProjectSettings] = None,
     up_axis: Optional[UpAxisChoice] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    include_blocking_graph: bool = True,
 ) -> dict:
     """
     Validate user-edited/manual sequence steps using the shared feasibility checker (`_check_part_feasibility`)
@@ -676,14 +677,15 @@ def validate_manual_sequence(
     _bg_forced: list = []
     _bg_sccs: list = []
     _bg_blocking: dict = {}
-    try:
-        _bg = _build_blocking_graph(units_ordered, ctx, holders, eff_tol)
-        _bg_complete = bool(_bg.get("complete"))
-        _bg_forced = list(_bg.get("forced_precedence") or [])
-        _bg_sccs = list(_bg.get("deadlock_sccs") or [])
-        _bg_blocking = dict(_bg.get("blocking") or {})
-    except Exception:
-        _bg_complete = False
+    if include_blocking_graph:
+        try:
+            _bg = _build_blocking_graph(units_ordered, ctx, holders, eff_tol)
+            _bg_complete = bool(_bg.get("complete"))
+            _bg_forced = list(_bg.get("forced_precedence") or [])
+            _bg_sccs = list(_bg.get("deadlock_sccs") or [])
+            _bg_blocking = dict(_bg.get("blocking") or {})
+        except Exception:
+            _bg_complete = False
     _scc_by_unit: dict[str, list[str]] = {}
     for _comp in _bg_sccs:
         for _uid in _comp:
@@ -865,6 +867,7 @@ def diagnose_and_fix_sequence(
             settings=settings,
             up_axis=eff_up,
             cancel_check=cancel_check,
+            include_blocking_graph=False,
         )
         cur_validation_cache[sig] = v
         return v
@@ -982,30 +985,102 @@ def diagnose_and_fix_sequence(
                 if getattr(pr, "verdict", "green") not in {"red", "amber"}:
                     continue
                 ui = getattr(pr, "unit_id", "")
+                def _joint_hosts_for_unit(unit_id: str) -> list[str]:
+                    out_h: list[str] = []
+                    for j in (settings.joints if settings else []) or []:
+                        f_ids = [j.fastener_unit_id] + list(getattr(j, "fastener_unit_ids", []) or [])
+                        if unit_id in f_ids:
+                            for cand_h in [j.host_unit_id] + list(j.mate_unit_ids or []):
+                                if cand_h and cand_h != unit_id and cand_h not in out_h:
+                                    out_h.append(cand_h)
+                    return out_h
+
                 if getattr(pr, "fastener_after_host_ok", True) is False or getattr(pr, "tool_access_ok", True) is False:
                     source_i = next(
                         (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
                         None,
                     )
-                    host_ids = list(getattr(pr, "tool_cone_blockers", []) or [])
                     if source_i is not None and not work_steps[source_i].locked:
-                        repaired = [st.model_copy(deep=True) for st in work_steps]
-                        repaired_source = next((st for st in repaired if any(sp.unit_id == ui for sp in st.parts)), None)
-                        repaired_part = next((sp for sp in repaired_source.parts if sp.unit_id == ui), None) if repaired_source else None
-                        target_i = source_i
-                        for host_id in host_ids:
-                            host_i = next((s_i for s_i, st in enumerate(repaired) if any(sp.unit_id == host_id for sp in st.parts)), None)
-                            if host_i is not None:
-                                target_i = max(target_i, host_i + 1)
-                        target_i = min(len(repaired) - 1, target_i)
-                        if repaired_source is not None and repaired_part is not None and target_i != source_i and not repaired[target_i].locked:
-                            repaired_source.parts.remove(repaired_part)
-                            repaired[target_i].parts.insert(0, repaired_part)
-                            if _commit_simulated_repair(repaired, "Rung 2/3 fastener/tool repair"):
-                                work_steps = repaired
-                                repair_iterations += 1
-                                sim_preroute_iters += 1
-                                rung2_moved += 1
+                        joint_hosts = _joint_hosts_for_unit(ui)
+                        preroute_committed = False
+                        if getattr(pr, "fastener_after_host_ok", True) is False:
+                            cand_hosts = list(joint_hosts)
+                            if not cand_hosts and ui in idx_by_unit_id:
+                                cand_hosts = [units_ordered[h].id for h in holders[idx_by_unit_id[ui]] if 0 <= h < len(units_ordered)]
+                            host_steps = [
+                                s_i for s_i, st in enumerate(work_steps)
+                                if any(sp.unit_id in cand_hosts for sp in st.parts)
+                            ]
+                            if host_steps:
+                                max_host_i = max(host_steps)
+                                candidates_fast: list[list[AssemblyStep]] = []
+                                if max_host_i + 1 < len(work_steps) and not work_steps[max_host_i + 1].locked and max_host_i + 1 != source_i:
+                                    rep1 = [st.model_copy(deep=True) for st in work_steps]
+                                    r_src = rep1[source_i]
+                                    r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
+                                    if r_pt is not None:
+                                        r_src.parts.remove(r_pt)
+                                        rep1[max_host_i + 1].parts.insert(0, r_pt)
+                                        candidates_fast.append([st for st in rep1 if st.parts or st.locked])
+                                if not work_steps[max_host_i].locked:
+                                    rep2 = [st.model_copy(deep=True) for st in work_steps]
+                                    r_src = rep2[source_i]
+                                    r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
+                                    if r_pt is not None:
+                                        r_src.parts.remove(r_pt)
+                                        rep2[max_host_i].parts.append(r_pt)
+                                        candidates_fast.append([st for st in rep2 if st.parts or st.locked])
+                                for cand in candidates_fast:
+                                    if _commit_simulated_repair(cand, "Rung 2/3 fastener-after-host repair"):
+                                        work_steps = cand
+                                        repair_iterations += 1
+                                        sim_preroute_iters += 1
+                                        rung2_moved += 1
+                                        preroute_committed = True
+                                        break
+                        if not preroute_committed and getattr(pr, "tool_access_ok", True) is False:
+                            blk_ids = list(getattr(pr, "tool_cone_blockers", []) or [])
+                            blk_steps = [
+                                s_i for s_i, st in enumerate(work_steps)
+                                if any(sp.unit_id in blk_ids for sp in st.parts)
+                            ]
+                            host_steps = [
+                                s_i for s_i, st in enumerate(work_steps)
+                                if any(sp.unit_id in joint_hosts for sp in st.parts)
+                            ]
+                            min_blk_i = min(blk_steps, default=None)
+                            max_host_i = max(host_steps, default=-1)
+                            candidates_tool: list[list[AssemblyStep]] = []
+                            if min_blk_i is not None and max_host_i < min_blk_i and source_i >= min_blk_i:
+                                target_before = max(max_host_i, min_blk_i - 1)
+                                if 0 <= target_before < source_i and not work_steps[target_before].locked:
+                                    rep_t = [st.model_copy(deep=True) for st in work_steps]
+                                    r_src = rep_t[source_i]
+                                    r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
+                                    if r_pt is not None:
+                                        r_src.parts.remove(r_pt)
+                                        rep_t[target_before].parts.append(r_pt)
+                                        candidates_tool.append([st for st in rep_t if st.parts or st.locked])
+                            if blk_ids and min_blk_i is not None and min_blk_i < source_i and not work_steps[min_blk_i].locked:
+                                rep_d = [st.model_copy(deep=True) for st in work_steps]
+                                blk_st = rep_d[min_blk_i]
+                                mv_blks = [sp for sp in blk_st.parts if sp.unit_id in blk_ids]
+                                if mv_blks:
+                                    for bsp in mv_blks:
+                                        blk_st.parts.remove(bsp)
+                                    if source_i + 1 < len(rep_d) and not rep_d[source_i + 1].locked:
+                                        for bsp in reversed(mv_blks):
+                                            rep_d[source_i + 1].parts.insert(0, bsp)
+                                    else:
+                                        rep_d[source_i].parts.extend(mv_blks)
+                                    candidates_tool.append([st for st in rep_d if st.parts or st.locked])
+                            for cand in candidates_tool:
+                                if _commit_simulated_repair(cand, "Rung 2/3 tool-cone clearance repair"):
+                                    work_steps = cand
+                                    repair_iterations += 1
+                                    sim_preroute_iters += 1
+                                    rung2_moved += 1
+                                    break
                 if getattr(pr, "supported", True) is False:
                     source_i = next(
                         (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
@@ -1049,12 +1124,17 @@ def diagnose_and_fix_sequence(
                                     moved_ok = True
                                     break
                         if not moved_ok:
-                            work_steps[source_i] = work_steps[source_i].model_copy(
+                            cand_loose = [st.model_copy(deep=True) for st in work_steps]
+                            cand_loose[source_i] = cand_loose[source_i].model_copy(
                                 update={
                                     "requires_loose_fit": True,
-                                    "gate_check": work_steps[source_i].gate_check or "Temporary support / fixture required",
+                                    "gate_check": cand_loose[source_i].gate_check or "Temporary support / fixture required",
                                 }
                             )
+                            if _commit_simulated_repair(cand_loose, "Rung 2 loose-fit fallback"):
+                                work_steps = cand_loose
+                                repair_iterations += 1
+                                sim_preroute_iters += 1
                 if getattr(pr, "local_interference_mm", 0.0) > eff_tol:
                     rung3_skips.append(
                         f"{getattr(pr, 'part_no', ui)}: True physical interlock — group as subassembly or accept manual fit"
@@ -1619,7 +1699,9 @@ def diagnose_and_fix_sequence(
                             xu = _u_idx_for_part(x)
                             if xu is None:
                                 continue
-                            xd = np.array(x.remove_dir or [0.0, 1.0, 0.0], dtype=np.float64)
+                            xd_raw = np.array(x.remove_dir or [0.0, 1.0, 0.0], dtype=np.float64)
+                            xd_norm = float(np.linalg.norm(xd_raw))
+                            xd = (xd_raw / xd_norm) if xd_norm > 1e-8 else geom.up_vec.copy()
                             if _find_blocking_obstacles_for_dir(
                                 xu, xd, {ui}, pts_list, unit_leaf_records, boxes,
                                 geom.model_diag, eff_tol, mesh_cache, intersector_cache, stop_after=1,

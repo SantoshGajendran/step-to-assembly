@@ -12,6 +12,8 @@ export interface GlobalUndoEntry {
   autoSteps: AssemblyStep[];
   recordedSteps: AssemblyStep[];
   settings?: ProjectSettings;
+  activeVariantId?: string | null;
+  buildVariants?: BuildVariant[];
 }
 
 export function useVariantEditor() {

@@ -443,6 +443,12 @@ def _build_blocking_graph(
         return {"complete": False, "reason": "time_budget_exceeded",
                 "forced_precedence": [], "deadlock_sccs": [], "blocking": {},
                 "onion_layers": [], "unit_layer": {}, "non_separable_groups": []}
+    except Exception as exc:
+        if cancel_check and cancel_check():
+            raise
+        return {"complete": False, "reason": f"worker_error: {exc}",
+                "forced_precedence": [], "deadlock_sccs": [], "blocking": {},
+                "onion_layers": [], "unit_layer": {}, "non_separable_groups": []}
 
     unit_exposures: list[float] = [0.0] * n
     inv_dirs = 1.0 / float(max(1, len(dir_labels)))

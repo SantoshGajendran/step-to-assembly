@@ -236,6 +236,7 @@ function ExplodeGizmoHandle({
   onDragStateChange,
   onChange,
   onCommit,
+  onCancel,
 }: {
   center: [number, number, number];
   removeDir: [number, number, number];
@@ -245,20 +246,29 @@ function ExplodeGizmoHandle({
   onDragStateChange: (dragging: boolean) => void;
   onChange: (dir: [number, number, number], dist: number) => void;
   onCommit: (dir: [number, number, number], dist: number) => void;
+  onCancel?: () => void;
 }) {
   const { camera, gl } = useThree();
   const draggingRef = useRef(false);
+  const baseRef = useRef<{ dir: [number, number, number]; dist: number }>({ dir: removeDir, dist: explodeDist });
   const latestRef = useRef<{ dir: [number, number, number]; dist: number }>({ dir: removeDir, dist: explodeDist });
+  const [dragPreview, setDragPreview] = useState<{ dir: [number, number, number]; dist: number } | null>(null);
+
+  const activeDir = dragPreview?.dir ?? removeDir;
+  const activeDist = dragPreview?.dist ?? explodeDist;
 
   const cVec = useMemo(() => new THREE.Vector3(...center), [center]);
   const dVec = useMemo(() => {
-    const v = new THREE.Vector3(...removeDir);
+    const v = new THREE.Vector3(...activeDir);
     return v.lengthSq() > 1e-6 ? v.normalize() : new THREE.Vector3(0, 1, 0);
-  }, [removeDir]);
-  const handlePos = useMemo(() => cVec.clone().addScaledVector(dVec, explodeDist), [cVec, dVec, explodeDist]);
+  }, [activeDir]);
+  const handlePos = useMemo(() => cVec.clone().addScaledVector(dVec, activeDist), [cVec, dVec, activeDist]);
 
   useEffect(() => {
-    latestRef.current = { dir: removeDir, dist: explodeDist };
+    baseRef.current = { dir: removeDir, dist: explodeDist };
+    if (!draggingRef.current) {
+      latestRef.current = { dir: removeDir, dist: explodeDist };
+    }
   }, [removeDir, explodeDist]);
 
   useEffect(() => {
@@ -307,27 +317,52 @@ function ExplodeGizmoHandle({
       };
     };
 
+    const rollbackDrag = () => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
+      latestRef.current = baseRef.current;
+      setDragPreview(null);
+      onDragStateChange(false);
+      onCancel?.();
+    };
+
     const onMove = (e: PointerEvent) => {
       if (!draggingRef.current) return;
       const res = computeVec(e.clientX, e.clientY);
       if (res) {
         latestRef.current = res;
+        setDragPreview(res);
         onChange(res.dir, res.dist);
       }
     };
     const onUp = () => {
       if (!draggingRef.current) return;
       draggingRef.current = false;
+      setDragPreview(null);
       onDragStateChange(false);
       onCommit(latestRef.current.dir, latestRef.current.dist);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && draggingRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        rollbackDrag();
+      }
+    };
+    const onBlur = () => rollbackDrag();
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+      if (draggingRef.current) rollbackDrag();
     };
-  }, [camera, gl, cVec, onChange, onCommit, onDragStateChange]);
+  }, [camera, gl, cVec, onChange, onCommit, onCancel, onDragStateChange]);
 
   const col = collisionFree === true ? '#16A34A' : collisionFree === false ? '#DC2626' : '#E4572E';
   return (
@@ -546,6 +581,7 @@ export const CadViewer: React.FC<{
   } | null;
   onGizmoChange?: (unitId: string, dir: [number, number, number], dist: number) => void;
   onGizmoCommit?: (unitId: string, dir: [number, number, number], dist: number) => void;
+  onGizmoCancel?: (unitId: string) => void;
   onFitSelected?: () => void;
   onDoubleClick?: () => void;
   locateUnitId?: string | null;
@@ -594,6 +630,7 @@ export const CadViewer: React.FC<{
   gizmoSpec,
   onGizmoChange,
   onGizmoCommit,
+  onGizmoCancel,
   onFitSelected,
   onDoubleClick,
   locateUnitId,
@@ -866,6 +903,18 @@ export const CadViewer: React.FC<{
                   start: [curPos.x, curPos.y, curPos.z],
                   end: [c.x, c.y, c.z],
                   dir: [d.x, d.y, d.z],
+                });
+              }
+              const tc = playbackState.toolConeByUnitId?.[sp.unit_id];
+              if (tc) {
+                const ts = new THREE.Vector3(...tc.start_offset).add(c);
+                const te = new THREE.Vector3(...tc.end_offset).add(c);
+                const td = te.clone().sub(ts).normalize();
+                arrowList.push({
+                  id: `cone_${sp.unit_id}`,
+                  start: [te.x, te.y, te.z],
+                  end: [ts.x, ts.y, ts.z],
+                  dir: [td.x, td.y, td.z],
                 });
               }
               if (playbackState.showLabels && !seenLabelPn.has(sp.part_no)) {
@@ -1204,6 +1253,7 @@ export const CadViewer: React.FC<{
             onDragStateChange={setDraggingGizmo}
             onChange={(dir, dist) => onGizmoChange(gizmoSpec.unitId, dir, dist)}
             onCommit={(dir, dist) => onGizmoCommit(gizmoSpec.unitId, dir, dist)}
+            onCancel={() => onGizmoCancel?.(gizmoSpec.unitId)}
           />
         )}
 
