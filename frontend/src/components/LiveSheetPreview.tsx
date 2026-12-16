@@ -52,6 +52,7 @@ export const LiveSheetPreview: React.FC<LiveSheetPreviewProps> = ({
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
+      if (ev.source !== iframeRef.current?.contentWindow) return;
       const msg = ev.data;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'preview-ready') {
@@ -84,6 +85,7 @@ export const LiveSheetPreview: React.FC<LiveSheetPreviewProps> = ({
   useEffect(() => {
     if (!preloaded) return;
     const mySeq = ++renderSeqRef.current;
+    const ctrl = new AbortController();
     setErrorMsg(null);
     const timer = window.setTimeout(async () => {
       setRendering(true);
@@ -91,6 +93,7 @@ export const LiveSheetPreview: React.FC<LiveSheetPreviewProps> = ({
         const res = await fetch(`/api/export/${fileHash}/sheet-spec`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({
             sequence_source: sequenceSource,
             step_number: activeStepNumber,
@@ -101,14 +104,14 @@ export const LiveSheetPreview: React.FC<LiveSheetPreviewProps> = ({
             settings,
           }),
         });
-        if (renderSeqRef.current !== mySeq) return;
+        if (renderSeqRef.current !== mySeq || ctrl.signal.aborted) return;
         if (!res.ok) {
           setRendering(false);
           setErrorMsg(`Preview failed (HTTP ${res.status}).`);
           return;
         }
         const data = await res.json();
-        if (renderSeqRef.current !== mySeq) return;
+        if (renderSeqRef.current !== mySeq || ctrl.signal.aborted) return;
         if (!data.spec) {
           setRendering(false);
           setErrorMsg('No matching sheet for current selection.');
@@ -124,13 +127,16 @@ export const LiveSheetPreview: React.FC<LiveSheetPreviewProps> = ({
           '*'
         );
       } catch (err) {
-        if (renderSeqRef.current !== mySeq) return;
+        if (ctrl.signal.aborted || renderSeqRef.current !== mySeq) return;
         setRendering(false);
         setErrorMsg(err instanceof Error ? err.message : 'Preview request failed.');
       }
     }, 180);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
   }, [
     preloaded,
     fileHash,
@@ -161,6 +167,7 @@ export const LiveSheetPreview: React.FC<LiveSheetPreviewProps> = ({
           onClick={onClose}
           className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-slate-800"
           title="Close Live Sheet Preview"
+          aria-label="Close Live Sheet Preview"
         >
           <X size={14} />
         </button>

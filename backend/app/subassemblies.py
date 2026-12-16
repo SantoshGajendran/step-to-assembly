@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import re
 import numpy as np
 
-from .models import AssemblyNode, BomLine, BoundingBox, CustomSubassemblyGroup
+from .cad.geometry_utils import collect_leaves as _collect_leaves
+from .models import AssemblyNode, BoundingBox, CustomSubassemblyGroup
 
 
 def _bbox_center(node: AssemblyNode) -> np.ndarray:
@@ -23,15 +25,6 @@ def _node_diag(node: AssemblyNode) -> float:
     bmin = np.array(node.bbox.min, dtype=np.float64)
     bmax = np.array(node.bbox.max, dtype=np.float64)
     return max(10.0, float(np.linalg.norm(bmax - bmin)))
-
-
-def _collect_leaves(node: AssemblyNode) -> list[AssemblyNode]:
-    if node.node_type == "part":
-        return [node]
-    out: list[AssemblyNode] = []
-    for c in node.children:
-        out.extend(_collect_leaves(c))
-    return out
 
 
 def detect_subassemblies(tree: AssemblyNode) -> list[dict]:
@@ -192,7 +185,14 @@ def apply_custom_subassembly_overrides(
 
     new_children = _strip_or_flatten(tree)
     for grp in valid_groups:
-        g_leaves = [leaf_by_id[lid] for lid in grp.leaf_ids]
+        safe_title = re.sub(r"[/\\]+", "_", grp.title or "").strip() or grp.group_id
+        grp_path = f"{tree.part_no}/{safe_title}#{grp.group_id}"
+        g_leaves = [
+            leaf_by_id[lid].model_copy(
+                update={"instance_path": f"{grp_path}/{leaf_by_id[lid].part_no or leaf_by_id[lid].step_name}#{lid}"}
+            )
+            for lid in grp.leaf_ids
+        ]
         boxes = [l.bbox for l in g_leaves if l.bbox is not None]
         g_bbox = (
             BoundingBox(
@@ -208,7 +208,7 @@ def apply_custom_subassembly_overrides(
                 instance_name=grp.title,
                 step_name=grp.title,
                 part_no=grp.title,
-                instance_path=f"{tree.part_no}/{grp.title}#{grp.group_id}",
+                instance_path=grp_path,
                 node_type="subassembly",
                 transform=[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
                 volume_mm3=round(sum(l.volume_mm3 for l in g_leaves), 3),

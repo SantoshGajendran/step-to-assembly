@@ -214,15 +214,25 @@ def build_precedence_dag(
                 add(nodes[host_idx], fastener_id, "fastener", bool(joint.confirmed), "cross_edge")
 
     for constraint in sequence_constraints or []:
-        before_raw = getattr(constraint, "before_unit_id", None)
-        after_raw = getattr(constraint, "after_unit_id", None)
-        if before_raw is None and getattr(constraint, "kind", None) == "before":
+        kind = getattr(constraint, "kind", None)
+        if kind == "before":
             before_raw = getattr(constraint, "a_part_or_unit", None)
             after_raw = getattr(constraint, "b_part_or_unit", None)
-        before_id = part_or_id_to_id.get(str(before_raw or ""), str(before_raw or ""))
-        after_id = part_or_id_to_id.get(str(after_raw or ""), str(after_raw or ""))
-        if before_id and after_id:
-            add(before_id, after_id, "user", True, "cross_edge")
+            before_id = part_or_id_to_id.get(str(before_raw or ""), str(before_raw or ""))
+            after_id = part_or_id_to_id.get(str(after_raw or ""), str(after_raw or ""))
+            if before_id and after_id and before_id != after_id:
+                add(before_id, after_id, "user", True, "cross_edge")
+        elif kind == "last":
+            last_ids = {
+                part_or_id_to_id.get(str(ref or ""), str(ref or ""))
+                for ref in (getattr(constraint, "unit_or_part_nos", None) or [])
+                if str(ref or "").strip()
+            }
+            last_ids = {lid for lid in last_ids if lid in node_set}
+            for before_id in nodes:
+                if before_id not in last_ids:
+                    for after_id in last_ids:
+                        add(before_id, after_id, "user", True, "cross_edge")
 
     # Detect cycles without silently dropping support edges — iterative DFS to avoid RecursionError
     adjacency: dict[str, list[str]] = {node: [] for node in nodes}
@@ -283,7 +293,11 @@ def _build_trap_graph(
     if n <= 1:
         return traps, trapped_by, {}
 
-    trap_key = (id(geom), round(float(tolerance_mm), 4), tuple(tiers), tuple(u.id for u in units))
+    geom_sig = getattr(geom, "geom_digest", "") or (
+        round(float(getattr(geom, "model_diag", 0.0)), 4),
+        tuple(round(float(x), 3) for x in getattr(geom, "model_center", (0.0, 0.0, 0.0))),
+    )
+    trap_key = (geom_sig, round(float(tolerance_mm), 4), tuple(tiers), tuple(u.id for u in units))
     with _EXPOSURE_CACHE_LOCK:
         cached_tg = _TRAP_GRAPH_CACHE.get(trap_key)
         if cached_tg is not None:
@@ -396,7 +410,11 @@ def _build_blocking_graph(
                 "onion_layers": [], "unit_layer": {}, "non_separable_groups": []}
 
     holders_sig = tuple(tuple(sorted(h or ())) for h in holders) if holders is not None else ()
-    bg_key = (id(geom), round(float(tolerance_mm), 4), tuple(u.id for u in units), holders_sig, max_units)
+    geom_sig = getattr(geom, "geom_digest", "") or (
+        round(float(getattr(geom, "model_diag", 0.0)), 4),
+        tuple(round(float(x), 3) for x in getattr(geom, "model_center", (0.0, 0.0, 0.0))),
+    )
+    bg_key = (geom_sig, round(float(tolerance_mm), 4), tuple(u.id for u in units), holders_sig, max_units)
     with _EXPOSURE_CACHE_LOCK:
         cached_bg = _BLOCKING_GRAPH_CACHE.get(bg_key)
         if cached_bg is not None:
@@ -518,7 +536,7 @@ def _build_blocking_graph(
         if start not in indices_t:
             _strongconnect(start)
 
-    deadlock_sccs = [[units[i].id for i in comp] for comp in sorted(sccs, key=lambda c: units[c[0]].id if c else "")]
+    deadlock_sccs = [sorted(units[i].id for i in comp) for comp in sorted(sccs, key=lambda c: units[c[0]].id if c else "")]
 
     # NDBG Onion-Peeling Layers (STAAT / Archimedes / US6725184):
     # Iteratively peel units that have at least one straight-line collision-free
@@ -794,15 +812,17 @@ def topological_linearize_dag(dag: dict, units: list[AssemblyNode], cache_dir: O
         if before in adjacency and after in adjacency:
             adjacency[before].append(after)
             indegree[after] += 1
-    unit_by_id = {u.id: u for u in units}
+    unit_idx_by_id = {u.id: i for i, u in enumerate(units)}
     out: list[str] = []
     while indegree:
         ready = [node for node, degree in indegree.items() if degree == 0]
         if not ready:
-            break
+            # Break cycle deterministically by minimum indegree then original unit order
+            min_deg = min(indegree.values())
+            ready = [node for node, degree in indegree.items() if degree == min_deg]
         ready.sort(key=lambda node: (
             score_candidate({
-                "role_tier_delta": float(units.index(unit_by_id[node])) if node in unit_by_id else 0.0,
+                "role_tier_delta": float(unit_idx_by_id.get(node, 0)),
                 "travel": 0.0,
             }, cache_dir=cache_dir),
             node,
@@ -811,6 +831,7 @@ def topological_linearize_dag(dag: dict, units: list[AssemblyNode], cache_dir: O
         out.append(node)
         del indegree[node]
         for nxt in adjacency[node]:
-            indegree[nxt] -= 1
+            if nxt in indegree:
+                indegree[nxt] -= 1
     return out
 

@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
+import threading
 from typing import Iterable, Optional
+
+from .core.io_utils import atomic_write_text
+
+_LOGGER = logging.getLogger(__name__)
+_DECISION_LOG_LOCK = threading.RLock()
 
 DECISION_LOG_SCHEMA_VERSION = 1
 DEFAULT_RETENTION_CAP = 500
@@ -21,49 +28,55 @@ def _log_path(cache_dir: Path) -> Path:
 
 def is_decision_logging_enabled(cache_dir: Path) -> bool:
     cfg_p = _config_path(cache_dir)
-    if not cfg_p.exists():
-        return False
-    try:
-        data = json.loads(cfg_p.read_text(encoding="utf-8"))
-        return bool(data.get("opt_in", False))
-    except Exception:
-        return False
+    with _DECISION_LOG_LOCK:
+        if not cfg_p.exists():
+            return False
+        try:
+            data = json.loads(cfg_p.read_text(encoding="utf-8"))
+            return bool(data.get("opt_in", False))
+        except Exception as exc:
+            _LOGGER.warning("Failed to read decision logger config %s: %s", cfg_p, exc)
+            return False
 
 
 def set_decision_logging_enabled(cache_dir: Path, enabled: bool) -> dict:
     cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "schema_version": DECISION_LOG_SCHEMA_VERSION,
-        "opt_in": bool(enabled),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    _config_path(cache_dir).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return payload
+    with _DECISION_LOG_LOCK:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": DECISION_LOG_SCHEMA_VERSION,
+            "opt_in": bool(enabled),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        atomic_write_text(_config_path(cache_dir), json.dumps(payload, indent=2))
+        return payload
 
 
 def clear_decision_logs(cache_dir: Path) -> dict:
     lp = _log_path(cache_dir)
-    removed = 0
-    if lp.exists():
-        lines = [ln for ln in lp.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        removed = len(lines)
-        lp.unlink()
-    return {"cleared": True, "removed_records": removed}
+    with _DECISION_LOG_LOCK:
+        removed = 0
+        if lp.exists():
+            lines = [ln for ln in lp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            removed = len(lines)
+            lp.unlink()
+        return {"cleared": True, "removed_records": removed}
 
 
 def read_decision_logs(cache_dir: Path) -> list[dict]:
     lp = _log_path(cache_dir)
-    if not lp.exists():
-        return []
-    out: list[dict] = []
-    for line in lp.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            try:
-                out.append(json.loads(line))
-            except Exception:
-                continue
-    return out
+    with _DECISION_LOG_LOCK:
+        if not lp.exists():
+            return []
+        out: list[dict] = []
+        for line in lp.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except Exception as exc:
+                    _LOGGER.warning("Skipping corrupt decision log line in %s: %s", lp, exc)
+                    continue
+        return out
 
 
 def log_approved_decision(
@@ -79,32 +92,33 @@ def log_approved_decision(
     retention_cap: int = DEFAULT_RETENTION_CAP,
 ) -> Optional[dict]:
     """Append a compact local decision record when opt-in is enabled. Does nothing when opted out."""
-    if not is_decision_logging_enabled(cache_dir):
-        return None
-    cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    human_edited = list(raw_unit_order) != list(final_unit_order)
-    record = {
-        "schema_version": DECISION_LOG_SCHEMA_VERSION,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "project_hash": str(project_hash),
-        "product_family": str(product_family or "unknown"),
-        "human_edited": human_edited,
-        "untouched_approval": not human_edited,
-        "run_spec": run_spec or {},
-        "raw_unit_order": list(raw_unit_order),
-        "final_unit_order": list(final_unit_order),
-        "precedence_edges": [list(e) for e in (precedence_edges or [])],
-        "correction_diff": correction_diff or {},
-    }
-    existing = read_decision_logs(cache_dir)
-    existing.append(record)
-    cap = max(1, int(retention_cap))
-    if len(existing) > cap:
-        existing = existing[-cap:]
-    lp = _log_path(cache_dir)
-    lp.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in existing), encoding="utf-8")
-    return record
+    with _DECISION_LOG_LOCK:
+        if not is_decision_logging_enabled(cache_dir):
+            return None
+        cache_dir = Path(cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        human_edited = list(raw_unit_order) != list(final_unit_order)
+        record = {
+            "schema_version": DECISION_LOG_SCHEMA_VERSION,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "project_hash": str(project_hash),
+            "product_family": str(product_family or "unknown"),
+            "human_edited": human_edited,
+            "untouched_approval": not human_edited,
+            "run_spec": run_spec or {},
+            "raw_unit_order": list(raw_unit_order),
+            "final_unit_order": list(final_unit_order),
+            "precedence_edges": [list(e) for e in (precedence_edges or [])],
+            "correction_diff": correction_diff or {},
+        }
+        existing = read_decision_logs(cache_dir)
+        existing.append(record)
+        cap = max(1, int(retention_cap))
+        if len(existing) > cap:
+            existing = existing[-cap:]
+        lp = _log_path(cache_dir)
+        atomic_write_text(lp, "".join(json.dumps(r, sort_keys=True) + "\n" for r in existing))
+        return record
 
 
 def replay_decision_pairs(

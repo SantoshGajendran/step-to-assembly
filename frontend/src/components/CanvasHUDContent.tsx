@@ -1,8 +1,7 @@
 import React from 'react';
 import { Eye, EyeOff, Layers } from 'lucide-react';
 import { HUDSlot } from './CanvasHUD';
-import type { AssemblyStep, SubassemblySpec } from '../types';
-import type { SelectionLevel } from './recording/RecordingToolbar';
+import type { AssemblyStep, SelectionLevel, SubassemblySpec } from '../types';
 
 interface Pick3dControlsState {
   activeStepNumber: number | null;
@@ -255,7 +254,7 @@ export function HudTopCenter({
           <button
             type="button"
             data-testid="canvas-mode-edit"
-            aria-pressed={!buildPlaybackMode}
+            aria-pressed={!buildPlaybackMode && !recordMode}
             onClick={onSetEditMode}
             title="Inspect and edit steps; double-click or press F to fit a part"
           >

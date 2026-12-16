@@ -131,19 +131,31 @@ def build_mounting_tree(
     unsupported: set[int] = set()
     warnings: list[str] = []
 
+    def _creates_parent_cycle(child: int, candidate_parent: int) -> bool:
+        cur: Optional[int] = candidate_parent
+        seen_p: set[int] = set()
+        while cur is not None:
+            if cur == child:
+                return True
+            if cur in seen_p:
+                return True
+            seen_p.add(cur)
+            cur = parent_by_idx.get(cur)
+        return False
+
     for child_idx in range(n):
         if child_idx == anchor_idx:
             continue
         if child_idx in confirmed_host_by_fastener:
             parent_idx = confirmed_host_by_fastener[child_idx]
-            parent_by_idx[child_idx] = parent_idx
-            reason_by_idx[child_idx] = "joint"
-            confidence_by_idx[child_idx] = 1.0
-            continue
+            if not _creates_parent_cycle(child_idx, parent_idx):
+                parent_by_idx[child_idx] = parent_idx
+                reason_by_idx[child_idx] = "joint"
+                confidence_by_idx[child_idx] = 1.0
+                continue
         parent_candidates = sorted(
-            holders[child_idx],
+            [p_idx for p_idx in holders[child_idx] if not _creates_parent_cycle(child_idx, p_idx)],
             key=lambda p_idx: (
-                # Enforce coarse base-first / closures-last: never parent an interior/structural part to a cover if another holder exists
                 1 if (mt_tiers.get(child_idx, TIER_INNER) < TIER_PANEL and mt_tiers.get(p_idx, TIER_INNER) >= TIER_PANEL) else 0,
                 0 if p_idx == anchor_idx else (1 if p_idx in mt_adj.get(child_idx, set()) else 2),
                 mt_tiers.get(p_idx, TIER_INNER),
@@ -157,9 +169,12 @@ def build_mounting_tree(
             reason_by_idx[child_idx] = "support"
             confidence_by_idx[child_idx] = 0.9 if has_direct_contact else 0.75
             continue
-        # Contact neighbor fallback when support holders are absent (anchor/structural contact over loose fallback)
         direct_contacts = sorted(
-            [nb for nb in mt_adj.get(child_idx, set()) if nb != child_idx and (nb == anchor_idx or holders[nb])],
+            [
+                nb
+                for nb in mt_adj.get(child_idx, set())
+                if nb != child_idx and (nb == anchor_idx or holders[nb]) and not _creates_parent_cycle(child_idx, nb)
+            ],
             key=lambda p_idx: (
                 0 if p_idx == anchor_idx else 1,
                 mt_tiers.get(p_idx, TIER_INNER),
@@ -174,10 +189,11 @@ def build_mounting_tree(
             continue
         if child_idx in unconfirmed_host_by_fastener:
             parent_idx = unconfirmed_host_by_fastener[child_idx]
-            parent_by_idx[child_idx] = parent_idx
-            reason_by_idx[child_idx] = "joint"
-            confidence_by_idx[child_idx] = 0.5
-            continue
+            if not _creates_parent_cycle(child_idx, parent_idx):
+                parent_by_idx[child_idx] = parent_idx
+                reason_by_idx[child_idx] = "joint"
+                confidence_by_idx[child_idx] = 0.5
+                continue
         parent_by_idx[child_idx] = anchor_idx
         reason_by_idx[child_idx] = "fallback"
         confidence_by_idx[child_idx] = 0.0
@@ -532,25 +548,26 @@ def solve_mounting_tree_sequence(
         if before_idx is not None and after_idx is not None:
             hard_before[after_idx].add(before_idx)
 
+    resolver: dict[str, set[int]] = {}
+    for idx, unit in enumerate(units):
+        for ref in (unit.id, unit.instance_path, unit.part_no):
+            if ref:
+                resolver.setdefault(ref, set()).add(idx)
+
     for constraint in sequence_constraints or []:
-        resolver: dict[str, int] = {}
-        for idx, unit in enumerate(units):
-            resolver[unit.id] = idx
-            resolver[unit.instance_path] = idx
-            resolver[unit.part_no] = idx
         if constraint.kind == "before":
-            before_idx = resolver.get(constraint.a_part_or_unit or "")
-            after_idx = resolver.get(constraint.b_part_or_unit or "")
-            if before_idx is not None and after_idx is not None:
-                hard_before[after_idx].add(before_idx)
+            before_idxs = resolver.get(constraint.a_part_or_unit or "", set())
+            after_idxs = resolver.get(constraint.b_part_or_unit or "", set())
+            for after_idx in after_idxs:
+                for before_idx in before_idxs:
+                    if before_idx != after_idx:
+                        hard_before[after_idx].add(before_idx)
         elif constraint.kind == "last":
-            last_indices = [
-                resolver[key]
-                for key in constraint.unit_or_part_nos
-                if key in resolver
-            ]
+            last_indices: set[int] = set()
+            for key in constraint.unit_or_part_nos:
+                last_indices.update(resolver.get(key, set()))
             for idx in active:
-                if idx not in set(last_indices):
+                if idx not in last_indices:
                     for last_idx in last_indices:
                         hard_before[last_idx].add(idx)
 
@@ -648,13 +665,10 @@ def solve_mounting_tree_sequence(
             if blockers < selected_blockers:
                 selected_idx, selected_dir, selected_free, selected_blockers = idx, rdir, False, blockers
 
-        if selected_idx is None:
+        if selected_idx is None or selected_dir is None:
             raise ValueError(
                 "Mounting-tree strategy conflict: no ready unit has a collision-clear insertion path."
             )
-
-        if selected_idx is None or selected_dir is None:
-            raise RuntimeError("Mounting-tree strategy produced no collision candidate.")
 
         active.remove(selected_idx)
         placed.add(selected_idx)

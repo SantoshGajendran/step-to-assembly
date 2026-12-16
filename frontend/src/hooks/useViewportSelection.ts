@@ -1,6 +1,5 @@
 import { useCallback, useState } from 'react';
-import type { SelectionLevel } from '../components/RecordSequencePanel';
-import type { AssemblyNode } from '../types';
+import type { AssemblyNode, SelectionLevel } from '../types';
 
 export function useViewportSelection(
   nodeById: Map<string, AssemblyNode>,

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { X } from 'lucide-react';
+import { previewBomImportFile } from '../api';
 import type { ImportResult, PartMeta } from '../types';
+import { ModalShell } from './ui/ModalShell';
 
 export interface BomPreviewData {
   matched: Array<{ csv_part_no: string; matched_part_no: string; role?: string | null }>;
@@ -27,48 +28,60 @@ export const BomMetaModal: React.FC<BomMetaModalProps> = ({
   onClose,
 }) => {
   const [bomPreviewData, setBomPreviewData] = useState<BomPreviewData | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  const handleClose = () => {
+    setBomPreviewData(null);
+    onClose();
+  };
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-      <div className="bg-white rounded-lg border border-slate-200 shadow-xl w-[640px] max-h-[82vh] flex flex-col p-4 text-xs space-y-3">
-        <div className="flex items-center justify-between">
-          <span className="font-bold text-sm text-[#0B2A4A]">BOM Enrichment &amp; Part Roles</span>
-          <div className="flex items-center gap-2">
-            <label className="px-2 py-1 rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 text-[11px] font-semibold text-[#0B2A4A] cursor-pointer">
-              Import CSV/XLSX
-              <input
-                type="file"
-                accept=".csv,.tsv,.xlsx"
-                className="hidden"
-                onChange={async (e) => {
-                  const f = e.target.files?.[0];
-                  if (!f) return;
-                  const fd = new FormData();
-                  fd.append('file', f);
-                  const resp = await fetch(`/api/project/${result.file_hash}/bom-import-preview-file`, {
-                    method: 'POST',
-                    body: fd,
-                  });
-                  if (resp.ok) {
-                    setBomPreviewData(await resp.json());
-                  }
-                  e.target.value = '';
-                }}
-              />
-            </label>
-            <button
-              type="button"
-              onClick={() => {
-                setBomPreviewData(null);
-                onClose();
-              }}
-              className="p-1 rounded hover:bg-slate-100 text-slate-500"
-              aria-label="Close"
-            >
-              <X size={15} />
-            </button>
-          </div>
+    <ModalShell
+      title="BOM Enrichment & Part Roles"
+      onClose={handleClose}
+      closeLabel="Close BOM metadata modal"
+      maxWidthClass="max-w-2xl"
+      bodyClassName="p-4 flex-1 overflow-y-auto text-xs space-y-3"
+      headerActions={
+        <label className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[11px] font-semibold text-[#0B2A4A] cursor-pointer">
+          Import CSV/XLSX
+          <input
+            type="file"
+            accept=".csv,.tsv,.xlsx"
+            className="hidden"
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (!f) return;
+              setImportError(null);
+              try {
+                const preview = await previewBomImportFile(result.file_hash, f);
+                setBomPreviewData(preview as unknown as BomPreviewData);
+              } catch (err) {
+                setImportError(err instanceof Error ? err.message : 'Failed to parse BOM file.');
+              }
+            }}
+          />
+        </label>
+      }
+      footer={
+        <button
+          type="button"
+          onClick={async () => {
+            if (dirty) await onSaveProject();
+            handleClose();
+          }}
+          className="px-3 py-1.5 rounded bg-[#0B2A4A] text-white font-semibold text-xs"
+        >
+          Save &amp; Close
+        </button>
+      }
+    >
+      {importError && (
+        <div className="p-2 rounded border border-red-200 bg-red-50 text-red-800 text-[11px]">
+          {importError}
         </div>
+      )}
 
         {bomPreviewData && (
           <div className="p-2 rounded border border-blue-200 bg-blue-50/70 space-y-1.5 text-[11px]">
@@ -217,19 +230,6 @@ export const BomMetaModal: React.FC<BomMetaModalProps> = ({
             </tbody>
           </table>
         </div>
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={async () => {
-              if (dirty) await onSaveProject();
-              onClose();
-            }}
-            className="px-3 py-1.5 rounded bg-[#0B2A4A] text-white font-semibold"
-          >
-            Save &amp; Close
-          </button>
-        </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

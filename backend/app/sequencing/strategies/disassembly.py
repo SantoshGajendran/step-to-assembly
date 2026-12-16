@@ -105,9 +105,6 @@ def _solve_disassembly_sequence(
     )
     holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, tolerance_mm)
     grouped_units = _apply_sequence_constraints(units, holders, holds, sequence_constraints or [])
-    for cluster in cluster_tightly_coupled_units(units, adj, geom, tolerance_mm):
-        if len(cluster) > 1:
-            grouped_units.append(cluster)
     for members in grouped_units:
         if members & active and members & fixed:
             raise ValueError(

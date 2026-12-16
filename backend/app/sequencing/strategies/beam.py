@@ -114,9 +114,8 @@ def _solve_beam_sequence(
     )
     holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, tolerance_mm)
     grouped_units = _apply_sequence_constraints(units, holders, holds, sequence_constraints or [])
-    for cluster in cluster_tightly_coupled_units(units, adj, geom, tolerance_mm):
-        if len(cluster) > 1:
-            grouped_units.append(cluster)
+    cluster_groups = [c for c in cluster_tightly_coupled_units(units, adj, geom, tolerance_mm) if len(c) > 1]
+    all_grouped_units = [*grouped_units, *cluster_groups]
 
     fastener_ids: set[str] = set()
     for joint in (settings.joints if settings is not None else []) or []:
@@ -136,13 +135,17 @@ def _solve_beam_sequence(
         for rem, placed, disassembly_order, cost in beam:
             held_count = {u: len(holds[u] & rem) for u in rem}
             eligible = [u for u in rem if held_count.get(u, 0) == 0]
-            eligible = [u for u in eligible if u not in fastener_indexes]
             if not eligible:
-                eligible = [u for u in rem if u not in fastener_indexes] or list(rem)
+                eligible = list(rem)
+            # In reverse disassembly, fasteners must be removed first so they install after their hosts.
+            fastener_eligible = [u for u in eligible if u in fastener_indexes]
+            if fastener_eligible and fastener_order == "batch_end":
+                eligible = fastener_eligible
             obstacles = rem | placed
             candidates = sorted(
                 eligible,
                 key=lambda u: (
+                    0 if u in fastener_indexes else 1,
                     -tiers[u],
                     not _is_removal_supported(u, obstacles, adj, anchor_idx),
                     -round(geom.units[u].u_mid, 2),
@@ -258,7 +261,6 @@ def _solve_beam_sequence(
             progress_cb=progress_cb,
             cancel_check=cancel_check,
         )
-        grouped_units = _apply_sequence_constraints(units, holders, holds, sequence_constraints or [])
         tail_order = list(reversed(best[2]))
         tail_steps = (
             _materialize_steps_from_order(
@@ -271,7 +273,7 @@ def _solve_beam_sequence(
                 min_parts_per_step,
                 max_parts_per_step,
                 tolerance_mm,
-                grouped_units,
+                all_grouped_units,
                 start_step_num + len(inner_steps),
                 step_source,
             )
@@ -287,7 +289,6 @@ def _solve_beam_sequence(
             combined_beam[0]["notes"] = f"{note} {trunc_tag}".strip()
         return combined_beam
     assembly_order = list(reversed(best[2]))
-    grouped_units = _apply_sequence_constraints(units, holders, holds, sequence_constraints or [])
     return _materialize_steps_from_order(
         assembly_order,
         units,
@@ -298,7 +299,7 @@ def _solve_beam_sequence(
         min_parts_per_step,
         max_parts_per_step,
         tolerance_mm,
-        grouped_units,
+        all_grouped_units,
         start_step_num,
         step_source,
     )

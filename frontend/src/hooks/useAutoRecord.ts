@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AutoRecordGranularity } from '../components/RecordSequencePanel';
 import type {
   AssemblyStep,
+  AutoRecordGranularity,
   CategoryProfileChoice,
   ImportResult,
   JobStatus,

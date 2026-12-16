@@ -10,8 +10,7 @@ import {
   SkipBack,
   SkipForward,
 } from 'lucide-react';
-import type { AssemblyStep } from '../types';
-import type { PlaybackOverlays } from './BuildPlaybackBar';
+import type { AssemblyStep, PlaybackOverlays } from '../types';
 
 export interface TimelineTransportProps {
   steps: AssemblyStep[];

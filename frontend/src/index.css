@@ -1071,6 +1071,10 @@ textarea:focus-visible {
 }
 
 @media (max-width: 1280px) {
+  .active-step-inspector {
+    width: 15.5rem;
+  }
+
   .app-header {
     gap: 6px;
     padding-right: 8px;

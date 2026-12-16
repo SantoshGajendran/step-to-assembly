@@ -11,6 +11,7 @@ from typing import Callable, Optional
 import numpy as np
 from OCP.Bnd import Bnd_Box
 from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
@@ -18,10 +19,10 @@ from OCP.Interface import Interface_Static
 from OCP.Quantity import Quantity_Color
 from OCP.STEPCAFControl import STEPCAFControl_Reader
 from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
-from OCP.TDataStd import TDataStd_Name
+from OCP.TDataStd import TDataStd_Name, TDataStd_NamedData
 from OCP.TDF import TDF_Label, TDF_LabelSequence, TDF_Tool
 from OCP.TDocStd import TDocStd_Document
-from OCP.TopAbs import TopAbs_SOLID
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_SHELL, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS, TopoDS_Shape
@@ -31,9 +32,13 @@ from OCP.XCAFDoc import (
     XCAFDoc_ColorSurf,
     XCAFDoc_ColorTool,
     XCAFDoc_DocumentTool,
+    XCAFDoc_Material,
+    XCAFDoc_MaterialTool,
 )
 
-from .models import AssemblyNode, BomLine, BoundingBox
+from .cad.brep_features import PrototypeBrepFeatures, extract_brep_features
+from .core.config import CACHE_DIR
+from .models import AssemblyNode, BomLine, BoundingBox, ExtractedMetadata
 
 PARSER_VERSION = 2
 
@@ -79,6 +84,107 @@ def _loc_to_matrix(loc: TopLoc_Location) -> np.ndarray:
         for c in range(4):
             mat[r, c] = trsf.Value(r + 1, c + 1)
     return mat
+
+
+def _extract_named_data_strings(lbl: TDF_Label) -> dict[str, str]:
+    """Read optional TDataStd_NamedData string attributes from a TDF_Label."""
+    out: dict[str, str] = {}
+    nd = TDataStd_NamedData()
+    try:
+        if not lbl.FindAttribute(TDataStd_NamedData.GetID_s(), nd):
+            return out
+        if not nd.HasStrings():
+            return out
+        container = nd.GetStringsContainer()
+        for item in container:
+            try:
+                key = item.Key().ToExtString().strip()
+                val = item.Value().ToExtString().strip()
+                if key and val:
+                    out[key.lower()] = val
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def _build_material_catalog(mat_tool) -> list[dict]:
+    """Read all XCAFDoc_Material entries from the document material table."""
+    catalog: list[dict] = []
+    try:
+        seqs = TDF_LabelSequence()
+        mat_tool.GetMaterialLabels(seqs)
+        for idx in range(1, seqs.Length() + 1):
+            ml = seqs.Value(idx)
+            mat_attr = XCAFDoc_Material()
+            if ml.FindAttribute(XCAFDoc_Material.GetID_s(), mat_attr):
+                name = mat_attr.GetName().ToCString().strip() if mat_attr.GetName() else ""
+                desc = mat_attr.GetDescription().ToCString().strip() if mat_attr.GetDescription() else ""
+                dens = float(mat_attr.GetDensity()) if mat_attr.GetDensity() else None
+                catalog.append({"name": name, "description": desc, "density": dens})
+    except Exception:
+        pass
+    return catalog
+
+
+def _extract_label_metadata(
+    label: TDF_Label,
+    ref_lbl: TDF_Label,
+    material_catalog: list[dict],
+) -> Optional[ExtractedMetadata]:
+    """Extract optional non-authoritative STEP XCAF metadata from occurrence and product labels."""
+    ref_name = _get_label_name(ref_lbl)
+    inst_name = _get_label_name(label)
+    product_name = ref_name or inst_name or None
+
+    props: dict[str, str] = {}
+    if ref_lbl != label:
+        props.update(_extract_named_data_strings(ref_lbl))
+    props.update(_extract_named_data_strings(label))
+
+    description = (
+        props.get("description")
+        or props.get("product_description")
+        or props.get("desc")
+        or None
+    )
+    revision = (
+        props.get("revision")
+        or props.get("rev")
+        or props.get("product_revision")
+        or None
+    )
+    material = props.get("material") or props.get("mat") or None
+    density: Optional[float] = None
+
+    for lbl in (label, ref_lbl):
+        try:
+            d = float(XCAFDoc_MaterialTool.GetDensityForShape_s(lbl))
+            if d > 0.0:
+                density = round(d, 6)
+                if not material:
+                    for entry in material_catalog:
+                        ed = entry.get("density")
+                        if ed is not None and (abs(float(ed) - d) <= 1e-4 or abs(float(ed) * 1e-3 - d) <= 1e-5) and entry.get("name"):
+                            material = entry["name"]
+                            if not description and entry.get("description"):
+                                description = entry["description"]
+                            break
+                break
+        except Exception:
+            continue
+
+    if not any([description, revision, material, density is not None, product_name]):
+        return None
+    return ExtractedMetadata(
+        product_name=product_name,
+        description=description,
+        revision=revision,
+        material=material,
+        density=density,
+        source="step_xcaf",
+    )
 
 
 def _get_color(color_tool, label: TDF_Label, ref_label: TDF_Label) -> Optional[list[float]]:
@@ -129,6 +235,63 @@ def _transform_bbox(
     )
 
 
+def _validate_prototype_shape(shape: TopoDS_Shape) -> list[dict]:
+    """Read-only B-Rep, solid, shell-closure, and edge validity checks per unique prototype."""
+    if shape.IsNull():
+        return [{"check_type": "brep_validity", "severity": "error", "message": "Shape is null."}]
+    issues: list[dict] = []
+    analyzer = BRepCheck_Analyzer(shape)
+    overall_valid = bool(analyzer.IsValid())
+    if not overall_valid:
+        issues.append({
+            "check_type": "brep_validity",
+            "severity": "error",
+            "message": "B-Rep topology check failed.",
+        })
+
+    solid_exp = TopExp_Explorer(shape, TopAbs_SOLID)
+    invalid_solids = 0
+    while solid_exp.More():
+        if not analyzer.IsValid(solid_exp.Current()):
+            invalid_solids += 1
+        solid_exp.Next()
+    if invalid_solids > 0:
+        issues.append({
+            "check_type": "solid_validity",
+            "severity": "error",
+            "message": f"{invalid_solids} invalid solid(s) detected.",
+        })
+
+    shell_exp = TopExp_Explorer(shape, TopAbs_SHELL)
+    open_shells = 0
+    while shell_exp.More():
+        sh = TopoDS.Shell_s(shell_exp.Current())
+        if not sh.Closed():
+            open_shells += 1
+        shell_exp.Next()
+    if open_shells > 0:
+        issues.append({
+            "check_type": "shell_closure",
+            "severity": "warning",
+            "message": f"{open_shells} open shell(s) detected (may be surface geometry).",
+        })
+
+    if not overall_valid:
+        edge_exp = TopExp_Explorer(shape, TopAbs_EDGE)
+        invalid_edges = 0
+        while edge_exp.More():
+            if not analyzer.IsValid(edge_exp.Current()):
+                invalid_edges += 1
+            edge_exp.Next()
+        if invalid_edges > 0:
+            issues.append({
+                "check_type": "edge_validity",
+                "severity": "warning",
+                "message": f"{invalid_edges} problematic edge(s) detected.",
+            })
+    return issues
+
+
 @dataclass
 class PrototypeShape:
     mesh_id: str
@@ -138,6 +301,8 @@ class PrototypeShape:
     volume_mm3: float
     local_bbox: Optional[tuple[np.ndarray, np.ndarray]]
     color: Optional[list[float]] = None
+    geometry_issues: list[dict] = field(default_factory=list)
+    brep_features: Optional[PrototypeBrepFeatures] = None
 
 
 @dataclass
@@ -184,12 +349,16 @@ def parse_step_file(
     reader = STEPCAFControl_Reader()
     reader.SetColorMode(True)
     reader.SetNameMode(True)
-    reader.SetLayerMode(False)
-    reader.SetGDTMode(False)
+    reader.SetLayerMode(True)
+    reader.SetGDTMode(True)
     reader.SetViewMode(False)
-    reader.SetPropsMode(False)
+    reader.SetPropsMode(True)
     reader.SetSHUOMode(False)
-    reader.SetMatMode(False)
+    reader.SetMatMode(True)
+    if hasattr(reader, "SetMetaMode"):
+        reader.SetMetaMode(True)
+    if hasattr(reader, "SetProductMetaMode"):
+        reader.SetProductMetaMode(True)
 
     status = reader.ReadFile(str(step_path))
     if status != IFSelect_RetDone:
@@ -204,6 +373,8 @@ def parse_step_file(
 
     shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     color_tool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
+    mat_tool = XCAFDoc_DocumentTool.MaterialTool_s(doc.Main())
+    material_catalog = _build_material_catalog(mat_tool)
 
     roots = TDF_LabelSequence()
     shape_tool.GetFreeShapes(roots)
@@ -232,6 +403,8 @@ def parse_step_file(
                 volume_mm3=vol,
                 local_bbox=lbox,
                 color=color,
+                geometry_issues=_validate_prototype_shape(shape),
+                brep_features=extract_brep_features(shape, mesh_id, volume_mm3=vol, local_bbox=lbox, cache_dir=CACHE_DIR),
             )
         return prototypes[entry]
 
@@ -254,6 +427,7 @@ def parse_step_file(
         step_name = ref_name or inst_name
         part_no = normalize_part_no(step_name)
         color = _get_color(color_tool, label, ref_lbl)
+        extracted_meta = _extract_label_metadata(label, ref_lbl, material_catalog)
 
         is_asm = shape_tool.IsAssembly_s(ref_lbl)
         children_nodes: list[AssemblyNode] = []
@@ -287,6 +461,8 @@ def parse_step_file(
                         volume_mm3=c_vol,
                         local_bbox=c_lbox,
                         color=color,
+                        geometry_issues=_validate_prototype_shape(solid),
+                        brep_features=extract_brep_features(solid, c_mid, volume_mm3=c_vol, local_bbox=c_lbox, cache_dir=CACHE_DIR),
                     )
                     c_node = AssemblyNode(
                         id=cid,
@@ -318,6 +494,7 @@ def parse_step_file(
                     volume_mm3=round(proto.volume_mm3, 3),
                     bbox=_transform_bbox(proto.local_bbox, world_mat),
                     mesh_id=proto.mesh_id,
+                    extracted_metadata=extracted_meta,
                     children=[],
                 )
                 children_nodes.append(c_node)
@@ -361,6 +538,7 @@ def parse_step_file(
             volume_mm3=round(vol, 3),
             bbox=bbox,
             mesh_id=mesh_id,
+            extracted_metadata=extracted_meta,
             children=children_nodes,
         )
         if node_type == "part":
@@ -396,6 +574,8 @@ def parse_step_file(
                 volume_mm3=c_vol,
                 local_bbox=c_lbox,
                 color=target.color,
+                geometry_issues=_validate_prototype_shape(solid),
+                brep_features=extract_brep_features(solid, c_mid, volume_mm3=c_vol, local_bbox=c_lbox, cache_dir=CACHE_DIR),
             )
             c_node = AssemblyNode(
                 id=cid,
@@ -408,6 +588,7 @@ def parse_step_file(
                 volume_mm3=round(c_vol, 3),
                 bbox=_transform_bbox(c_lbox, w_mat),
                 mesh_id=c_mid,
+                extracted_metadata=target.extracted_metadata,
                 children=[],
             )
             split_nodes.append(c_node)

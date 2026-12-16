@@ -68,8 +68,17 @@ export const SubassemblyPanel: React.FC<{
         return (
           <div
             key={subKey}
+            role="button"
+            tabIndex={0}
+            aria-pressed={isActive}
             onClick={() => onSelectSubassembly(sub)}
-            className={`p-2.5 rounded-lg border cursor-pointer transition-all ${
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onSelectSubassembly(sub);
+              }
+            }}
+            className={`p-2.5 rounded-lg border cursor-pointer transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3F7CCB] ${
               isActive
                 ? 'border-[#3F7CCB] bg-blue-50/70 shadow-sm'
                 : 'border-slate-200 bg-white hover:border-slate-300'

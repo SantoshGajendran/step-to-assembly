@@ -75,7 +75,23 @@ function startBackend(port) {
     ['-m', 'uvicorn', 'app.main:app', '--app-dir', backendDir, '--host', '127.0.0.1', '--port', String(port)],
     { stdio: 'pipe', windowsHide: true, env }
   );
-  backendProc.stderr.on('data', (d) => console.error('[backend]', d.toString()));
+  // Drain stdout continuously so Windows/Node pipe buffers never fill and deadlock uvicorn.
+  if (backendProc.stdout) {
+    backendProc.stdout.on('data', (d) => {
+      if (!app.isPackaged) console.log('[backend]', d.toString().trimEnd());
+    });
+  }
+  if (backendProc.stderr) {
+    backendProc.stderr.on('data', (d) => console.error('[backend]', d.toString().trimEnd()));
+  }
+  backendProc.on('error', (err) => {
+    console.error('[backend] Failed to spawn backend process:', err);
+  });
+  backendProc.on('exit', (code, signal) => {
+    if (code !== null && code !== 0) {
+      console.error(`[backend] Process exited unexpectedly (code=${code}, signal=${signal})`);
+    }
+  });
 }
 
 function stopBackend() {
@@ -112,7 +128,7 @@ if (!gotSingleInstanceLock) {
     }
   });
 
-  app.whenReady().then(async () => {
+  async function createAppWindow() {
     serverPort = await findFreePort();
     startBackend(serverPort);
     await waitForHealth(serverPort);
@@ -128,12 +144,37 @@ if (!gotSingleInstanceLock) {
       },
     });
     mainWindow.setMenuBarVisibility(false);
-    mainWindow.loadURL(`http://127.0.0.1:${serverPort}/`);
+    mainWindow.on('closed', () => {
+      mainWindow = null;
+    });
+    await mainWindow.loadURL(`http://127.0.0.1:${serverPort}/`);
+  }
+
+  app.whenReady()
+    .then(createAppWindow)
+    .catch((err) => {
+      console.error('[desktop] Startup failed:', err);
+      dialog.showErrorBox(
+        'STEP-to-Assembly Failed to Start',
+        `Unable to start local backend service.\n\n${err && err.message ? err.message : String(err)}`
+      );
+      stopBackend();
+      app.quit();
+    });
+
+  app.on('activate', () => {
+    if (!mainWindow) {
+      createAppWindow().catch((err) => {
+        console.error('[desktop] Window restore failed:', err);
+      });
+    }
   });
 }
 
 app.on('before-quit', stopBackend);
 app.on('window-all-closed', () => {
-  stopBackend();
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin') {
+    stopBackend();
+    app.quit();
+  }
 });

@@ -69,7 +69,7 @@ export interface SequenceStagePanelProps {
   onOpenReviewStage: () => void;
   onUndo: () => void;
   onRedo: () => void;
-  onStartNewStep: () => void;
+  onStartNewStep: (insertAt?: number) => void;
   onInsertNode: (node: AssemblyNode, stepIdx: number) => void;
   onAutoRecord: (mode: 'full' | 'remaining', granularity: AutoRecordGranularity, strategyOverride?: SequenceStrategyChoice) => void;
   onGroupFastener: (partNo: string) => void;
@@ -368,6 +368,17 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
             <div data-testid="provenance-status-strip" className="flex flex-wrap gap-1 text-[10px] font-semibold">
               {provenance && (
                 <>
+                  <span
+                    className={`px-1.5 py-0.5 rounded border ${
+                      provenance.generation_state === 'valid'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : provenance.generation_state === 'needs_review'
+                          ? 'bg-amber-50 border-amber-200 text-amber-800'
+                          : 'bg-red-50 border-red-200 text-red-800'
+                    }`}
+                  >
+                    State: {provenance.generation_state}
+                  </span>
                   <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[#0B2A4A]">
                     Strategy: {provenance.strategy_conformance}
                   </span>
@@ -492,6 +503,24 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
             onGroupFastener={onGroupFastener}
             onWatchPlayback={onWatchPlayback}
           />
+        </div>
+      )}
+
+      {tab === 'steps' && result.sequence_match_report && (
+        <div className="px-3 py-1.5 border-b border-blue-200 bg-blue-50/70 text-[11px] text-[#0B2A4A] flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+          <span className="font-semibold">
+            Carry-over match: {result.sequence_match_report.matched_count} matched
+          </span>
+          {result.sequence_match_report.new_parts.length > 0 && (
+            <span className="text-blue-700 font-medium">
+              +{result.sequence_match_report.new_parts.length} new part(s)
+            </span>
+          )}
+          {result.sequence_match_report.missing_parts.length > 0 && (
+            <span className="text-amber-800 font-medium">
+              −{result.sequence_match_report.missing_parts.length} missing part(s)
+            </span>
+          )}
         </div>
       )}
 

@@ -286,14 +286,14 @@
     </div>
 
     <div class="disclaimer">
-      <div>PRELIMINARY - sequence inferred from 3D model geometry; verify against engineering before release.</div>
-      <div>Blue = parts installed in this step (shown exploded with arrow of install direction). Grey = previously installed.</div>
+      <div id="discPrelim">PRELIMINARY - sequence inferred from 3D model geometry; verify against engineering before release.</div>
+      <div id="discLegend">Blue = parts installed in this step (shown exploded with arrow of install direction). Grey = previously installed.</div>
     </div>
 
     <div class="title-block">
-      <div class="tb-cell"><span class="tb-lbl">ASSEMBLY</span><span id="tbAsm" class="tb-val-lg"></span></div>
+      <div class="tb-cell"><span id="tbAsmLbl" class="tb-lbl">ASSEMBLY</span><span id="tbAsm" class="tb-val-lg"></span></div>
       <div class="tb-cell"><span id="tbDocLbl" class="tb-lbl">SOURCE</span><span id="tbSrc" class="tb-val-md"></span></div>
-      <div class="tb-cell"><span class="tb-lbl">SHEET</span><span id="tbSheet" class="tb-val-lg"></span></div>
+      <div class="tb-cell"><span id="tbSheetLbl" class="tb-lbl">SHEET</span><span id="tbSheet" class="tb-val-lg"></span></div>
       <div class="tb-cell">
         <div class="tb-org-row">
           <img id="tbLogo" class="tb-logo" alt="" style="display:none" />
@@ -521,14 +521,20 @@
         notesBox.style.display = 'none';
       }
 
-      // Title block (D3 + D5)
+      // Title block & disclaimer (D3 + D5 + i18n)
+      document.getElementById('discPrelim').textContent = L.disclaimer_prelim || 'PRELIMINARY - sequence inferred from 3D model geometry; verify against engineering before release.';
+      document.getElementById('discLegend').textContent = L.disclaimer_legend || 'Blue = parts installed in this step (shown exploded with arrow of install direction). Grey = previously installed.';
+      document.getElementById('tbAsmLbl').textContent = L.title_block_assembly || 'ASSEMBLY';
       document.getElementById('tbAsm').textContent = spec.assembly_name || '';
       const docTag = [
         spec.doc_number ? `${L.doc_no || 'Doc No.'}: ${spec.doc_number}` : '',
         spec.revision ? `${L.rev || 'Rev'} ${spec.revision}` : '',
       ].filter(Boolean).join('  |  ');
-      document.getElementById('tbDocLbl').textContent = docTag ? 'DOC / REV' : 'SOURCE';
+      document.getElementById('tbDocLbl').textContent = docTag
+        ? (L.title_block_doc_rev || 'DOC / REV')
+        : (L.title_block_source || 'SOURCE');
       document.getElementById('tbSrc').textContent = docTag || spec.filename || '';
+      document.getElementById('tbSheetLbl').textContent = L.title_block_sheet || 'SHEET';
       const sheetTmpl = L.sheet_of || '{sheet} OF {total}';
       document.getElementById('tbSheet').textContent = sheetTmpl
         .replace('{sheet}', String(spec.sheet_num))
@@ -542,10 +548,10 @@
         tbLogo.removeAttribute('src');
       }
       document.getElementById('tbOrg').textContent = spec.company_name
-        ? `${spec.company_name} — ASSEMBLY SEQUENCE`
-        : 'STEP-BY-STEP ASSEMBLY SEQUENCE';
-      document.getElementById('tbDate').textContent = `DATE  ${spec.date_str}`;
-      document.getElementById('tbUnits').textContent = `UNITS  ${spec.units}`;
+        ? `${spec.company_name} — ${L.title_block_org_suffix || 'ASSEMBLY SEQUENCE'}`
+        : (L.title_block_org_default || 'STEP-BY-STEP ASSEMBLY SEQUENCE');
+      document.getElementById('tbDate').textContent = `${L.title_block_date || 'DATE'}  ${spec.date_str}`;
+      document.getElementById('tbUnits').textContent = `${L.title_block_units || 'UNITS'}  ${spec.units}`;
 
       if (spec.kind === 'bom_cont' || !spec.instances || spec.instances.length === 0) {
         document.getElementById('viewImg').removeAttribute('src');

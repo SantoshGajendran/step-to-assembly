@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+import threading
 from typing import Iterable
 
 import numpy as np
 
+from .core.io_utils import atomic_write_text
+
 N_BUCKETS = 512
+_OVERRIDE_LOCK = threading.RLock()
 
 
 def normalize_part_no(part_no: str) -> str:
@@ -69,7 +73,6 @@ def normalized_dense_features(raw_rows: Iterable[dict[str, float]]) -> list[list
 
 def record_override(cache_dir: Path, part_no: str, instance_path: str, role: str, anchor_unit_id: str = "") -> dict:
     cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / "classifier_overrides.jsonl"
     row = {
         "normalized_part_no": normalize_part_no(part_no),
@@ -77,58 +80,11 @@ def record_override(cache_dir: Path, part_no: str, instance_path: str, role: str
         "role": role,
         "anchor_unit_id": anchor_unit_id,
     }
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True) + "\n")
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if len(rows) % 5 == 0:
-        retrain_weightless(rows)
+    with _OVERRIDE_LOCK:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        atomic_write_text(path, existing + json.dumps(row, sort_keys=True) + "\n")
     return row
-
-
-def retrain_weightless(rows: list[dict]) -> dict:
-    # Stable batch ridge placeholder; sparse text remains fixed-size and SGD is never used.
-    roles = sorted({str(r.get("role", "")) for r in rows if r.get("role")})
-    return {"role_classes": roles, "override_count": len(rows)}
-
-
-def feature_vector(text: str, dense: dict[str, float]) -> np.ndarray:
-    return np.concatenate((text_features(text), np.asarray([
-        float(dense.get("log_volume", 0.0)),
-        float(dense.get("u_min", 0.0)),
-        float(dense.get("u_max", 0.0)),
-        float(dense.get("rel_footprint", 0.0)),
-        float(dense.get("fill_ratio", 0.0)),
-        float(dense.get("horiz_span", 0.0)),
-        float(dense.get("adj_degree", 0.0)),
-        float(dense.get("above_below", 0.0)),
-    ], dtype=np.float64)))
-
-
-def suggest_inputs(units, geom=None, adj=None) -> dict:
-    suggested_anchor = ""
-    if units:
-        candidates = list(units)
-        if geom is not None:
-            suggested_anchor = max(
-                (getattr(u, "id", "") for u in candidates),
-                key=lambda uid: sum(
-                    1 for i, u in enumerate(candidates)
-                    if getattr(u, "id", "") == uid and adj is not None and uid in adj
-                ),
-                default="",
-            )
-        else:
-            suggested_anchor = max(
-                candidates,
-                key=lambda u: float(getattr(u, "volume_mm3", 0.0) or 0.0),
-                default=candidates[0] if candidates else None,
-            )
-            suggested_anchor = getattr(suggested_anchor, "id", "")
-    return {
-        "suggested_anchor_unit_id": suggested_anchor,
-        "suggested_role_overrides": {},
-        "confidences": {},
-    }
 
 
 def apply_override_memory(
@@ -165,6 +121,139 @@ _TOKEN_ROLE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+_STANDARD_DESIGNATION_RULES: tuple[tuple[re.Pattern[str], str, str, str, float, str], ...] = (
+    # (pattern, part_type, assembly_role, confidence_tier, heuristic_score, evidence_tag)
+    (re.compile(r"(?<![a-z0-9])(?:din[\s_-]*912|iso[\s_-]*4762)(?![a-z0-9])", re.I), "socket_head_cap_screw", "fastener", "high", 0.90, "standard_designation:DIN912/ISO4762"),
+    (re.compile(r"(?<![a-z0-9])(?:din[\s_-]*933|din[\s_-]*931|iso[\s_-]*4017|iso[\s_-]*4014)(?![a-z0-9])", re.I), "hex_bolt", "fastener", "high", 0.90, "standard_designation:DIN933/ISO4017"),
+    (re.compile(r"(?<![a-z0-9])(?:din[\s_-]*934|din[\s_-]*985|iso[\s_-]*4032)(?![a-z0-9])", re.I), "hex_nut", "fastener", "high", 0.90, "standard_designation:DIN934/ISO4032"),
+    (re.compile(r"(?<![a-z0-9])(?:din[\s_-]*125|din[\s_-]*127|iso[\s_-]*7089)(?![a-z0-9])", re.I), "washer", "fastener", "high", 0.90, "standard_designation:DIN125/ISO7089"),
+    (re.compile(r"(?<![a-z0-9])(?:din[\s_-]*7991|iso[\s_-]*10642)(?![a-z0-9])", re.I), "countersunk_screw", "fastener", "high", 0.90, "standard_designation:DIN7991/ISO10642"),
+    (re.compile(r"(?<![a-z0-9])(?:din[\s_-]*916|iso[\s_-]*4029)(?![a-z0-9])", re.I), "set_screw", "fastener", "high", 0.90, "standard_designation:DIN916/ISO4029"),
+    (re.compile(r"(?<![a-z0-9])(?:din[\s_-]*471|din[\s_-]*472)(?![a-z0-9])", re.I), "circlip", "fastener", "high", 0.90, "standard_designation:DIN471/472"),
+    (re.compile(r"(?<![a-z0-9])(?:brg|bearing|skf|fag|nsk|ntn|timken)[\s_-]*\d{3,5}(?![a-z0-9])", re.I), "bearing", "inner", "high", 0.90, "standard_designation:bearing_prefix"),
+    (re.compile(r"(?<![a-z0-9])m(?:[1-9]\d?)(?:x\d+(?:\.\d+)?)?(?:x\d+(?:\.\d+)?)(?![a-z0-9])", re.I), "metric_fastener", "fastener", "medium", 0.75, "metric_thread_designation"),
+    (re.compile(r"(?<![a-z0-9])(?:mtr|motor)(?![a-z0-9])", re.I), "motor", "inner", "medium", 0.70, "designation_keyword:motor"),
+    (re.compile(r"(?<![a-z0-9])(?:shaft|spindle|axle)(?![a-z0-9])", re.I), "shaft", "inner", "medium", 0.70, "designation_keyword:shaft"),
+    (re.compile(r"(?<![a-z0-9])(?:gear|pinion|sprocket|pulley)(?![a-z0-9])", re.I), "gear", "inner", "medium", 0.70, "designation_keyword:gear"),
+    (re.compile(r"(?<![a-z0-9])(?:bracket|gusset|mount)(?![a-z0-9])", re.I), "bracket", "upright", "medium", 0.65, "designation_keyword:bracket"),
+)
+
+_BARE_BEARING_CODE_RE = re.compile(r"^(?:6[0-3]\d{2})(?:[-_ ]?(?:2rs|zz|z|rs|2z))?$", re.I)
+
+
+def classify_part_with_evidence(
+    part_no: str,
+    step_name: str = "",
+    role_overrides: dict[str, str] | None = None,
+    override_rows: Iterable[dict] = (),
+) -> dict:
+    """
+    Deterministic explainable part classifier separating `part_type` from `assembly_role`.
+    Uses rule-based confidence tiers (not calibrated probabilities) and preserves explicit/confirmed overrides.
+    """
+    explicit = dict(role_overrides or {})
+    pn = (part_no or "").strip()
+    sn = (step_name or "").strip()
+    norm_pn = normalize_part_no(pn)
+
+    for key in (pn, sn, norm_pn):
+        if key and key in explicit:
+            role = str(explicit[key]).lower()
+            return {
+                "part_type": role,
+                "assembly_role": role,
+                "source": "explicit_exact",
+                "confidence_tier": "confirmed",
+                "confidence": 1.0,
+                "confirmed": True,
+                "evidence": [f"explicit_role_override:{key}"],
+            }
+
+    prefixes = [
+        (k, v)
+        for k, v in explicit.items()
+        if (pn and pn.startswith(k)) or (sn and sn.startswith(k)) or (norm_pn and norm_pn.startswith(k))
+    ]
+    if prefixes:
+        best_prefix = sorted(prefixes, key=lambda kv: len(kv[0]), reverse=True)[0]
+        role = str(best_prefix[1]).lower()
+        return {
+            "part_type": role,
+            "assembly_role": role,
+            "source": "explicit_prefix",
+            "confidence_tier": "confirmed",
+            "confidence": 1.0,
+            "confirmed": True,
+            "evidence": [f"explicit_prefix_override:{best_prefix[0]}"],
+        }
+
+    norm_key = norm_pn.lower()
+    for row in override_rows:
+        r_pn = normalize_part_no(str(row.get("normalized_part_no", ""))).lower()
+        r_role = str(row.get("role", "")).lower()
+        if norm_key and r_pn == norm_key and r_role:
+            return {
+                "part_type": str(row.get("part_type") or r_role).lower(),
+                "assembly_role": r_role,
+                "source": "override_memory",
+                "confidence_tier": "confirmed",
+                "confidence": 1.0,
+                "confirmed": True,
+                "evidence": [f"override_memory:{norm_key}"],
+            }
+
+    text = f"{pn} {sn}".strip()
+    for pat, ptype, role, tier, score, ev in _STANDARD_DESIGNATION_RULES:
+        if pat.search(text):
+            return {
+                "part_type": ptype,
+                "assembly_role": role,
+                "source": "standard_designation",
+                "confidence_tier": tier,
+                "confidence": score,
+                "confirmed": False,
+                "evidence": [ev],
+            }
+
+    # Bare 4-digit bearing code only when standalone (not e.g. PART_6205)
+    for candidate in (pn, sn, norm_pn):
+        if candidate and _BARE_BEARING_CODE_RE.match(candidate):
+            return {
+                "part_type": "bearing",
+                "assembly_role": "inner",
+                "source": "standard_designation",
+                "confidence_tier": "low",
+                "confidence": 0.45,
+                "confirmed": False,
+                "evidence": [f"possible_bearing_designation:{candidate}"],
+            }
+
+    text_l = text.lower()
+    tokens = set(re.findall(r"[a-z0-9]+", text_l))
+    for role_name, keywords in _TOKEN_ROLE_KEYWORDS:
+        matched_kws = [kw for kw in keywords if kw in tokens or ("_" in kw and kw in text_l)]
+        if matched_kws:
+            return {
+                "part_type": matched_kws[0],
+                "assembly_role": role_name,
+                "source": "token_keyword",
+                "confidence_tier": "medium",
+                "confidence": 0.60,
+                "confirmed": False,
+                "evidence": [f"token_keyword:{matched_kws[0]}"],
+            }
+
+    return {
+        "part_type": "unknown",
+        "assembly_role": "inner",
+        "source": "default_inner",
+        "confidence_tier": "none",
+        "confidence": 0.0,
+        "confirmed": False,
+        "evidence": [],
+    }
+
+
 def predict_role_token_baseline(
     part_no: str,
     step_name: str = "",
@@ -176,39 +265,118 @@ def predict_role_token_baseline(
       1. Exact explicit role_overrides (never overridden)
       2. Longest prefix explicit role_overrides
       3. Historical normalized override memory
-      4. Descriptive token keyword baseline
+      4. Standard designation rules
+      5. Descriptive token keyword baseline
     Returns (predicted_role, source).
     """
-    explicit = dict(role_overrides or {})
-    pn = (part_no or "").strip()
-    sn = (step_name or "").strip()
-    norm_pn = normalize_part_no(pn)
-    for key in (pn, sn, norm_pn):
-        if key and key in explicit:
-            return str(explicit[key]).lower(), "explicit_exact"
+    res = classify_part_with_evidence(
+        part_no=part_no,
+        step_name=step_name,
+        role_overrides=role_overrides,
+        override_rows=override_rows,
+    )
+    return str(res["assembly_role"]), str(res["source"])
 
-    prefixes = [
-        (k, v)
-        for k, v in explicit.items()
-        if (pn and pn.startswith(k)) or (sn and sn.startswith(k)) or (norm_pn and norm_pn.startswith(k))
-    ]
-    if prefixes:
-        best_prefix = sorted(prefixes, key=lambda kv: len(kv[0]), reverse=True)[0]
-        return str(best_prefix[1]).lower(), "explicit_prefix"
 
-    norm_key = norm_pn.lower()
-    for row in override_rows:
-        r_pn = normalize_part_no(str(row.get("normalized_part_no", ""))).lower()
-        r_role = str(row.get("role", "")).lower()
-        if norm_key and r_pn == norm_key and r_role:
-            return r_role, "override_memory"
+def _fingerprint_similarity(fp_a: dict, fp_b: dict) -> float:
+    """Compute bounded [0, 1] similarity between two transform-invariant shape fingerprints."""
+    def _rel_sim(va: float, vb: float) -> float:
+        denom = max(abs(va), abs(vb), 1e-6)
+        return max(0.0, 1.0 - abs(va - vb) / denom)
 
-    text = f"{pn} {sn}".lower()
-    tokens = set(re.findall(r"[a-z0-9]+", text))
-    for role_name, keywords in _TOKEN_ROLE_KEYWORDS:
-        if any(kw in tokens or kw in text for kw in keywords):
-            return role_name, "token_keyword"
-    return "inner", "default_inner"
+    scores: list[tuple[float, float]] = []  # (weight, score)
+    va, vb = float(fp_a.get("volume_mm3", 0.0)), float(fp_b.get("volume_mm3", 0.0))
+    if va > 0 or vb > 0:
+        scores.append((0.20, _rel_sim(va, vb)))
+    aa, ab = float(fp_a.get("surface_area_mm2", 0.0)), float(fp_b.get("surface_area_mm2", 0.0))
+    if aa > 0 or ab > 0:
+        scores.append((0.20, _rel_sim(aa, ab)))
+
+    da = fp_a.get("sorted_bbox_mm") or []
+    db = fp_b.get("sorted_bbox_mm") or []
+    if len(da) == 3 and len(db) == 3:
+        dim_sim = sum(_rel_sim(float(x), float(y)) for x, y in zip(da, db)) / 3.0
+        scores.append((0.20, dim_sim))
+
+    ia = fp_a.get("inertia_ratios") or []
+    ib = fp_b.get("inertia_ratios") or []
+    if len(ia) == 3 and len(ib) == 3:
+        iner_sim = sum(max(0.0, 1.0 - abs(float(x) - float(y))) for x, y in zip(ia, ib)) / 3.0
+        scores.append((0.15, iner_sim))
+
+    ha = fp_a.get("face_hist") or {}
+    hb = fp_b.get("face_hist") or {}
+    if ha and hb:
+        l1 = sum(abs(float(ha.get(k, 0.0)) - float(hb.get(k, 0.0))) for k in ("plane", "cylinder", "cone", "torus", "sphere", "other"))
+        scores.append((0.15, max(0.0, 1.0 - 0.5 * l1)))
+
+    hc_a, hc_b = int(fp_a.get("hole_count", 0)), int(fp_b.get("hole_count", 0))
+    hd_a = [float(x) for x in (fp_a.get("hole_diameters_mm") or [])]
+    hd_b = [float(x) for x in (fp_b.get("hole_diameters_mm") or [])]
+    if hc_a == 0 and hc_b == 0:
+        hole_sim = 1.0
+    elif hc_a != hc_b:
+        hole_sim = max(0.0, 1.0 - abs(hc_a - hc_b) / max(hc_a, hc_b)) * 0.5
+    else:
+        n_hd = min(len(hd_a), len(hd_b))
+        hole_sim = (sum(_rel_sim(hd_a[i], hd_b[i]) for i in range(n_hd)) / n_hd) if n_hd > 0 else 1.0
+    scores.append((0.10, hole_sim))
+
+    w_sum = sum(w for w, _ in scores)
+    return round(sum(w * s for w, s in scores) / max(w_sum, 1e-9), 4) if scores else 0.0
+
+
+def suggest_role_by_shape_similarity(
+    query_fingerprint: dict,
+    reference_records: Iterable[dict],
+    *,
+    min_similarity: float = 0.90,
+    min_margin: float = 0.05,
+) -> dict | None:
+    """
+    Suggest a part classification from engineer-confirmed shape fingerprints only.
+    Never acts as an override (`confirmed=False`); enforces both threshold and top-2 margin gating.
+    """
+    scored: list[tuple[float, dict]] = []
+    for ref in reference_records:
+        if ref.get("confirmed") is not True:
+            continue
+        ref_fp = ref.get("fingerprint")
+        role = str(ref.get("assembly_role") or ref.get("role") or "").lower()
+        if not isinstance(ref_fp, dict) or not role:
+            continue
+        sim = _fingerprint_similarity(query_fingerprint, ref_fp)
+        scored.append((sim, {**ref, "assembly_role": role}))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_sim, best_ref = scored[0]
+    if best_sim < float(min_similarity):
+        return None
+
+    best_role = best_ref["assembly_role"]
+    best_ptype = str(best_ref.get("part_type") or best_role).lower()
+    second_distinct_sim = max(
+        (s for s, r in scored[1:] if r["assembly_role"] != best_role or str(r.get("part_type") or "").lower() != best_ptype),
+        default=0.0,
+    )
+    if second_distinct_sim > 0.0 and (best_sim - second_distinct_sim) < float(min_margin):
+        return None
+
+    return {
+        "part_type": best_ptype,
+        "assembly_role": best_role,
+        "source": "shape_similarity",
+        "confidence_tier": "medium" if best_sim >= 0.95 else "low",
+        "confidence": best_sim,
+        "confirmed": False,
+        "matched_reference_part_no": best_ref.get("part_no", ""),
+        "evidence": [
+            f"shape_similarity:{best_sim:.3f}",
+            f"matched_confirmed_ref:{best_ref.get('part_no') or best_ref.get('mesh_id') or 'ref'}",
+        ],
+    }
 
 
 def evaluate_role_classifier_with_bootstrap(

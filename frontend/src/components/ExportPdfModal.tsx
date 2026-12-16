@@ -8,26 +8,14 @@ import {
   Globe,
   Image,
   Layers,
-  X,
 } from 'lucide-react';
 import type { AssemblyStep, BuildVariant, ExportReadinessReport, ImportResult, JobStatus, ProjectSettings } from '../types';
+import { downloadCanvasSnapshot } from '../utils/canvasCapture';
 import { saveUserPreferences } from '../utils/preferences';
-
-declare global {
-  interface Window {
-    electronAPI?: {
-      selectFolder: () => Promise<string | null>;
-    };
-  }
-}
-
-interface Estimate3D {
-  quality: 'low' | 'medium' | 'high';
-  unique_triangles: number;
-  instanced_triangles: number;
-  estimated_size_mb: number;
-  warning?: string | null;
-}
+import { ExportReadinessBanner } from './export/ExportReadinessBanner';
+import { StaticSheetOptions } from './export/StaticSheetOptions';
+import { Estimate3D, ThreeDPdfOptions } from './export/ThreeDPdfOptions';
+import { ModalShell } from './ui/ModalShell';
 
 interface SheetPlanPreview {
   total_sheets: number;
@@ -82,6 +70,18 @@ export const ExportPdfModal: React.FC<{
   const selectedVariant = variantsList.find((v) => v.variant_id === selectedVariantId) ?? null;
 
   const liveRecorded = recordedSteps ?? result.recorded_sequence?.steps ?? [];
+  const isEditingSelectedVariant = Boolean(
+    selectedVariant && selectedVariant.variant_id === (activeVariantId || variantsList[0]?.variant_id)
+  );
+  const liveSelectedVariantSteps = useMemo(() => {
+    if (!selectedVariant) {
+      return activeSequenceSource === 'recorded' ? liveRecorded : result.steps;
+    }
+    if (isEditingSelectedVariant) {
+      return selectedVariant.is_baseline ? result.steps : liveRecorded.length > 0 ? liveRecorded : selectedVariant.steps;
+    }
+    return selectedVariant.steps;
+  }, [selectedVariant, isEditingSelectedVariant, activeSequenceSource, result.steps, liveRecorded]);
   const hasRecorded = liveRecorded.length > 0;
   const [sequenceSource, setSequenceSource] = useState<'automatic' | 'recorded'>(
     selectedVariant
@@ -156,11 +156,21 @@ export const ExportPdfModal: React.FC<{
     };
   }, []);
 
+  const isRunning =
+    exportJob &&
+    exportJob.status !== 'done' &&
+    exportJob.status !== 'error' &&
+    exportJob.status !== 'cancelled';
+  const isRunningRef = useRef(false);
+  isRunningRef.current = Boolean(isRunning);
+
   useEffect(() => {
     onJobChange?.(exportJob);
   }, [exportJob, onJobChange]);
 
-  useEffect(() => () => onJobChange?.(null), [onJobChange]);
+  useEffect(() => () => {
+    if (!isRunningRef.current) onJobChange?.(null);
+  }, [onJobChange]);
 
   useEffect(() => {
     onReadinessLoadingChange?.(!readiness && !readinessError);
@@ -199,7 +209,7 @@ export const ExportPdfModal: React.FC<{
         steps: result.steps,
         recorded_sequence:
           selectedVariant && !selectedVariant.is_baseline
-            ? { steps: selectedVariant.steps }
+            ? { steps: liveSelectedVariantSteps }
             : recordedSteps && recordedSteps.length > 0
               ? { steps: recordedSteps }
               : null,
@@ -214,12 +224,12 @@ export const ExportPdfModal: React.FC<{
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [result.file_hash, sequenceSource, selectedVariantId, selectedVariant, includeSubassemblies, selectedSubIds, result.steps, result.recorded_sequence, result.settings, recordedSteps]);
+  }, [result.file_hash, sequenceSource, selectedVariantId, selectedVariant, liveSelectedVariantSteps, includeSubassemblies, selectedSubIds, result.steps, result.recorded_sequence, result.settings, recordedSteps]);
 
   useEffect(() => {
     const ctrl = new AbortController();
     const stepsForCheck = selectedVariant
-      ? selectedVariant.steps
+      ? liveSelectedVariantSteps
       : sequenceSource === 'recorded'
         ? (recordedSteps ?? result.recorded_sequence?.steps ?? [])
         : result.steps;
@@ -248,7 +258,7 @@ export const ExportPdfModal: React.FC<{
         setReadinessError(err instanceof Error ? err.message : 'Could not verify export readiness.');
       });
     return () => ctrl.abort();
-  }, [result.file_hash, sequenceSource, selectedVariantId, selectedVariant, result.steps, result.recorded_sequence, recordedSteps, readinessRetryKey]);
+  }, [result.file_hash, sequenceSource, selectedVariantId, selectedVariant, liveSelectedVariantSteps, result.steps, result.recorded_sequence, recordedSteps, readinessRetryKey]);
 
   const handleToggleIncludeSubs = (checked: boolean) => {
     setIncludeSubassemblies(checked);
@@ -431,41 +441,17 @@ export const ExportPdfModal: React.FC<{
     setRangeError(null);
     if (exportBlocked) return;
     if (!(await ensureSavedBeforeExport())) return;
-    const rawUrl = onCapturePng ? onCapturePng() : null;
-    if (!rawUrl) return;
-    const img = new window.Image();
-    img.onload = () => {
-      const c = document.createElement('canvas');
-      c.width = img.width;
-      c.height = img.height;
-      const ctx = c.getContext('2d');
-      if (!ctx) return;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, c.width, c.height);
-      ctx.drawImage(img, 0, 0);
-      const link = document.createElement('a');
-      link.download = `${result.assembly_name}_3D_View.png`;
-      link.href = c.toDataURL('image/png');
-      link.click();
-    };
-    img.src = rawUrl;
+    await downloadCanvasSnapshot(onCapturePng ?? null, `${result.assembly_name}_3D_View.png`);
   };
 
-  const isRunning =
-    exportJob &&
-    exportJob.status !== 'done' &&
-    exportJob.status !== 'error' &&
-    exportJob.status !== 'cancelled';
-
   return (
-    <div className="fixed inset-0 bg-black/45 flex items-center justify-center z-50">
-      <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-[560px] max-h-[92vh] overflow-y-auto p-5 text-xs space-y-3.5">
-        <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
-          <span className="font-bold text-sm text-[#0B2A4A]">Export PDF &amp; 3D View</span>
-          <button onClick={onClose} className="p-1 rounded hover:bg-slate-100">
-            <X size={15} />
-          </button>
-        </div>
+    <ModalShell
+      title="Export PDF & 3D View"
+      onClose={onClose}
+      closeLabel="Close export dialog"
+      maxWidthClass="max-w-xl"
+      bodyClassName="p-4 sm:p-5 overflow-y-auto flex-1 text-xs space-y-3.5"
+    >
 
         {healthHints.length > 0 && (
           <div className="p-2 rounded bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
@@ -643,286 +629,46 @@ export const ExportPdfModal: React.FC<{
         )}
 
         {mode === 'static' ? (
-          <div className="space-y-2.5">
-            <div>
-              <div className="font-semibold text-slate-700 mb-1">Sheet Scope</div>
-              <div className="flex gap-2">
-                {(['all', 'step', 'range'] as const).map((sc) => (
-                  <button
-                    key={sc}
-                    onClick={() => setScope(sc)}
-                    disabled={sc === 'step' && !activeStep}
-                    className={`flex-1 py-1.5 rounded border font-semibold disabled:opacity-40 ${
-                      scope === sc ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]' : 'bg-white border-slate-300'
-                    }`}
-                  >
-                    {sc === 'all' ? 'All Sheets' : sc === 'step' ? 'Current Step' : 'Page Range'}
-                  </button>
-                ))}
-              </div>
-              {scope === 'range' && (
-                <div className="mt-2 space-y-1">
-                  <input
-                    type="text"
-                    value={pageRange}
-                    onChange={(e) => {
-                      setPageRange(e.target.value);
-                      setRangeError(null);
-                    }}
-                    placeholder="e.g. 1-5, 19"
-                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded"
-                  />
-                  {rangeError && <div className="text-[11px] text-red-600 font-semibold">{rangeError}</div>}
-                </div>
-              )}
-              {scope !== 'range' && rangeError && (
-                <div className="mt-1 text-[11px] text-red-600 font-semibold">{rangeError}</div>
-              )}
-            </div>
-          </div>
+          <StaticSheetOptions
+            scope={scope}
+            activeStep={activeStep}
+            pageRange={pageRange}
+            rangeError={rangeError}
+            onChangeScope={setScope}
+            onChangePageRange={(val) => {
+              setPageRange(val);
+              setRangeError(null);
+            }}
+          />
         ) : (
-          <div className="space-y-2.5">
-            <div>
-              <div className="font-semibold text-slate-700 mb-1">3D PDF Scope</div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setScope3d('whole')}
-                  className={`flex-1 py-1.5 rounded border font-semibold ${
-                    scope3d === 'whole' ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]' : 'bg-white border-slate-300'
-                  }`}
-                >
-                  Whole Model
-                </button>
-                <button
-                  onClick={() => setScope3d('step')}
-                  disabled={!activeStep}
-                  className={`flex-1 py-1.5 rounded border font-semibold disabled:opacity-40 ${
-                    scope3d === 'step' ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]' : 'bg-white border-slate-300'
-                  }`}
-                >
-                  Selected Step
-                </button>
-                <button
-                  onClick={() => setScope3d('all_steps')}
-                  className={`flex-1 py-1.5 rounded border font-semibold ${
-                    scope3d === 'all_steps' ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]' : 'bg-white border-slate-300'
-                  }`}
-                >
-                  All Steps as Views
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <span className="font-semibold text-slate-700">Mesh Quality</span>
-                {estimate && (
-                  <span className="text-[11px] text-slate-600">
-                    {estimate.instanced_triangles.toLocaleString()} tris • ~{estimate.estimated_size_mb} MB
-                  </span>
-                )}
-              </div>
-              <div className="flex gap-2">
-                {(['low', 'medium', 'high'] as const).map((q) => (
-                  <button
-                    key={q}
-                    onClick={() => {
-                      setQuality3d(q);
-                      saveUserPreferences({ quality3d: q });
-                    }}
-                    className={`flex-1 py-1.5 rounded border font-semibold capitalize ${
-                      quality3d === q ? 'bg-[#3F7CCB] text-white border-[#3F7CCB]' : 'bg-white border-slate-300'
-                    }`}
-                  >
-                    {q}
-                  </button>
-                ))}
-              </div>
-              {estimate?.warning && (
-                <div className="mt-1 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
-                  {estimate.warning}
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between gap-4 pt-0.5">
-              <label className="flex items-center gap-1.5 text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={includeInstrPages}
-                  onChange={(e) => setIncludeInstrPages(e.target.checked)}
-                />
-                Include instruction pages
-              </label>
-              <label className="flex items-center gap-1.5 text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={includeExplodedViews}
-                  onChange={(e) => setIncludeExplodedViews(e.target.checked)}
-                />
-                Exploded step views
-              </label>
-            </div>
-
-            <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
-              Interactive U3D models open in Adobe Acrobat / Reader (use Views menu for step visibility &amp; exploded views).
-            </div>
-          </div>
+          <ThreeDPdfOptions
+            scope3d={scope3d}
+            quality3d={quality3d}
+            includeInstrPages={includeInstrPages}
+            includeExplodedViews={includeExplodedViews}
+            activeStep={activeStep}
+            estimate={estimate}
+            onChangeScope3d={setScope3d}
+            onChangeQuality3d={(q) => {
+              setQuality3d(q);
+              saveUserPreferences({ quality3d: q });
+            }}
+            onChangeIncludeInstrPages={setIncludeInstrPages}
+            onChangeIncludeExplodedViews={setIncludeExplodedViews}
+          />
         )}
 
-        {/* Pre-Export Readiness Gate (A4 + Phase 0 safety gate) */}
-        {(() => {
-          return (
-            <>
-              {readinessError && (
-                <div className="px-3 py-2 rounded border border-red-300 bg-red-50 text-[11px] text-red-900 flex items-center justify-between gap-2">
-                  <span>{readinessError} Exports are disabled until readiness can be verified.</span>
-                  <button
-                    onClick={() => setReadinessRetryKey((key) => key + 1)}
-                    className="shrink-0 underline font-semibold"
-                  >
-                    Retry
-                  </button>
-                </div>
-              )}
-              {readiness && (
-                <div
-                  className={`px-3 py-2 rounded border text-[11px] space-y-1 ${
-                    hasHardBlockers
-                      ? 'bg-red-50 border-red-300 text-red-950'
-                      : readiness.ready
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                      : 'bg-amber-50 border-amber-300 text-amber-950'
-                  }`}
-                >
-                  <div className="font-semibold flex items-center justify-between">
-                    <span>
-                      {readiness.ready
-                        ? `Pre-Export Check Passed (${readiness.sequenced_leaf_count}/${readiness.active_leaf_count} parts sequenced)`
-                        : `Pre-Export Check (${readiness.sequenced_leaf_count}/${readiness.active_leaf_count} parts sequenced)`}
-                    </span>
-                    <span
-                      className={`text-[10px] font-bold uppercase tracking-wide ${
-                        hasHardBlockers ? 'text-red-800' : readiness.ready ? 'text-emerald-700' : 'text-amber-800'
-                      }`}
-                    >
-                      {hasHardBlockers ? 'Export Blocked' : readiness.ready ? 'Ready' : 'Warnings Present'}
-                    </span>
-                  </div>
-                  {!readiness.ready && (
-                    <ul className="list-disc pl-4 space-y-0.5 text-[10px]">
-                      {(readiness.blockers ?? []).map((b, idx) => (
-                        <li key={`blk-${idx}`} className="font-semibold text-red-800">
-                          Blocker: {b}
-                        </li>
-                      ))}
-                      {readiness.suppressed_leaf_count > 0 && (
-                        <li>{readiness.suppressed_leaf_count} duplicate/suppressed part(s) excluded cleanly</li>
-                      )}
-                      {readiness.unsequenced_leaf_ids.length > 0 && (
-                        <li>
-                          {readiness.unsequenced_leaf_ids.length} unsequenced leaf part(s):{' '}
-                          {readiness.unsequenced_part_nos.slice(0, 6).join(', ')}
-                          {readiness.unsequenced_part_nos.length > 6 ? '...' : ''}
-                        </li>
-                      )}
-                      {readiness.duplicate_leaf_ids.length > 0 && (
-                        <li className="font-semibold text-red-800">
-                          Duplicate sequence entries: {readiness.duplicate_leaf_ids.length}
-                        </li>
-                      )}
-                      {readiness.unresolved_unit_ids.length > 0 && (
-                        <li className="font-semibold text-red-800">
-                          Unresolved assembly references: {readiness.unresolved_unit_ids.length}
-                        </li>
-                      )}
-                      {readiness.collision_warning_steps.length > 0 && (
-                        <li>
-                          Path/clearance warning(s):{' '}
-                          {readiness.collision_warning_steps.map((s, idx) => (
-                            <React.Fragment key={`col-${s.step_number}-${idx}`}>
-                              {idx > 0 ? '; ' : ''}
-                              {onJumpToStep ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onJumpToStep(s.step_number, s.parts?.[0]);
-                                    onClose();
-                                  }}
-                                  className="underline font-semibold hover:text-[#3F7CCB]"
-                                >
-                                  S{s.step_number} ({s.parts.slice(0, 3).join(', ')}{s.parts.length > 3 ? '…' : ''})
-                                </button>
-                              ) : (
-                                `S${s.step_number} (${s.parts.slice(0, 3).join(', ')}${s.parts.length > 3 ? '…' : ''})`
-                              )}
-                            </React.Fragment>
-                          ))}
-                        </li>
-                      )}
-                      {readiness.unchecked_steps.length > 0 && (
-                        <li>
-                          Fresh validation required for unchecked path(s):{' '}
-                          {readiness.unchecked_steps.slice(0, 5).map((s, idx) => (
-                            <React.Fragment key={`unchk-${s.step_number}-${idx}`}>
-                              {idx > 0 ? '; ' : ''}
-                              {onJumpToStep ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onJumpToStep(s.step_number, s.parts?.[0]);
-                                    onClose();
-                                  }}
-                                  className="underline font-semibold hover:text-[#3F7CCB]"
-                                >
-                                  S{s.step_number} ({s.parts.slice(0, 2).join(', ')})
-                                </button>
-                              ) : (
-                                `S${s.step_number} (${s.parts.slice(0, 2).join(', ')})`
-                              )}
-                            </React.Fragment>
-                          ))}
-                        </li>
-                      )}
-                      {readiness.blank_title_steps.length > 0 && (
-                        <li>
-                          Blank step title in{' '}
-                          {readiness.blank_title_steps.map((s, idx) => (
-                            <React.Fragment key={`blktitle-${s.step_number}-${idx}`}>
-                              {idx > 0 ? ', ' : ''}
-                              {onJumpToStep ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onJumpToStep(s.step_number);
-                                    onClose();
-                                  }}
-                                  className="underline font-semibold hover:text-[#3F7CCB]"
-                                >
-                                  S{s.step_number}
-                                </button>
-                              ) : (
-                                `S${s.step_number}`
-                              )}
-                            </React.Fragment>
-                          ))}{' '}
-                          (auto-named on export)
-                        </li>
-                      )}
-                    </ul>
-                  )}
-                  {hasReviewWarnings && !hasHardBlockers && (
-                    <label className="mt-1.5 pt-1.5 border-t border-amber-300/70 flex items-center gap-2 font-semibold text-[#0B2A4A] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={warningsAcknowledged}
-                        onChange={(e) => setWarningsAcknowledged(e.target.checked)}
-                      />
-                      <span>Acknowledge warnings and export anyway (recorded in PDF metadata)</span>
-                    </label>
-                  )}
-                </div>
-              )}
+        <ExportReadinessBanner
+          readiness={readiness}
+          readinessError={readinessError}
+          hasHardBlockers={hasHardBlockers}
+          hasReviewWarnings={hasReviewWarnings}
+          warningsAcknowledged={warningsAcknowledged}
+          onAcknowledgeWarnings={setWarningsAcknowledged}
+          onRetryReadiness={() => setReadinessRetryKey((key) => key + 1)}
+          onJumpToStep={onJumpToStep}
+          onCloseModal={onClose}
+        />
               {rangeError && (
                 <div className="px-2.5 py-1.5 rounded bg-red-50 border border-red-300 text-[11px] font-semibold text-red-800">
                   {rangeError}
@@ -932,26 +678,19 @@ export const ExportPdfModal: React.FC<{
               {/* Output Folder & Filename */}
               <div className="grid grid-cols-1 gap-2">
                 <div>
-                  <div className="font-semibold text-slate-700 mb-1">Output Folder</div>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={outputDir}
-                      onChange={(e) => setOutputDir(e.target.value)}
-                      className="flex-1 px-2.5 py-1.5 border border-slate-300 rounded"
-                    />
-                    {window.electronAPI && (
-                      <button
-                        onClick={async () => {
-                          const dir = await window.electronAPI?.selectFolder();
-                          if (dir) setOutputDir(dir);
-                        }}
-                        className="px-2.5 py-1.5 rounded border border-slate-300 hover:bg-slate-50 flex items-center gap-1"
-                      >
-                        <FolderOpen size={13} />
-                        Browse
-                      </button>
-                    )}
+                  <label className="block font-semibold text-slate-700 mb-1" htmlFor="export-output-dir">
+                    Output Folder
+                  </label>
+                  <input
+                    id="export-output-dir"
+                    type="text"
+                    readOnly
+                    value={outputDir}
+                    aria-describedby="export-output-dir-hint"
+                    className="w-full px-2.5 py-1.5 border border-slate-200 bg-slate-50 text-slate-600 rounded"
+                  />
+                  <div id="export-output-dir-hint" className="text-[11px] text-slate-500 mt-0.5">
+                    Exports are written directly to the configured server output directory.
                   </div>
                 </div>
 
@@ -1076,10 +815,6 @@ export const ExportPdfModal: React.FC<{
                       : 'Generate Instruction PDF'}
                 </button>
               </div>
-            </>
-          );
-        })()}
-      </div>
-    </div>
+    </ModalShell>
   );
 };

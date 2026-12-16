@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { cancelJob, fetchSimulationBadge } from '../api';
 import type {
   AssemblyStep,
   ImportResult,
@@ -22,6 +23,7 @@ export function useSimulation(
   const simTokenRef = useRef(0);
   const activeSimulationJobRef = useRef<string | null>(null);
   const simulatedFileHashRef = useRef<string | null>(null);
+  const lastPhysicsSigRef = useRef<string>('');
 
   const simSettingsKey = useMemo(() => {
     const s = result?.settings;
@@ -46,10 +48,34 @@ export function useSimulation(
     });
   }, [result?.settings]);
 
+  const simPhysicsKey = useMemo(() => {
+    return JSON.stringify(
+      activeSteps.map((st) => ({
+        n: st.step_number,
+        op: st.operation ?? 'place',
+        lk: Boolean(st.locked),
+        parts: st.parts.map((p) => ({
+          id: p.unit_id,
+          lids: p.leaf_ids,
+          dir: p.remove_dir.map((v) => Math.round(v * 1e4)),
+          dist: Math.round(p.explode_dist * 100),
+          man: Boolean(p.manual_insertion),
+          lf: Boolean(p.requires_loose_fit),
+        })),
+      })),
+    );
+  }, [activeSteps]);
+
+  const combinedPhysicsSig = `${result?.file_hash ?? ''}|${sequenceSource}|${activeVariantId ?? ''}|${simSettingsKey}|${simPhysicsKey}`;
+
   useEffect(() => {
+    if (lastPhysicsSigRef.current === combinedPhysicsSig) {
+      return;
+    }
+    lastPhysicsSigRef.current = combinedPhysicsSig;
     simTokenRef.current += 1;
     if (activeSimulationJobRef.current) {
-      fetch(`/api/jobs/${activeSimulationJobRef.current}/cancel`, { method: 'POST' }).catch(() => {});
+      void cancelJob(activeSimulationJobRef.current);
       activeSimulationJobRef.current = null;
     }
     const wasSimForFile = Boolean(result?.file_hash && simulatedFileHashRef.current === result.file_hash);
@@ -57,6 +83,7 @@ export function useSimulation(
       simulatedFileHashRef.current = null;
     }
     setSimReport(null);
+    setSimJob(null);
     setSimBadge({
       status: wasSimForFile ? 'stale' : 'not_simulated',
       label: wasSimForFile ? 'Stale (needs re-simulation)' : 'Not simulated for the current project state',
@@ -66,13 +93,27 @@ export function useSimulation(
       simulator_version: '',
       assumptions: [],
     });
-    setSimJob(null);
-  }, [result?.file_hash, result?.tree, simSettingsKey, activeSteps, sequenceSource, activeVariantId]);
+
+    if (!result?.file_hash || dirty) return;
+    const ctrl = new AbortController();
+    fetchSimulationBadge(result.file_hash, activeVariantId, ctrl.signal)
+      .then((badge) => {
+        if (ctrl.signal.aborted) return;
+        setSimBadge(badge);
+        if (activeVariantId) {
+          onBadgeUpdated?.(activeVariantId, badge);
+        }
+      })
+      .catch(() => {
+        // Ignore abort / unavailable badge lookup
+      });
+    return () => ctrl.abort();
+  }, [combinedPhysicsSig, result?.file_hash, activeVariantId, dirty]);
 
   const handleCancelSimulation = async () => {
     simTokenRef.current += 1;
     if (simJob?.job_id) {
-      await fetch(`/api/jobs/${simJob.job_id}/cancel`, { method: 'POST' }).catch(() => {});
+      await cancelJob(simJob.job_id);
     }
     activeSimulationJobRef.current = null;
     setSimJob(null);

@@ -269,8 +269,6 @@ def _solve_forward_strategy(
                 _bg_exposures = list(_bg["unit_exposures"])
             _unit_layer = dict(_bg.get("unit_layer") or {})
             _idx_by_id = {units[i].id: i for i in range(len(units))}
-            _rem_snapshot = {i: set(holders[i] or set()) for i in range(len(units))}
-
             def _would_cycle(before: int, after: int) -> bool:
                 seen: set[int] = set()
                 stack2 = [after]
@@ -281,7 +279,7 @@ def _solve_forward_strategy(
                     if cur in seen:
                         continue
                     seen.add(cur)
-                    stack2.extend(_rem_snapshot.get(cur, set()))
+                    stack2.extend(holders[cur] or ())
                 return False
 
             for _edge in (_bg.get("forced_precedence") or []):
@@ -537,7 +535,7 @@ def _solve_forward_strategy(
                 seen_blockers=bset,
                 include_diagonals=include_diags,
             )
-            if use_cache:
+            if use_cache and not include_diags:
                 dir_cache[idx] = (rdir, is_free, blks, bset)
             return rdir, is_free, blks
 

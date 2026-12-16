@@ -24,7 +24,13 @@ from .models import (
     SubassemblySpec,
     UpAxisChoice,
 )
-from .step_parser import normalize_part_no
+from .part_classifier import normalize_part_no as _strip_rev_suffix
+from .step_parser import normalize_part_no as _strip_cad_suffix
+
+
+def normalize_part_no(part_no: str) -> str:
+    """Normalize both CAD suffixes (.step/_default) and revision suffixes (-RevA/-V2)."""
+    return _strip_rev_suffix(_strip_cad_suffix(part_no))
 
 CURRENT_PROJECT_SCHEMA_VERSION = 2
 _STEP_EXT_RE = re.compile(r"\.(?:step|stp)$", re.IGNORECASE)
@@ -524,6 +530,7 @@ def match_recorded_sequence(
                                 "instance_path": lnode.instance_path,
                                 "node_type": "part",
                                 "center": l_center,
+                                "volume_mm3": float(lnode.volume_mm3 or 0.0),
                             }
                         )
                     )

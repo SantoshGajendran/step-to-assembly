@@ -178,13 +178,18 @@ def test_beam_truncation_preserves_all_parts_and_flags_fallback(tmp_path: Path):
 
 def test_frontend_primary_strategy_cap_and_parameter_applicability():
     components_dir = ROOT / "frontend" / "src" / "components"
-    rec_tsx = (components_dir / "RecordSequencePanel.tsx").read_text(encoding="utf-8")
+    rec_tsx = (components_dir / "SequenceStagePanel.tsx").read_text(encoding="utf-8")
     recording_dir = components_dir / "recording"
     if recording_dir.is_dir():
         rec_tsx += "\n" + "\n".join(
             path.read_text(encoding="utf-8") for path in sorted(recording_dir.glob("*.tsx"))
         )
-    step_tsx = (ROOT / "frontend" / "src" / "components" / "StepEditorPanel.tsx").read_text(encoding="utf-8")
+    step_tsx = (components_dir / "StepEditorPanel.tsx").read_text(encoding="utf-8")
+    steps_dir = components_dir / "steps"
+    if steps_dir.is_dir():
+        step_tsx += "\n" + "\n".join(
+            path.read_text(encoding="utf-8") for path in sorted(steps_dir.glob("*.tsx"))
+        )
 
     # Primary options before <optgroup label="Advanced"> in RecordSequencePanel must be <= 5
     rec_sel_m = re.search(r'aria-label="Build strategy".*?</select>', rec_tsx, re.DOTALL)

@@ -365,7 +365,7 @@ def test_stage2_stage3_browser_e2e_global_undo_validate_gizmo_and_section():
             page.wait_for_selector(f"text=Steps ({orig_steps})", timeout=5000)
 
             # Stage 3 Section Cut Plane UI + Validate Order
-            page.locator("button[title='3D Section Cut Plane (C4)']").click()
+            page.locator("button[title='3D Section Cut Plane']").click()
             page.get_by_role("button", name="x", exact=True).click()
             page.wait_for_selector("text=Section: X", timeout=5000)
 

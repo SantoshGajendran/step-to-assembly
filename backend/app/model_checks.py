@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 import numpy as np
 
-from .models import AssemblyNode, DuplicateWarning, ModelChecks
+from .models import AssemblyNode, DuplicateWarning, GeometryWarning, ModelChecks
 from .step_parser import ParsedStep
 
 
@@ -17,6 +17,38 @@ def _transforms_identical(t1: list[float], t2: list[float], pos_tol_mm: float = 
         return False
     rot_diff = float(np.linalg.norm(m1[:3, :3] - m2[:3, :3]))
     return rot_diff <= 1e-3
+
+
+def _validate_transform_matrix(t: list[float], label: str) -> list[str]:
+    """Validate 4x4 homogeneous transform for finiteness, bottom row, orthogonality, and rigid determinant."""
+    if not t or len(t) != 16:
+        return [f"Transform warning ({label}): expected 16 matrix entries, got {len(t) if t else 0}."]
+    m = np.asarray(t, dtype=np.float64).reshape(4, 4)
+    if not np.all(np.isfinite(m)):
+        return [f"Transform warning ({label}): non-finite (NaN/Inf) matrix values."]
+    warnings: list[str] = []
+    if float(np.linalg.norm(m[3, :] - np.array([0.0, 0.0, 0.0, 1.0]))) > 1e-4:
+        warnings.append(f"Transform warning ({label}): invalid homogeneous bottom row {m[3, :].tolist()}.")
+    rot = m[:3, :3]
+    ortho_err = float(np.linalg.norm(rot.T @ rot - np.eye(3)))
+    if ortho_err > 1e-3:
+        warnings.append(f"Transform warning ({label}): non-orthogonal 3x3 rotation/scale (err={ortho_err:.4f}).")
+    det = float(np.linalg.det(rot))
+    if abs(det - 1.0) > 1e-3:
+        warnings.append(f"Transform warning ({label}): determinant {det:.4f} != +1.0 (scale or reflection).")
+    return warnings
+
+
+def _collect_tree_transform_warnings(root: AssemblyNode) -> list[str]:
+    """Validate transforms across the entire assembly hierarchy."""
+    warnings: list[str] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        label = f"{node.part_no or node.step_name or node.id} ({node.id})"
+        warnings.extend(_validate_transform_matrix(node.transform, label))
+        stack.extend(node.children)
+    return warnings
 
 
 def _position_hint(node: AssemblyNode, root_bbox) -> str:
@@ -95,10 +127,38 @@ def run_model_checks(
             if not np.any(overlap):
                 no_contact.append(f"{leaf.part_no or leaf.step_name} ({leaf.id})")
 
+    # 3. Prototype B-Rep / solid / shell-closure / edge validity warnings
+    geometry_warnings: list[GeometryWarning] = []
+    proto_by_mesh = {p.mesh_id: p for p in (parsed.prototypes or {}).values()}
+    seen_mesh_issues: set[str] = set()
+    for leaf in leaves:
+        mid = leaf.mesh_id
+        if not mid or mid in seen_mesh_issues:
+            continue
+        proto = proto_by_mesh.get(mid)
+        if proto and getattr(proto, "geometry_issues", None):
+            seen_mesh_issues.add(mid)
+            for issue in proto.geometry_issues:
+                geometry_warnings.append(
+                    GeometryWarning(
+                        part_no=leaf.part_no or leaf.step_name or proto.part_no,
+                        node_id=leaf.id,
+                        mesh_id=mid,
+                        check_type=issue["check_type"],
+                        severity=issue.get("severity", "warning"),
+                        message=f"{leaf.part_no or leaf.step_name or mid}: {issue['message']}",
+                    )
+                )
+
+    # 4. Transform hierarchy validation
+    transform_warnings = _collect_tree_transform_warnings(parsed.tree) if parsed.tree else []
+
     return ModelChecks(
         duplicates=duplicates,
         unnamed_parts=unnamed,
         zero_volume_parts=zero_vol,
         no_contact_parts=no_contact,
         single_part_subassemblies=parsed.single_part_subassemblies,
+        geometry_warnings=geometry_warnings,
+        transform_warnings=transform_warnings,
     )

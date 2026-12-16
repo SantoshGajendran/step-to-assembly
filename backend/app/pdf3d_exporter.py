@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import time
 from datetime import date
 from pathlib import Path
@@ -11,18 +12,13 @@ from typing import Callable, Literal, Optional
 import numpy as np
 
 from .browser_utils import launch_chromium_browser
+from .cad.geometry_utils import collect_leaves as _collect_leaves
+from .core.io_utils import atomic_write_bytes, sanitize_export_filename
 from .models import AssemblyNode, ImportResult
 from .pdf_exporter import _build_export_provenance_lines, _build_part_no_resolver, _resolve_steps_for_export, export_interactive_html, export_pdf_and_pngs
 from .u3d_writer import QualityTier, build_u3d_bytes
 
-
-def _collect_leaves(node: AssemblyNode) -> list[AssemblyNode]:
-    if node.node_type == "part":
-        return [node]
-    out: list[AssemblyNode] = []
-    for c in node.children:
-        out.extend(_collect_leaves(c))
-    return out
+_LOGGER = logging.getLogger(__name__)
 
 
 def _model_bounds(result: ImportResult) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
@@ -120,6 +116,7 @@ def _render_poster_png(
     result: ImportResult,
     base_url: str,
     cache_dir: Path,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Optional[bytes]:
     """Render a crisp isometric poster PNG for non-3D PDF viewers."""
     try:
@@ -129,15 +126,20 @@ def _render_poster_png(
         spec = build_sheet_specs(result)[0]
         with sync_playwright() as p:
             browser = launch_chromium_browser(p)
-            page = browser.new_page(viewport={"width": 1200, "height": 900})
-            page.goto(f"{base_url}/sheet-renderer/sheet_renderer.html", wait_until="networkidle")
-            page.evaluate("async (g) => await window.preloadMeshes(g)", result.glb_files)
-            page.evaluate("async (s) => await window.renderSheet(s)", spec)
-            # Capture only the 3D viewport area
-            png_bytes = page.locator("#viewImg").screenshot(type="png")
-            browser.close()
-        return png_bytes
-    except Exception:
+            try:
+                page = browser.new_page(viewport={"width": 1200, "height": 900})
+                page.goto(f"{base_url}/sheet-renderer/sheet_renderer.html", wait_until="networkidle")
+                if cancel_check and cancel_check():
+                    return None
+                page.evaluate("async (g) => await window.preloadMeshes(g)", result.glb_files)
+                if cancel_check and cancel_check():
+                    return None
+                page.evaluate("async (s) => await window.renderSheet(s)", spec)
+                return page.locator("#viewImg").screenshot(type="png")
+            finally:
+                browser.close()
+    except Exception as exc:
+        _LOGGER.warning("3D PDF poster render failed; continuing without poster: %s", exc)
         return None
 
 
@@ -148,15 +150,21 @@ def _build_cover_pdf_bytes(
     sequence_source: Literal["automatic", "recorded"] = "automatic",
     cache_dir: Optional[Path] = None,
 ) -> bytes:
-    """Build A3 landscape Page 1 with title, BOM table, optional step list, and poster fallback."""
+    """Build A3/A4 landscape Page 1 with title, BOM table, optional step list, and poster fallback."""
     from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A3, landscape
+    from reportlab.lib.pagesizes import A3, A4, landscape
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfgen import canvas as rl_canvas
     from reportlab.platypus import Table, TableStyle
+    from .i18n.translator import tr
+
+    lang = getattr(result.settings, "export_language", None) or "en"
 
     buf = io.BytesIO()
-    w, h = landscape(A3)  # 1190.55 x 841.89 pt
+    is_a4 = getattr(result.settings, "page_size", "A3") == "A4"
+    w, h = landscape(A4 if is_a4 else A3)
+    sx = w / 1190.55
+    sy = h / 841.89
     c = rl_canvas.Canvas(buf, pagesize=(w, h))
 
     # Outer border (1.5mm inset)
@@ -166,41 +174,43 @@ def _build_cover_pdf_bytes(
     c.rect(m, m, w - 2 * m, h - 2 * m)
 
     # 3D Viewport / Poster box on left (~65%)
-    vx, vy, vw, vh = 14, 52, 760, h - 72
+    vx, vy, vw, vh = 14 * sx, 52 * sy, 760 * sx, h - 72 * sy
     if poster_png:
-        c.drawImage(ImageReader(io.BytesIO(poster_png)), vx, vy + 24, width=vw, height=vh - 30, preserveAspectRatio=True, anchor="c")
+        c.drawImage(ImageReader(io.BytesIO(poster_png)), vx, vy + 24 * sy, width=vw, height=vh - 30 * sy, preserveAspectRatio=True, anchor="c")
 
     # Notice for viewers that only display the poster
     c.setFillColorRGB(0.25, 0.28, 0.35)
-    c.setFont("Helvetica-Bold", 8.5)
+    c.setFont("Helvetica-Bold", 7.2 if is_a4 else 8.5)
     c.drawString(
-        vx + 8,
-        vy + 6,
-        "Open in Adobe Acrobat or Reader to rotate the 3D model. An interactive HTML version is in the same folder.",
+        vx + 8 * sx,
+        vy + 6 * sy,
+        tr(lang, "interactive_3d_notice"),
     )
 
     # Right panel: Title, subtitle, BOM table
-    rx = 794
-    rw = w - rx - 16
+    rx = 794 * sx
+    rw = w - rx - 16 * sx
     c.setFillColorRGB(0, 0, 0)
-    title_str = f"{result.assembly_name} - Interactive 3D"
-    c.setFont("Helvetica-Bold", 17 if len(title_str) < 34 else 14)
-    c.drawString(rx, h - 36, title_str)
-    c.setFont("Helvetica", 9.5)
-    c.drawString(rx, h - 52, "Click 3D model to activate rotation, model tree & step views")
+    title_str = tr(lang, "interactive_3d_title", assembly_name=result.assembly_name)
+    base_fs = 14 if is_a4 else 17
+    c.setFont("Helvetica-Bold", base_fs if len(title_str) < 34 else max(11, base_fs - 3))
+    c.drawString(rx, h - 36 * sy, title_str)
+    c.setFont("Helvetica", 8.0 if is_a4 else 9.5)
+    c.drawString(rx, h - 52 * sy, tr(lang, "interactive_3d_hint"))
 
     # BOM table
     resolve_part_no = _build_part_no_resolver(result)
-    bom_rows = [["Part No.", "Qty", "STEP name"]]
-    for b in result.top_level_bom[:36]:
+    bom_rows = [[tr(lang, "part_no"), tr(lang, "qty"), tr(lang, "step_name")]]
+    max_rows = 28 if is_a4 else 36
+    for b in result.top_level_bom[:max_rows]:
         pno = resolve_part_no(b.part_no, b.step_name)
         bom_rows.append([pno[:22], str(b.qty), b.step_name[:32]])
-    if len(result.top_level_bom) > 36:
-        bom_rows.append(["...", f"+{len(result.top_level_bom) - 36}", "See full BOM export"])
+    if len(result.top_level_bom) > max_rows:
+        bom_rows.append(["...", f"+{len(result.top_level_bom) - max_rows}", "See full BOM export"])
 
-    row_h = 12 if len(bom_rows) > 22 else 15
-    fs = 6.8 if len(bom_rows) > 22 else 8.0
-    tbl = Table(bom_rows, colWidths=[rw * 0.34, rw * 0.12, rw * 0.54], rowHeights=[15] + [row_h] * (len(bom_rows) - 1))
+    row_h = (10 if is_a4 else 12) if len(bom_rows) > 22 else (13 if is_a4 else 15)
+    fs = (6.0 if is_a4 else 6.8) if len(bom_rows) > 22 else (7.0 if is_a4 else 8.0)
+    tbl = Table(bom_rows, colWidths=[rw * 0.34, rw * 0.12, rw * 0.54], rowHeights=[14 if is_a4 else 15] + [row_h] * (len(bom_rows) - 1))
     tbl.setStyle(
         TableStyle(
             [
@@ -214,60 +224,61 @@ def _build_cover_pdf_bytes(
             ]
         )
     )
-    tw, th = tbl.wrapOn(c, rw, h - 180)
-    tbl.drawOn(c, rx, h - 64 - th)
+    tw, th = tbl.wrapOn(c, rw, h - 180 * sy)
+    tbl.drawOn(c, rx, h - 64 * sy - th)
 
     cover_steps, _ = _resolve_steps_for_export(result, sequence_source)
     prov_lines = _build_export_provenance_lines(result, cache_dir, sequence_source, cover_steps)
     if include_step_list and cover_steps:
-        sy = max(116, h - 82 - th)
-        c.setFont("Helvetica-Bold", 9)
-        c.drawString(rx, sy, f"3D Preset Step Views ({len(cover_steps)} steps):")
-        c.setFont("Helvetica", 7.5)
+        sy_pos = max(116 * sy, h - 82 * sy - th)
+        c.setFont("Helvetica-Bold", 8.0 if is_a4 else 9.0)
+        c.drawString(rx, sy_pos, f"3D Preset Step Views ({len(cover_steps)} steps):")
+        c.setFont("Helvetica", 6.8 if is_a4 else 7.5)
         for idx, s in enumerate(cover_steps[:10]):
-            if sy - 12 - idx * 10 < 106:
+            if sy_pos - (12 + idx * 10) * sy < 106 * sy:
                 break
-            c.drawString(rx, sy - 12 - idx * 10, s.title[:58])
+            c.drawString(rx, sy_pos - (12 + idx * 10) * sy, s.title[:58])
     if prov_lines:
-        py = 96
-        c.setFont("Helvetica-Bold", 7.5)
+        py = 96 * sy
+        c.setFont("Helvetica-Bold", 6.8 if is_a4 else 7.5)
         for pline in prov_lines[:4]:
-            if py < 64:
+            if py < 64 * sy:
                 break
             c.drawString(rx, py, pline[:86])
-            c.setFont("Helvetica", 7.0)
-            py -= 9
+            c.setFont("Helvetica", 6.5 if is_a4 else 7.0)
+            py -= 9 * sy
 
     # Bottom-left legend (accurate for PDF 1.7 /3DNode visibility + exploded states)
     c.setFillColorRGB(0.33, 0.33, 0.33)
-    c.setFont("Helvetica", 8)
-    c.drawString(16, 20, "3D PDF Colors: Light Blue = assembly parts (use Acrobat Views menu for step visibility & exploded views)")
+    c.setFont("Helvetica", 7.0 if is_a4 else 8.0)
+    c.drawString(16 * sx, 20 * sy, "3D PDF Colors: Light Blue = assembly parts (use Acrobat Views menu for step visibility & exploded views)")
 
     # Bottom-right title block (aligned with sheet_renderer.html fields)
-    tb_w, tb_h = 430, 56
+    tb_w, tb_h = 430 * sx, 56 * sy
     tb_x, tb_y = w - m - tb_w, m
     c.setStrokeColorRGB(0, 0, 0)
     c.setLineWidth(1.0)
     c.rect(tb_x, tb_y, tb_w, tb_h)
-    c.line(tb_x, tb_y + 25, tb_x + tb_w, tb_y + 25)
-    c.line(tb_x + 195, tb_y, tb_x + 195, tb_y + tb_h)
-    c.line(tb_x + 330, tb_y, tb_x + 330, tb_y + tb_h)
+    c.line(tb_x, tb_y + 25 * sy, tb_x + tb_w, tb_y + 25 * sy)
+    c.line(tb_x + 195 * sx, tb_y, tb_x + 195 * sx, tb_y + tb_h)
+    c.line(tb_x + 330 * sx, tb_y, tb_x + 330 * sx, tb_y + tb_h)
     c.setFillColorRGB(0, 0, 0)
-    c.setFont("Helvetica", 6.5)
-    c.drawString(tb_x + 6, tb_y + 45, "ASSEMBLY")
-    c.drawString(tb_x + 201, tb_y + 45, "SOURCE")
-    c.drawString(tb_x + 336, tb_y + 45, "SHEET")
-    c.setFont("Helvetica-Bold", 11)
-    c.drawString(tb_x + 6, tb_y + 31, result.assembly_name[:22])
-    c.drawString(tb_x + 336, tb_y + 31, "3D COVER")
-    c.setFont("Helvetica", 8.5)
-    c.drawString(tb_x + 201, tb_y + 31, result.filename[:22])
-    c.setFont("Helvetica-Bold", 8.0)
+    c.setFont("Helvetica", 5.8 if is_a4 else 6.5)
+    c.drawString(tb_x + 6 * sx, tb_y + 45 * sy, "ASSEMBLY")
+    c.drawString(tb_x + 201 * sx, tb_y + 45 * sy, "SOURCE")
+    c.drawString(tb_x + 336 * sx, tb_y + 45 * sy, "DOC / SHEET" if (result.settings.doc_number or result.settings.revision) else "SHEET")
+    c.setFont("Helvetica-Bold", 9.5 if is_a4 else 11.0)
+    c.drawString(tb_x + 6 * sx, tb_y + 31 * sy, result.assembly_name[:22])
+    doc_rev = " / ".join(x for x in [result.settings.doc_number, result.settings.revision] if x)
+    c.drawString(tb_x + 336 * sx, tb_y + 31 * sy, (doc_rev or "3D COVER")[:16])
+    c.setFont("Helvetica", 7.5 if is_a4 else 8.5)
+    c.drawString(tb_x + 201 * sx, tb_y + 31 * sy, result.filename[:22])
+    c.setFont("Helvetica-Bold", 7.0 if is_a4 else 8.0)
     org_lbl = f"{result.settings.company_name} — 3D ASSEMBLY" if result.settings.company_name else "INTERACTIVE 3D ASSEMBLY"
-    c.drawString(tb_x + 6, tb_y + 9, org_lbl[:34])
-    c.setFont("Helvetica", 8.5)
-    c.drawString(tb_x + 201, tb_y + 9, f"DATE  {date.today().isoformat()}")
-    c.drawString(tb_x + 336, tb_y + 9, f"UNITS  {result.units}")
+    c.drawString(tb_x + 6 * sx, tb_y + 9 * sy, org_lbl[:34])
+    c.setFont("Helvetica", 7.5 if is_a4 else 8.5)
+    c.drawString(tb_x + 201 * sx, tb_y + 9 * sy, f"DATE  {date.today().isoformat()}")
+    c.drawString(tb_x + 336 * sx, tb_y + 9 * sy, f"UNITS  {result.units}")
 
     c.showPage()
     c.save()
@@ -298,7 +309,8 @@ def export_3d_pdf(
     """
     t0 = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
-    pdf_name = filename or f"{result.assembly_name}_3D.pdf"
+    safe_asm = sanitize_export_filename(result.assembly_name) or "assembly"
+    pdf_name = sanitize_export_filename(filename) or f"{safe_asm}_3D.pdf"
     if not pdf_name.lower().endswith(".pdf"):
         pdf_name += ".pdf"
     pdf_path = output_dir / pdf_name
@@ -312,7 +324,7 @@ def export_3d_pdf(
 
     if progress_cb:
         progress_cb(25.0, "Rendering poster preview image")
-    poster_png = _render_poster_png(result, base_url, cache_dir)
+    poster_png = _render_poster_png(result, base_url, cache_dir, cancel_check=cancel_check)
 
     if cancel_check and cancel_check():
         raise RuntimeError("Export cancelled by user.")
@@ -456,10 +468,19 @@ def export_3d_pdf(
         act[NameObject("/TB")] = BooleanObject(True)
         act[NameObject("/NP")] = BooleanObject(True)
 
+        is_a4 = getattr(result.settings, "page_size", "A3") == "A4"
+        from reportlab.lib.pagesizes import A3, A4, landscape
+        pw, ph = landscape(A4 if is_a4 else A3)
+        sx, sy = pw / 1190.55, ph / 841.89
         annot = DictionaryObject()
         annot[NameObject("/Type")] = NameObject("/Annot")
         annot[NameObject("/Subtype")] = NameObject("/3D")
-        annot[NameObject("/Rect")] = ArrayObject([FloatObject(14), FloatObject(76), FloatObject(774), FloatObject(818)])
+        annot[NameObject("/Rect")] = ArrayObject([
+            FloatObject(round(14 * sx, 2)),
+            FloatObject(round(76 * sy, 2)),
+            FloatObject(round(774 * sx, 2)),
+            FloatObject(round(818 * sy, 2)),
+        ])
         annot[NameObject("/F")] = NumberObject(4)  # Print flag
         annot[NameObject("/3DD")] = u3d_ref
         annot[NameObject("/3DA")] = act
@@ -483,6 +504,7 @@ def export_3d_pdf(
             include_subassemblies=include_subassemblies,
             included_subassembly_ids=included_subassembly_ids,
             warnings_acknowledged=warnings_acknowledged,
+            cancel_check=cancel_check,
         )
         static_reader = PdfReader(str(static_pdf))
         for p in static_reader.pages:
@@ -498,8 +520,9 @@ def export_3d_pdf(
         }
     )
 
-    with pdf_path.open("wb") as f:
-        writer.write(f)
+    out_buf = io.BytesIO()
+    writer.write(out_buf)
+    atomic_write_bytes(pdf_path, out_buf.getvalue())
 
     elapsed = round(time.perf_counter() - t0, 2)
     size_mb = round(pdf_path.stat().st_size / (1024 * 1024), 2)

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Copy, X } from 'lucide-react';
+import { Copy } from 'lucide-react';
 import {
   CATEGORY_PROFILES,
   FASTENER_ORDER_OPTIONS,
@@ -14,6 +14,7 @@ import type {
   UnitChoice,
   UpAxisChoice,
 } from '../types';
+import { ModalShell } from './ui/ModalShell';
 
 export interface ProjectSettingsModalProps {
   result: ImportResult;
@@ -48,26 +49,35 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
   onSaveProject,
   onClose,
 }) => (
-  <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="project-settings-title"
-      className="bg-white rounded-lg border border-slate-200 shadow-xl w-[min(560px,calc(100vw-24px))] max-h-[90vh] overflow-y-auto p-4 text-xs space-y-3"
-    >
-      <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
-        <span id="project-settings-title" className="font-bold text-sm text-[#0B2A4A]">
-          Project Settings
-        </span>
+  <ModalShell
+    title="Project Settings"
+    onClose={onClose}
+    closeLabel="Close"
+    maxWidthClass="max-w-xl"
+    bodyClassName="p-4 overflow-y-auto flex-1 text-xs space-y-3"
+    footer={
+      <div className="flex items-center justify-between gap-2 w-full text-xs">
         <button
           type="button"
-          onClick={onClose}
-          className="p-1 rounded hover:bg-slate-100 text-slate-500"
-          aria-label="Close"
+          onClick={onCopyDiagnostics}
+          className="px-2.5 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold flex items-center gap-1"
         >
-          <X size={15} />
+          <Copy size={12} />
+          Copy Diagnostics
+        </button>
+        <button
+          type="button"
+          onClick={async () => {
+            if (dirty) await onSaveProject();
+            onClose();
+          }}
+          className="px-3 py-1.5 rounded bg-[#0B2A4A] text-white font-semibold"
+        >
+          Save &amp; Close
         </button>
       </div>
+    }
+  >
 
       <nav className="flex gap-1 border-b border-slate-200" aria-label="Project settings sections">
         {([
@@ -161,7 +171,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
 
           <div className="grid grid-cols-2 gap-2">
             <label className="flex flex-col gap-0.5">
-              <span>Doc No. (D3)</span>
+              <span>Document No.</span>
               <input
                 type="text"
                 value={result.settings.doc_number ?? ''}
@@ -227,7 +237,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
           </div>
 
           <label className="flex items-center justify-between">
-            <span>Export Language (D5)</span>
+            <span>Export Language</span>
             <select
               value={result.settings.export_language ?? 'en'}
               onChange={(e) => onUpdateSettings({ export_language: e.target.value as ExportLanguage })}
@@ -243,7 +253,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
           </label>
 
           <label className="flex items-center justify-between">
-            <span>High-Contrast Monochrome Print (D3)</span>
+            <span>High-Contrast Monochrome Print</span>
             <input
               type="checkbox"
               checked={!!result.settings.monochrome_print}
@@ -260,7 +270,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
               }}
               className="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-50 font-semibold text-[#0B2A4A]"
             >
-              Edit BOM Metadata (D2)
+              Edit BOM Metadata
             </button>
           </div>
         </>
@@ -387,26 +397,5 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
-        <button
-          type="button"
-          onClick={onCopyDiagnostics}
-          className="px-2.5 py-1.5 rounded border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold flex items-center gap-1"
-        >
-          <Copy size={12} />
-          Copy Diagnostics
-        </button>
-        <button
-          type="button"
-          onClick={async () => {
-            if (dirty) await onSaveProject();
-            onClose();
-          }}
-          className="px-3 py-1.5 rounded bg-[#0B2A4A] text-white font-semibold"
-        >
-          Save &amp; Close
-        </button>
-      </div>
-    </div>
-  </div>
+    </ModalShell>
 );

@@ -6,7 +6,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.main import process_step_sync  # noqa: E402
+from app.main import CACHE_DIR, process_step_sync  # noqa: E402
 from app.step_parser import normalize_part_no  # noqa: E402
 
 
@@ -56,5 +56,5 @@ def test_md3400_import_bom_and_duplicates():
     # GLB files exported
     assert len(result.glb_files) == result.unique_parts
     for mesh_id in result.glb_files:
-        glb_path = ROOT / "cache" / result.file_hash / "meshes" / f"{mesh_id}.glb"
+        glb_path = CACHE_DIR / result.file_hash / "meshes" / f"{mesh_id}.glb"
         assert glb_path.exists() and glb_path.stat().st_size > 0

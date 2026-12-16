@@ -18,6 +18,7 @@ from typing import Callable, Literal, Optional
 import numpy as np
 import trimesh
 
+from ..cad.brep_features import get_cached_brep_features, infer_pair_mate_evidence
 from ..models import (
     AssemblyNode,
     AssemblyStep,
@@ -429,6 +430,15 @@ def _detect_joints_from_geometry(
             if any(k in name_l for k in ("pin", "dowel", "rivet"))
             else "heuristic"
         )
+        evidence = ["fastener_host_proximity"]
+        confidence = 0.50 if kind == "heuristic" else 0.65
+        f_feat = get_cached_brep_features(fu.mesh_id)
+        h_feat = get_cached_brep_features(hu.mesh_id)
+        if f_feat is not None and h_feat is not None:
+            mate = infer_pair_mate_evidence(f_feat, fu.transform, h_feat, hu.transform)
+            if mate["evidence"]:
+                evidence.extend(mate["evidence"])
+                confidence = round(min(0.95, max(confidence, 0.45 + float(mate["score"]))), 3)
         joints.append(
             JointSpec(
                 joint_id=jid,
@@ -442,8 +452,57 @@ def _detect_joints_from_geometry(
                 tool_access_dir=[round(float(v), 4) for v in tdir],
                 confirmed=(gkey in confirmed_groups),
                 group_key=gkey,
+                confidence=confidence,
+                evidence=evidence,
             )
         )
+
+    # Spatially filtered non-fastener mechanical mates (e.g., shaft-bearing / pin-bore coaxial int-ext)
+    seen_pairs: set[tuple[int, int]] = set()
+    for i in range(len(units)):
+        if i in fasteners:
+            continue
+        fi = get_cached_brep_features(units[i].mesh_id)
+        if fi is None:
+            continue
+        for j in adj.get(i, []):
+            if j in fasteners or i == j:
+                continue
+            pair = (min(i, j), max(i, j))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            fj = get_cached_brep_features(units[j].mesh_id)
+            if fj is None:
+                continue
+            mate = infer_pair_mate_evidence(fi, units[i].transform, fj, units[j].transform)
+            if not mate["coaxial_internal_external"]:
+                continue
+            # Smaller volume part as secondary mate against larger host
+            sec_idx, host_idx = (i, j) if geom.units[i].volume <= geom.units[j].volume else (j, i)
+            su, hu = units[sec_idx], units[host_idx]
+            jid = f"jnt:{su.id}:{hu.id}"
+            if jid in existing_by_id:
+                if existing_by_id[jid] not in joints:
+                    joints.append(existing_by_id[jid])
+                continue
+            gkey = f"{su.part_no}::{hu.part_no}"
+            joints.append(
+                JointSpec(
+                    joint_id=jid,
+                    kind="press",
+                    fastener_unit_id=su.id,
+                    part_no=su.part_no,
+                    host_unit_id=hu.id,
+                    host_part_no=hu.part_no,
+                    count=1,
+                    tool_access_dir=mate["axis"],
+                    confirmed=(gkey in confirmed_groups),
+                    group_key=gkey,
+                    confidence=float(mate["score"]),
+                    evidence=list(mate["evidence"]),
+                )
+            )
     return joints
 
 

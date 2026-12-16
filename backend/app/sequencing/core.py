@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import itertools
+import inspect
 import json
-import math
+import logging
 import os
 import re
 import sys
@@ -15,28 +15,28 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal, Optional
+from typing import Callable, Optional
 
 import numpy as np
 import trimesh
 
+from ..cad.geometry_utils import (
+    UP_AXIS_VECTORS as _UP_AXIS_VECTORS,
+    bbox_corners as _bbox_corners,
+    collect_leaves as _collect_leaves,
+    orthonormal_basis as _cad_orthonormal_basis,
+    resolve_up_vector as _up_vector,
+)
+from ..core.io_utils import atomic_write_text
 from ..models import (
     AssemblyNode,
     AssemblyStep,
-    JointSpec,
-    MountingTree,
-    MountingTreeNode,
-    ProjectSettings,
-    PrecedenceDAG,
-    PrecedenceEdge,
-    SequenceConstraint,
-    StepPart,
     UpAxisChoice,
-    atomic_write_text,
 )
 from ..step_parser import PARSER_VERSION
 from ..u3d_writer import decimate_mesh_to
-from ..sequence_scorer import score_candidate
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _facade_override(name: str, default):
@@ -59,7 +59,7 @@ _RAW_DIRS = (
 CANDIDATE_DIRS = [np.array(d, dtype=np.float64) / np.linalg.norm(d) for d in _RAW_DIRS]
 
 
-SEQUENCER_VERSION = 4
+SEQUENCER_VERSION = 5
 
 
 MAX_REPAIR_ITERS = 8
@@ -82,7 +82,6 @@ def _repair_quality_is_acceptable(
         new_red <= old_red
         and new_unresolved <= old_unresolved
         and amber_delta <= max_added_amber
-        and (amber_delta <= 0 or new_red < old_red)
     )
 
 
@@ -196,7 +195,7 @@ _SOLVER_CACHE_LOCK = threading.Lock()
 _SOLVER_CTX_CACHE: OrderedDict[tuple, tuple[list[AssemblyNode], tuple]] = OrderedDict()
 
 
-_SOLVER_CACHE_MAX = 500
+_SOLVER_CACHE_MAX = 64
 
 
 _GEOMETRY_DIGEST_LOCK = threading.Lock()
@@ -217,55 +216,22 @@ _EXPOSURE_CACHE_LOCK = threading.Lock()
 _EXPOSURE_CACHE_MAX = 8
 
 
-def _up_vector(up_axis: Optional[str], build_axis: Optional[list[float]] = None) -> np.ndarray:
-    if build_axis is not None and len(build_axis) == 3:
-        v = np.array([float(x) for x in build_axis], dtype=np.float64)
-        n = float(np.linalg.norm(v))
-        if n > 1e-8:
-            return v / n
-    return _UP_AXIS_VECTORS.get(up_axis or "+Y", _UP_AXIS_VECTORS["+Y"]).copy()
-
-
 def _orthonormal_basis(up_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return right-handed (h1, h2, up_vec) basis without hardcoding global X/Y/Z."""
     u = up_vec / max(1e-12, float(np.linalg.norm(up_vec)))
-    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-    if abs(float(np.dot(ref, u))) > 0.9:
-        ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    h1 = np.cross(u, ref)
-    h1 = h1 / max(1e-12, float(np.linalg.norm(h1)))
-    h2 = np.cross(u, h1)
-    h2 = h2 / max(1e-12, float(np.linalg.norm(h2)))
+    h1, h2 = _cad_orthonormal_basis(u)
     return h1, h2, u
-
-
-def _collect_leaves(node: AssemblyNode) -> list[AssemblyNode]:
-    if node.node_type == "part":
-        return [node]
-    out: list[AssemblyNode] = []
-    for c in node.children:
-        out.extend(_collect_leaves(c))
-    return out
 
 
 def _unit_bbox(node: AssemblyNode) -> tuple[np.ndarray, np.ndarray]:
     if node.bbox is not None:
         return np.array(node.bbox.min, dtype=np.float64), np.array(node.bbox.max, dtype=np.float64)
-    m = np.array(node.transform, dtype=np.float64).reshape(4, 4)
-    p = m[:3, 3]
+    if len(node.transform) == 16:
+        m = np.array(node.transform, dtype=np.float64).reshape(4, 4)
+        p = m[:3, 3]
+    else:
+        p = np.zeros(3, dtype=np.float64)
     return p - 1.0, p + 1.0
-
-
-def _bbox_corners(bmin: np.ndarray, bmax: np.ndarray) -> np.ndarray:
-    return np.array(
-        [
-            [x, y, z]
-            for x in (bmin[0], bmax[0])
-            for y in (bmin[1], bmax[1])
-            for z in (bmin[2], bmax[2])
-        ],
-        dtype=np.float64,
-    )
 
 
 def _sample_unit_points(
@@ -636,6 +602,7 @@ class _UnitGeom:
     horiz_dist_center: float
     is_subassembly: bool
     leaf_count: int
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -657,6 +624,7 @@ class _AssemblyGeomSummary:
     median_vol: float
     median_d_min: float
     units: list[_UnitGeom]
+    geom_digest: str = ""
 
 
 def _extract_geometry(
@@ -719,6 +687,7 @@ def _extract_geometry(
         u_mid = 0.5 * (u_lo + u_hi)
         h1_c = 0.5 * (h1_lo + h1_hi)
         h2_c = 0.5 * (h2_lo + h2_hi)
+        b_ctr = 0.5 * (boxes[i][0] + boxes[i][1])
 
         grounded = u_lo <= m_u_min + contact_tol_mm
         flush_h1 = (h1_lo <= m_h1_min + skin_tol) or (h1_hi >= m_h1_max - skin_tol)
@@ -760,6 +729,7 @@ def _extract_geometry(
                 horiz_dist_center=h_dist,
                 is_subassembly=(units[i].node_type == "subassembly"),
                 leaf_count=len(_collect_leaves(units[i])),
+                center=(float(b_ctr[0]), float(b_ctr[1]), float(b_ctr[2])),
             )
         )
 
@@ -1032,6 +1002,7 @@ def _prepare_solver_context(
     up_vec: np.ndarray,
     cache_cg: bool = True,
     cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ):
     if cancel_check and cancel_check():
         raise RuntimeError("Cancelled by user.")
@@ -1039,35 +1010,74 @@ def _prepare_solver_context(
     intersector_cache: dict[str, object] = {}
     mesh_dir = cache_dir / file_hash / "meshes"
 
+    needed_mids = {lf.mesh_id for u in units for lf in _collect_leaves(u) if lf.mesh_id}
+    target_glbs = [mid for mid in glb_files if (not needed_mids or mid in needed_mids)]
+
     def _load_one_proxy(mesh_id: str) -> tuple[str, Optional[trimesh.Trimesh], Optional[object]]:
         if cancel_check and cancel_check():
             raise RuntimeError("Cancelled by user.")
         p = mesh_dir / f"{mesh_id}.glb"
         if not p.exists():
             return mesh_id, None, None
+        proxy_cache_path = mesh_dir / f"{mesh_id}.proxy2500.npz"
+        try:
+            st = p.stat()
+            if proxy_cache_path.exists():
+                with np.load(proxy_cache_path) as data:
+                    if (
+                        int(data["src_mtime_ns"]) == st.st_mtime_ns
+                        and int(data["src_size"]) == st.st_size
+                    ):
+                        proxy = trimesh.Trimesh(vertices=data["vertices"], faces=data["faces"], process=False)
+                        return mesh_id, proxy, _build_intersector(proxy)
+        except Exception:
+            pass
         try:
             scene_or_mesh = trimesh.load(str(p), force="mesh")
             if isinstance(scene_or_mesh, trimesh.Trimesh):
                 proxy = decimate_mesh_to(scene_or_mesh, 2500, max_reduction=0.995)
+                try:
+                    st = p.stat()
+                    tmp_npz = mesh_dir / f"{mesh_id}.proxy2500.tmp.npz"
+                    np.savez(
+                        tmp_npz,
+                        vertices=np.asarray(proxy.vertices, dtype=np.float32),
+                        faces=np.asarray(proxy.faces, dtype=np.int32),
+                        src_mtime_ns=np.int64(st.st_mtime_ns),
+                        src_size=np.int64(st.st_size),
+                    )
+                    tmp_npz.replace(proxy_cache_path)
+                except Exception:
+                    pass
                 return mesh_id, proxy, _build_intersector(proxy)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.warning("Failed to load proxy GLB %s: %s", p, exc)
         return mesh_id, None, None
 
-    if len(glb_files) >= 4:
-        workers = min(8, max(2, os.cpu_count() or 4), len(glb_files))
+    total_glbs = max(1, len(target_glbs))
+    loaded_count = 0
+    if len(target_glbs) >= 4:
+        workers = min(8, max(2, os.cpu_count() or 4), len(target_glbs))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for mid, proxy, inter in pool.map(_load_one_proxy, glb_files):
+            for mid, proxy, inter in pool.map(_load_one_proxy, target_glbs):
                 if cancel_check and cancel_check():
                     raise RuntimeError("Cancelled by user.")
+                loaded_count += 1
+                if progress_cb and (loaded_count % 4 == 0 or loaded_count == total_glbs):
+                    pct = 5.0 + 5.0 * (loaded_count / total_glbs)
+                    progress_cb(round(pct, 1), f"Loading proxy meshes ({loaded_count}/{total_glbs})")
                 if proxy is not None and inter is not None:
                     mesh_cache[mid] = proxy
                     intersector_cache[mid] = inter
     else:
-        for mesh_id in glb_files:
+        for mesh_id in target_glbs:
             if cancel_check and cancel_check():
                 raise RuntimeError("Cancelled by user.")
             mid, proxy, inter = _load_one_proxy(mesh_id)
+            loaded_count += 1
+            if progress_cb:
+                pct = 5.0 + 5.0 * (loaded_count / total_glbs)
+                progress_cb(round(pct, 1), f"Loading proxy meshes ({loaded_count}/{total_glbs})")
             if proxy is not None and inter is not None:
                 mesh_cache[mid] = proxy
                 intersector_cache[mid] = inter
@@ -1095,8 +1105,13 @@ def _prepare_solver_context(
         principal_axes.append(_principal_axis(u, pts_list[idx]))
 
     adj = None
-    cg_path = cache_dir / file_hash / "contact_graph.json"
     unit_ids_hash = hashlib.md5(",".join(u.id for u in units).encode("utf-8")).hexdigest()
+    default_cg_path = cache_dir / file_hash / "contact_graph.json"
+    scoped_cg_path = cache_dir / file_hash / f"contact_graph_{unit_ids_hash[:8]}_{round(contact_tol_mm, 3)}.json"
+    cg_path = scoped_cg_path if scoped_cg_path.exists() else default_cg_path
+    geom_sig_for_cg = hashlib.md5(
+        json.dumps([[round(float(v), 2) for v in b[0]] + [round(float(v), 2) for v in b[1]] for b in boxes]).encode("utf-8")
+    ).hexdigest()[:12]
     if cache_cg and cg_path.exists():
         try:
             raw_cg = json.loads(cg_path.read_text(encoding="utf-8"))
@@ -1107,31 +1122,37 @@ def _prepare_solver_context(
                 and raw_cg.get("mesh_count") == len(intersector_cache)
                 and abs(float(raw_cg.get("tol_mm", -1.0)) - contact_tol_mm) < 1e-6
                 and raw_cg.get("unit_ids_hash") == unit_ids_hash
+                and raw_cg.get("geom_sig") in (None, geom_sig_for_cg)
                 and len(raw_cg.get("adj", {})) == len(units)
             ):
                 adj = {int(k): v for k, v in raw_cg["adj"].items()}
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning("Ignoring unreadable contact graph cache %s: %s", cg_path, exc)
             adj = None
 
     if adj is None:
+        if progress_cb:
+            progress_cb(11.0, "Refining contact graph")
         raw_adj = build_contact_graph(units, tol_mm=contact_tol_mm)
         adj = _refine_contact_graph_with_meshes(raw_adj, unit_leaf_records, intersector_cache, contact_tol_mm)
         if cache_cg:
-            atomic_write_text(
-                cg_path,
-                json.dumps(
-                    {
-                        "parser_version": PARSER_VERSION,
-                        "refined": True,
-                        "mesh_count": len(intersector_cache),
-                        "tol_mm": contact_tol_mm,
-                        "unit_ids_hash": unit_ids_hash,
-                        "adj": {str(k): v for k, v in adj.items()},
-                    }
-                ),
+            cg_payload = json.dumps(
+                {
+                    "parser_version": PARSER_VERSION,
+                    "refined": True,
+                    "mesh_count": len(intersector_cache),
+                    "tol_mm": contact_tol_mm,
+                    "unit_ids_hash": unit_ids_hash,
+                    "geom_sig": geom_sig_for_cg,
+                    "adj": {str(k): v for k, v in adj.items()},
+                }
             )
+            atomic_write_text(scoped_cg_path, cg_payload)
+            if not default_cg_path.exists():
+                atomic_write_text(default_cg_path, cg_payload)
 
     geom = _extract_geometry(units, boxes, up_vec, contact_tol_mm)
+    geom.geom_digest = _get_geometry_digest(units, up_axis="+Y", build_axis=up_vec.tolist())
     enclosed_by, encloses = _compute_enclosure_sets(geom, contact_tol_mm)
 
     return (
@@ -1159,17 +1180,28 @@ def _get_geometry_digest(
     """Compute and memoize one quantized geometry digest per tree version / orientation / granularity."""
     b_sig = tuple(round(float(x), 4) for x in build_axis) if build_axis else None
     sup_sig = tuple(sorted(suppressed_ids or ()))
-    ptr_key = (
-        tuple((u.id, id(u), round(float(u.volume_mm3 or 0.0), 3)) for u in units),
+    # Content-based key (no Python object id()) prevents GC address-reuse collisions.
+    content_key = (
+        tuple(
+            (
+                u.id,
+                u.mesh_id or "",
+                round(float(u.volume_mm3 or 0.0), 3),
+                tuple(round(float(v), 3) for v in u.bbox.min) if u.bbox else None,
+                tuple(round(float(v), 3) for v in u.bbox.max) if u.bbox else None,
+                tuple(round(float(v), 4) for v in (u.transform or ())),
+            )
+            for u in units
+        ),
         up_axis,
         b_sig,
         granularity,
         sup_sig,
     )
     with _GEOMETRY_DIGEST_LOCK:
-        hit = _GEOMETRY_DIGEST_CACHE.get(ptr_key)
+        hit = _GEOMETRY_DIGEST_CACHE.get(content_key)
         if hit is not None:
-            _GEOMETRY_DIGEST_CACHE.move_to_end(ptr_key)
+            _GEOMETRY_DIGEST_CACHE.move_to_end(content_key)
             return hit
 
     rows = [
@@ -1179,7 +1211,18 @@ def _get_geometry_digest(
             [round(float(v), 3) for v in u.bbox.min] if u.bbox else None,
             [round(float(v), 3) for v in u.bbox.max] if u.bbox else None,
             [round(float(v), 4) for v in (u.transform or [])],
-            [l.id for l in _collect_leaves(u)] if u.node_type != "part" else [u.id],
+            [
+                [
+                    l.id,
+                    l.mesh_id or "",
+                    [round(float(v), 3) for v in l.bbox.min] if l.bbox else None,
+                    [round(float(v), 3) for v in l.bbox.max] if l.bbox else None,
+                    [round(float(v), 4) for v in (l.transform or [])],
+                ]
+                for l in _collect_leaves(u)
+            ]
+            if u.node_type != "part"
+            else [u.id],
         ]
         for u in units
     ]
@@ -1196,7 +1239,7 @@ def _get_geometry_digest(
     ).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()[:24]
     with _GEOMETRY_DIGEST_LOCK:
-        _GEOMETRY_DIGEST_CACHE[ptr_key] = digest
+        _GEOMETRY_DIGEST_CACHE[content_key] = digest
         while len(_GEOMETRY_DIGEST_CACHE) > _GEOMETRY_DIGEST_CACHE_MAX:
             _GEOMETRY_DIGEST_CACHE.popitem(last=False)
     return digest
@@ -1304,7 +1347,7 @@ def _find_blocking_obstacles_for_dir(
                 break
         if unit_blocked:
             blockers.append(j)
-            if stop_after is not None and len(blockers) > stop_after:
+            if stop_after is not None and len(blockers) >= max(1, stop_after):
                 break
     return blockers
 
@@ -1505,16 +1548,17 @@ def _get_unit_exposures(units, ctx, cache_dir: Path, file_hash: str, tolerance_m
         if hit is not None:
             _EXPOSURE_CACHE.move_to_end(key)
             return hit
-        exposures = _facade_override('_compute_unit_exposures', _compute_unit_exposures)(units, ctx, tolerance_mm)
-        # Effort bias: larger-volume units slightly preferred among exposure ties.
-        vols = [float(u.volume_mm3 or 0.0) for u in units]
-        max_vol = max(vols) if vols and max(vols) > 0 else 1.0
-        effort_bias = [1.0 - (v / max_vol) for v in vols]
-        result = (exposures, effort_bias)
+    exposures = _facade_override('_compute_unit_exposures', _compute_unit_exposures)(units, ctx, tolerance_mm)
+    # Effort bias: larger-volume units slightly preferred among exposure ties.
+    vols = [float(u.volume_mm3 or 0.0) for u in units]
+    max_vol = max(vols) if vols and max(vols) > 0 else 1.0
+    effort_bias = [1.0 - (v / max_vol) for v in vols]
+    result = (exposures, effort_bias)
+    with _EXPOSURE_CACHE_LOCK:
         _EXPOSURE_CACHE[key] = result
         while len(_EXPOSURE_CACHE) > _EXPOSURE_CACHE_MAX:
             _EXPOSURE_CACHE.popitem(last=False)
-        return result
+    return result
 
 
 def _get_cached_solver_context(
@@ -1526,12 +1570,22 @@ def _get_cached_solver_context(
     eff_up: str,
     build_axis: Optional[list[float]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ):
     if cancel_check and cancel_check():
         raise RuntimeError("Cancelled by user.")
     geom_digest = _get_geometry_digest(units, up_axis=eff_up, build_axis=build_axis)
     b_sig = tuple(round(float(x), 4) for x in build_axis) if build_axis else None
-    key = (str(cache_dir), file_hash, eff_up, b_sig, round(eff_tol, 4), tuple(u.id for u in units), geom_digest)
+    mesh_dir = cache_dir / file_hash / "meshes"
+    glb_sig = tuple(
+        sorted(
+            (mid, (mesh_dir / f"{mid}.glb").stat().st_mtime_ns, (mesh_dir / f"{mid}.glb").stat().st_size)
+            if (mesh_dir / f"{mid}.glb").exists()
+            else (mid, 0, 0)
+            for mid in (glb_files or {})
+        )
+    )
+    key = (str(cache_dir), file_hash, eff_up, b_sig, round(eff_tol, 4), tuple(u.id for u in units), geom_digest, glb_sig)
     with _SOLVER_CACHE_LOCK:
         hit = _SOLVER_CTX_CACHE.get(key)
         if hit is not None:
@@ -1541,6 +1595,8 @@ def _get_cached_solver_context(
     prep_kwargs = {"cache_cg": True}
     if cancel_check is not None:
         prep_kwargs["cancel_check"] = cancel_check
+    if progress_cb is not None and "progress_cb" in inspect.signature(prep_fn).parameters:
+        prep_kwargs["progress_cb"] = progress_cb
     ctx = prep_fn(
         units,
         cache_dir,

@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Crosshair, GitCompare, X } from 'lucide-react';
+import { Crosshair, GitCompare } from 'lucide-react';
+import { compareBuildVariants, isAbortError } from '../api';
 import type { BuildVariant, VariantCompareResponse } from '../types';
+import { ModalShell } from './ui/ModalShell';
 
 export const CompareBuildsModal: React.FC<{
   fileHash: string;
@@ -29,31 +31,22 @@ export const CompareBuildsModal: React.FC<{
 
   useEffect(() => {
     if (!vidA || !vidB) return;
-    let cancelled = false;
+    const ctrl = new AbortController();
     setLoading(true);
     setError(null);
-    fetch(
-      `/api/project/${fileHash}/variants/compare?a=${encodeURIComponent(vidA)}&b=${encodeURIComponent(vidB)}`
-    )
-      .then(async (r) => {
-        if (!r.ok) {
-          const payload = await r.json().catch(() => ({}));
-          throw new Error(payload.detail || `Comparison failed (HTTP ${r.status})`);
-        }
-        return r.json();
-      })
-      .then((res: VariantCompareResponse) => {
-        if (!cancelled) setData(res);
+    compareBuildVariants(fileHash, vidA, vidB, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setData(res);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Could not compare variants.');
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          setError(err instanceof Error ? err.message : 'Could not compare variants.');
+        }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => ctrl.abort();
   }, [fileHash, vidA, vidB]);
 
   const badgeTone = (status?: string) => {
@@ -66,30 +59,14 @@ export const CompareBuildsModal: React.FC<{
   };
 
   return (
-    <div
-      className="fixed inset-0 bg-black/45 flex items-center justify-center z-50"
-      onClick={onClose}
+    <ModalShell
+      title="Compare Build Variants"
+      icon={<GitCompare size={16} className="text-[#0B2A4A]" />}
+      onClose={onClose}
+      closeLabel="Close compare builds modal"
+      maxWidthClass="max-w-3xl"
+      bodyClassName="p-4 space-y-3 overflow-y-auto flex-1 text-xs"
     >
-      <div
-        className="bg-white rounded-xl border border-slate-200 shadow-2xl w-[720px] max-w-[95vw] max-h-[88vh] flex flex-col overflow-hidden text-xs"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
-          <div className="flex items-center gap-2 font-bold text-sm text-[#0B2A4A]">
-            <GitCompare size={16} />
-            Compare Build Variants
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close compare builds modal"
-            className="p-1 rounded hover:bg-slate-200 text-slate-500"
-          >
-            <X size={16} />
-          </button>
-        </div>
-
-        <div className="p-4 space-y-3 overflow-y-auto flex-1">
           <div className="grid grid-cols-2 gap-3">
             <label className="space-y-1">
               <span className="font-semibold text-slate-700 block">Build A</span>
@@ -219,7 +196,10 @@ export const CompareBuildsModal: React.FC<{
                             <td className="p-1.5 text-right">
                               <button
                                 type="button"
-                                onClick={() => onLocatePart(mp.unit_id)}
+                                onClick={() => {
+                                  onLocatePart(mp.unit_id);
+                                  onClose();
+                                }}
                                 className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] font-semibold inline-flex items-center gap-1"
                               >
                                 <Crosshair size={11} />
@@ -258,7 +238,10 @@ export const CompareBuildsModal: React.FC<{
                             <td className="p-1.5 text-right">
                               <button
                                 type="button"
-                                onClick={() => onLocatePart(dd.unit_id)}
+                                onClick={() => {
+                                  onLocatePart(dd.unit_id);
+                                  onClose();
+                                }}
                                 className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] font-semibold inline-flex items-center gap-1"
                               >
                                 <Crosshair size={11} />
@@ -274,8 +257,6 @@ export const CompareBuildsModal: React.FC<{
               )}
             </>
           )}
-        </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

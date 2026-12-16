@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Search } from 'lucide-react';
 import type { AssemblyNode } from '../types';
+import { collectLeafIds, containsNodeId } from '../utils/tree';
 import { PartIcon } from './PartIcon';
 
 function matchesSearch(node: AssemblyNode, q: string): boolean {
@@ -13,17 +14,6 @@ function matchesSearch(node: AssemblyNode, q: string): boolean {
     return true;
   }
   return node.children.some((c) => matchesSearch(c, q));
-}
-
-function containsNodeId(node: AssemblyNode, targetId: string | null): boolean {
-  if (!targetId) return false;
-  if (node.id === targetId) return true;
-  return node.children.some((c) => containsNodeId(c, targetId));
-}
-
-function collectLeafIds(node: AssemblyNode): string[] {
-  if (node.node_type === 'part') return [node.id];
-  return node.children.flatMap(collectLeafIds);
 }
 
 const TreeNode: React.FC<{
@@ -95,7 +85,17 @@ const TreeNode: React.FC<{
     <div>
       <div
         ref={rowRef}
-        className={`flex items-center gap-1.5 px-2 py-1 rounded cursor-pointer text-xs transition-colors ${
+        role="button"
+        tabIndex={0}
+        aria-expanded={hasChildren ? isExpanded : undefined}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (hasChildren) setOpen(!open);
+            if (node.node_type === 'part') onSelect(node.id);
+          }
+        }}
+        className={`flex items-center gap-1.5 px-2 py-1 rounded cursor-pointer text-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3F7CCB] ${
           isSelected
             ? 'bg-orange-100 ring-1 ring-orange-400 text-orange-950'
             : isHovered

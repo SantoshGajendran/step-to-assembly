@@ -163,6 +163,8 @@ class _BitWriter:
 
 def _u3d_str(s: str) -> bytes:
     enc = s.encode("utf-8", errors="replace")
+    if len(enc) > 65535:
+        enc = enc[:65535]
     return struct.pack("<H", len(enc)) + enc
 
 

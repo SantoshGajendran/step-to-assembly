@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRightLeft, CheckCircle2, GitCompare, PlusCircle, Sparkles, X } from 'lucide-react';
+import { ArrowRightLeft, CheckCircle2, GitCompare, PlusCircle, Sparkles } from 'lucide-react';
 import type { ImportResult, ProjectSummary, SequenceMatchReport } from '../types';
+import { ModalShell } from './ui/ModalShell';
 
 interface RevisionDiffData {
   report: SequenceMatchReport;
@@ -110,30 +111,46 @@ export const RevisionDiffModal: React.FC<{
   };
 
   return (
-    <div
-      className="fixed inset-0 bg-black/45 flex items-center justify-center z-50"
-      onClick={onClose}
-    >
-      <div
-        data-testid="revision-diff-modal"
-        className="bg-white rounded-xl border border-slate-200 shadow-2xl w-[540px] max-h-[88vh] overflow-y-auto p-5 text-xs space-y-3.5"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
-          <div className="flex items-center gap-2">
-            <GitCompare size={16} className="text-[#3F7CCB]" />
-            <span className="font-bold text-sm text-[#0B2A4A]">
-              Revision Carry-Over &amp; Diff
-            </span>
-          </div>
+    <ModalShell
+      title="Revision Carry-Over & Diff"
+      icon={<GitCompare size={16} className="text-[#3F7CCB]" />}
+      onClose={onClose}
+      closeLabel="Close revision diff dialog"
+      maxWidthClass="max-w-xl"
+      bodyClassName="p-4 sm:p-5 overflow-y-auto flex-1 text-xs space-y-3.5"
+      testId="revision-diff-modal"
+      footer={
+        <>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded hover:bg-slate-100 text-slate-500"
+            className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 text-xs"
           >
-            <X size={15} />
+            Cancel
           </button>
-        </div>
+          <button
+            type="button"
+            disabled={!sourceHash || applying || loadingDiff}
+            onClick={() => void applyCarryover(false)}
+            className="px-3 py-1.5 rounded border border-[#0B2A4A] bg-white hover:bg-slate-50 text-[#0B2A4A] font-semibold flex items-center gap-1.5 disabled:opacity-45 text-xs"
+          >
+            <CheckCircle2 size={13} />
+            Apply Carryover
+          </button>
+          {diff && diff.report.new_parts.length > 0 && (
+            <button
+              type="button"
+              disabled={!sourceHash || applying || loadingDiff}
+              onClick={() => void applyCarryover(true)}
+              className="px-3 py-1.5 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white font-semibold flex items-center gap-1.5 disabled:opacity-45 text-xs"
+            >
+              <Sparkles size={13} />
+              Apply &amp; Auto-Place New Parts
+            </button>
+          )}
+        </>
+      }
+    >
 
         <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 flex items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
@@ -232,36 +249,6 @@ export const RevisionDiffModal: React.FC<{
           </div>
         )}
 
-        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={!sourceHash || applying || loadingDiff}
-            onClick={() => void applyCarryover(false)}
-            className="px-3 py-1.5 rounded border border-[#0B2A4A] bg-white hover:bg-slate-50 text-[#0B2A4A] font-semibold flex items-center gap-1.5 disabled:opacity-45"
-          >
-            <CheckCircle2 size={13} />
-            Apply Carryover
-          </button>
-          {diff && diff.report.new_parts.length > 0 && (
-            <button
-              type="button"
-              disabled={!sourceHash || applying || loadingDiff}
-              onClick={() => void applyCarryover(true)}
-              className="px-3 py-1.5 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white font-semibold flex items-center gap-1.5 disabled:opacity-45"
-            >
-              <Sparkles size={13} />
-              Apply &amp; Auto-Place New Parts
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

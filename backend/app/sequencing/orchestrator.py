@@ -6,11 +6,13 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
 import sys
 import threading
 import time
 from collections import OrderedDict, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Optional
@@ -79,13 +81,27 @@ def generate_assembly_sequence(
 
     if cancel_check and cancel_check():
         raise RuntimeError("STEP import cancelled by user.")
-    ctx = _prepare_solver_context(units, cache_dir, file_hash, glb_files, eff_tol, up_vec, cache_cg=True)
+    ctx = _prepare_solver_context(
+        units,
+        cache_dir,
+        file_hash,
+        glb_files,
+        eff_tol,
+        up_vec,
+        cache_cg=True,
+        cancel_check=cancel_check,
+    )
     steps = _solve_disassembly_sequence(
         units,
         ctx,
         min_parts_per_step=eff_min,
         max_parts_per_step=eff_max,
         tolerance_mm=eff_tol,
+        sequence_constraints=(getattr(settings, "sequence_constraints", None) if settings is not None else None),
+        role_overrides=(getattr(settings, "role_overrides", None) if settings is not None else None),
+        anchor_unit_id=(getattr(settings, "anchor_unit_id", None) if settings is not None else None),
+        anchor_instance_path=(getattr(settings, "anchor_instance_path", None) if settings is not None else None),
+        anchor_part_no=(getattr(settings, "anchor_part_no", None) if settings is not None else None),
         start_step_num=1,
         step_source="auto",
         cancel_check=cancel_check,
@@ -148,7 +164,10 @@ def generate_auto_recorded_sequence(
     if mode == "selection":
         if not selected_nums:
             raise ValueError("Select at least one unlocked step to re-run.")
-        if all(st.locked for st in existing_steps if st.step_number in selected_nums):
+        matching_steps = [st for st in existing_steps if st.step_number in selected_nums]
+        if not matching_steps:
+            raise ValueError("No matching steps found for selection.")
+        if all(st.locked for st in matching_steps):
             raise ValueError("Selected steps are all locked; unlock them before re-running Auto-Record.")
         sel_indices = [
             i
@@ -248,9 +267,12 @@ def generate_auto_recorded_sequence(
         units, cache_dir, file_hash, glb_files, eff_tol, eff_up,
         build_axis=(settings.build_axis if settings is not None else None),
         cancel_check=cancel_check,
+        progress_cb=progress_cb,
     )
 
     mesh_cache, intersector_cache, boxes, centers, geom, adj, enclosed_by, encloses, pts_list, unit_leaf_records, principal_axes = ctx
+    if progress_cb:
+        progress_cb(13.0, "Classifying parts & support graph")
     anchor_idx = _select_base_anchor(
         geom,
         adj,
@@ -277,6 +299,8 @@ def generate_auto_recorded_sequence(
         anchor_idx,
         eff_tol,
     )
+    if progress_cb:
+        progress_cb(15.0, "Detecting joints & assembly patterns")
     mounting_joints = _detect_joints_from_geometry(
         units,
         ctx,
@@ -291,6 +315,8 @@ def generate_auto_recorded_sequence(
     )
     if eff_profile == "generic":
         eff_profile = _infer_category_profile(units, geom, adj, tiers, detected_patterns)
+    if progress_cb:
+        progress_cb(18.0, "Building mounting tree")
     mounting_tree = build_mounting_tree(
         units,
         ctx,
@@ -336,7 +362,14 @@ def generate_auto_recorded_sequence(
 
     shared_strat_cache: dict = {}
 
-    def _run_one_strategy(strat_id: str, prog_cb=None, time_budget_s: Optional[float] = None) -> list[dict]:
+    def _run_one_strategy(
+        strat_id: str,
+        prog_cb=None,
+        time_budget_s: Optional[float] = None,
+        local_cache: Optional[dict] = None,
+        strat_cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> list[dict]:
+        eff_cancel = strat_cancel_check if strat_cancel_check is not None else cancel_check
         if strat_id == "beam":
             return _solve_beam_sequence(
                 units,
@@ -359,7 +392,7 @@ def generate_auto_recorded_sequence(
                 step_source="auto",
                 settings=settings,
                 progress_cb=prog_cb,
-                cancel_check=cancel_check,
+                cancel_check=eff_cancel,
             )
         if strat_id == "outside_in":
             return _solve_disassembly_sequence(
@@ -380,7 +413,7 @@ def generate_auto_recorded_sequence(
                 start_step_num=start_step_num,
                 step_source="auto",
                 progress_cb=prog_cb,
-                cancel_check=cancel_check,
+                cancel_check=eff_cancel,
             )
         if strat_id in ("mounting_tree_dfs", "mounting_tree_bfs"):
             return solve_mounting_tree_sequence(
@@ -398,7 +431,7 @@ def generate_auto_recorded_sequence(
                 role_overrides=(settings.role_overrides if settings is not None else None),
                 start_step_num=start_step_num,
                 step_source="auto",
-                cancel_check=cancel_check,
+                cancel_check=eff_cancel,
                 joints=mounting_joints,
                 patterns=detected_patterns,
             )
@@ -422,12 +455,12 @@ def generate_auto_recorded_sequence(
             anchor_part_no=(settings.anchor_part_no if settings is not None else None),
             start_step_num=start_step_num,
             step_source="auto",
-            cancel_check=cancel_check,
+            cancel_check=eff_cancel,
             custom_subassembly_groups=(getattr(settings, "custom_subassembly_groups", None) if settings is not None else None),
             patterns=detected_patterns,
             joints=mounting_joints,
             mounting_tree=mounting_tree,
-            shared_cache=shared_strat_cache,
+            shared_cache=(local_cache if local_cache is not None else shared_strat_cache),
             time_budget_s=time_budget_s,
         )
 
@@ -450,120 +483,156 @@ def generate_auto_recorded_sequence(
         race_t0 = time.time()
         race_budget_s = 18.0
         incomplete_race = False
-        for s_idx, s_id in enumerate(candidate_strategies):
-            if stop_use_best_check and stop_use_best_check() and best_out is not None:
-                incomplete_race = True
-                for skipped_id in candidate_strategies[s_idx:]:
-                    strategy_scores.append({
-                        "id": skipped_id,
-                        "label": _STRATEGY_LABELS.get(skipped_id, skipped_id),
-                        "status": "skipped",
-                        "termination_reason": "user_stopped_use_best",
-                        "elapsed_ms": 0,
-                        "warnings": 0,
-                        "unresolved_errors": None,
-                        "unresolved_warnings": None,
-                        "steps": None,
-                    })
-                break
-            if cancel_check and cancel_check():
-                raise RuntimeError("Auto-record cancelled by user.")
-            elapsed_s = time.time() - race_t0
-            if elapsed_s >= race_budget_s:
-                incomplete_race = True
-                for skipped_id in candidate_strategies[s_idx:]:
-                    strategy_scores.append({
-                        "id": skipped_id,
-                        "label": _STRATEGY_LABELS.get(skipped_id, skipped_id),
-                        "status": "skipped",
-                        "termination_reason": "shared_auto_budget_exhausted",
-                        "elapsed_ms": int(max(0.0, elapsed_s) * 1000),
-                        "warnings": 0,
-                        "unresolved_errors": None,
-                        "unresolved_warnings": None,
-                        "steps": None,
-                    })
-                break
-            if progress_cb:
-                pct = 12.0 + (s_idx / max(1, len(candidate_strategies))) * 76.0
-                progress_cb(pct, f"Evaluating {_STRATEGY_LABELS.get(s_id, s_id)} strategy")
-            candidate_t0 = time.time()
-            try:
-                rem_budget = max(1.5, race_budget_s - (time.time() - race_t0))
-                cand_steps_dicts = _run_one_strategy(s_id, time_budget_s=rem_budget)
-            except Exception as exc:
+        race_stop_event = threading.Event()
+
+        def _race_cancel() -> bool:
+            return race_stop_event.is_set() or bool(cancel_check and cancel_check())
+
+        def _run_candidate_worker(s_id: str) -> tuple[str, float, list[dict]]:
+            c_t0 = time.time()
+            rem_b = max(1.5, race_budget_s - (time.time() - race_t0))
+            steps_out = _run_one_strategy(
+                s_id,
+                time_budget_s=rem_b,
+                local_cache={},
+                strat_cancel_check=_race_cancel,
+            )
+            return s_id, time.time() - c_t0, steps_out
+
+        if progress_cb:
+            progress_cb(20.0, f"Evaluating {len(candidate_strategies)} strategies in parallel")
+
+        max_workers = min(len(candidate_strategies), max(2, os.cpu_count() or 4))
+        completed_count = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fut_to_sid = {pool.submit(_run_candidate_worker, s_id): s_id for s_id in candidate_strategies}
+            pending = set(fut_to_sid.keys())
+            while pending:
                 if cancel_check and cancel_check():
-                    raise
-                elapsed_ms = int((time.time() - candidate_t0) * 1000)
-                strategy_scores.append({
-                    "id": s_id,
-                    "label": _STRATEGY_LABELS.get(s_id, s_id),
-                    "status": "failed",
-                    "termination_reason": str(exc),
-                    "elapsed_ms": elapsed_ms,
-                    "warnings": 1,
-                    "unresolved_errors": 1,
-                    "unresolved_warnings": 0,
-                    "steps": None,
-                })
-                if score_cb:
-                    score_cb(list(strategy_scores), None)
-                continue
-            cand_combined_dicts = [s.model_dump() for s in locked_prefix] + cand_steps_dicts + [s.model_dump() for s in suffix_steps]
-            for idx_s, s_d in enumerate(cand_combined_dicts, start=1):
-                s_d["step_number"] = idx_s
-            cand_objs = [AssemblyStep(**s_d) for s_d in cand_combined_dicts]
-            omitted, duplicates, unresolved, coverage_diagnostics = _sequence_coverage(
-                units,
-                cand_objs,
-            )
-            coverage_fail = bool(omitted or duplicates or unresolved)
-            eff = _compute_effort_metrics(cand_combined_dicts, coverage_diagnostics, tier_by_unit_id=tier_by_unit_id)
-            unres_err = len([d for d in coverage_diagnostics if d.get("severity") == "error"])
-            unres_warn = sum(1 for st in cand_combined_dicts for sp in st.get("parts", []) if not sp.get("collision_free", True) and not sp.get("manual_insertion", False))
-            phase_invs = int(eff.get("phase_inversions", 0))
-            flips = int(eff.get("fixture_flips", 0))
-            rehand = int(eff.get("loose_rehandling", 0))
-            st_cnt = len(cand_objs)
-            cand_fp = _sequence_signature(cand_objs)
-            candidate_elapsed_ms = int((time.time() - candidate_t0) * 1000)
-            candidate_status = (
-                "timed_out"
-                if (time.time() - race_t0) >= race_budget_s
-                else "completed"
-            )
-            if candidate_status != "completed":
-                incomplete_race = True
-            strategy_scores.append({
-                "id": s_id,
-                "label": _STRATEGY_LABELS[s_id],
-                "status": candidate_status,
-                "termination_reason": "completed" if candidate_status == "completed" else "candidate_exceeded_shared_budget",
-                "elapsed_ms": candidate_elapsed_ms,
-                "hard_valid": candidate_status == "completed" and not coverage_fail and unres_err == 0,
-                "warnings": unres_err + unres_warn,
-                "unresolved_errors": unres_err,
-                "unresolved_warnings": unres_warn,
-                "phase_inversions": phase_invs,
-                "support_warnings": 0,
-                "interlock_warnings": unres_warn,
-                "steps": st_cnt,
-                "effort_score": int(eff.get("effort_score", st_cnt)),
-                "fixture_flips": flips,
-                "loose_rehandling": rehand,
-            })
-            # Rank using hard validity, solver-only warnings, flips/rehandling, step count, and deterministic fingerprint (phase_inversions/tool_changes remain informational)
-            rank_key = (unres_err, unres_warn, flips, rehand, st_cnt, cand_fp, s_id)
-            if candidate_status == "completed" and not coverage_fail and unres_err == 0 and (best_rank is None or rank_key < best_rank):
-                best_rank = rank_key
-                best_out = {
-                    "steps": [s.model_dump() for s in cand_objs],
-                }
-                raw_winner_steps = [s.model_dump() for s in cand_objs]
-                selected_strategy = s_id
-            if score_cb:
-                comp_cnt = sum(1 for row in strategy_scores if row.get("status") == "completed")
-                score_cb(list(strategy_scores), f"Best evaluated ({comp_cnt}/{len(candidate_strategies)})")
+                    race_stop_event.set()
+                    raise RuntimeError("Auto-record cancelled by user.")
+                if stop_use_best_check and stop_use_best_check() and best_out is not None:
+                    race_stop_event.set()
+                    incomplete_race = True
+                    for fut in pending:
+                        skipped_id = fut_to_sid[fut]
+                        fut.cancel()
+                        strategy_scores.append({
+                            "id": skipped_id,
+                            "label": _STRATEGY_LABELS.get(skipped_id, skipped_id),
+                            "status": "skipped",
+                            "termination_reason": "user_stopped_use_best",
+                            "elapsed_ms": 0,
+                            "warnings": 0,
+                            "unresolved_errors": None,
+                            "unresolved_warnings": None,
+                            "steps": None,
+                        })
+                    break
+                elapsed_s = time.time() - race_t0
+                if elapsed_s >= race_budget_s and best_out is not None:
+                    race_stop_event.set()
+                    incomplete_race = True
+                    for fut in pending:
+                        skipped_id = fut_to_sid[fut]
+                        fut.cancel()
+                        strategy_scores.append({
+                            "id": skipped_id,
+                            "label": _STRATEGY_LABELS.get(skipped_id, skipped_id),
+                            "status": "skipped",
+                            "termination_reason": "shared_auto_budget_exhausted",
+                            "elapsed_ms": int(max(0.0, elapsed_s) * 1000),
+                            "warnings": 0,
+                            "unresolved_errors": None,
+                            "unresolved_warnings": None,
+                            "steps": None,
+                        })
+                    break
+
+                done, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    s_id = fut_to_sid[fut]
+                    completed_count += 1
+                    try:
+                        _, cand_dt, cand_steps_dicts = fut.result()
+                        candidate_elapsed_ms = int(cand_dt * 1000)
+                    except Exception as exc:
+                        if cancel_check and cancel_check():
+                            race_stop_event.set()
+                            raise
+                        strategy_scores.append({
+                            "id": s_id,
+                            "label": _STRATEGY_LABELS.get(s_id, s_id),
+                            "status": "failed",
+                            "termination_reason": str(exc),
+                            "elapsed_ms": int((time.time() - race_t0) * 1000),
+                            "warnings": 1,
+                            "unresolved_errors": 1,
+                            "unresolved_warnings": 0,
+                            "steps": None,
+                        })
+                        if score_cb:
+                            score_cb(list(strategy_scores), None)
+                        continue
+
+                    if progress_cb:
+                        pct = 20.0 + (completed_count / max(1, len(candidate_strategies))) * 68.0
+                        progress_cb(round(pct, 1), f"Evaluated {_STRATEGY_LABELS.get(s_id, s_id)} ({completed_count}/{len(candidate_strategies)})")
+
+                    cand_combined_dicts = [s.model_dump() for s in locked_prefix] + cand_steps_dicts + [s.model_dump() for s in suffix_steps]
+                    for idx_s, s_d in enumerate(cand_combined_dicts, start=1):
+                        s_d["step_number"] = idx_s
+                    cand_objs = [AssemblyStep(**s_d) for s_d in cand_combined_dicts]
+                    omitted, duplicates, unresolved, coverage_diagnostics = _sequence_coverage(
+                        units,
+                        cand_objs,
+                    )
+                    coverage_fail = bool(omitted or duplicates or unresolved)
+                    eff = _compute_effort_metrics(cand_combined_dicts, coverage_diagnostics, tier_by_unit_id=tier_by_unit_id)
+                    unres_err = len([d for d in coverage_diagnostics if d.get("severity") == "error"])
+                    unres_warn = sum(1 for st in cand_combined_dicts for sp in st.get("parts", []) if not sp.get("collision_free", True) and not sp.get("manual_insertion", False))
+                    phase_invs = int(eff.get("phase_inversions", 0))
+                    flips = int(eff.get("fixture_flips", 0))
+                    rehand = int(eff.get("loose_rehandling", 0))
+                    st_cnt = len(cand_objs)
+                    cand_fp = _sequence_signature(cand_objs)
+                    candidate_status = (
+                        "timed_out"
+                        if (time.time() - race_t0) >= race_budget_s and best_out is not None
+                        else "completed"
+                    )
+                    if candidate_status != "completed":
+                        incomplete_race = True
+                    strategy_scores.append({
+                        "id": s_id,
+                        "label": _STRATEGY_LABELS[s_id],
+                        "status": candidate_status,
+                        "termination_reason": "completed" if candidate_status == "completed" else "candidate_exceeded_shared_budget",
+                        "elapsed_ms": candidate_elapsed_ms,
+                        "hard_valid": candidate_status == "completed" and not coverage_fail and unres_err == 0,
+                        "warnings": unres_err + unres_warn,
+                        "unresolved_errors": unres_err,
+                        "unresolved_warnings": unres_warn,
+                        "phase_inversions": phase_invs,
+                        "support_warnings": 0,
+                        "interlock_warnings": unres_warn,
+                        "steps": st_cnt,
+                        "effort_score": int(eff.get("effort_score", st_cnt)),
+                        "fixture_flips": flips,
+                        "loose_rehandling": rehand,
+                    })
+                    rank_key = (unres_err, unres_warn, flips, rehand, st_cnt, cand_fp, s_id)
+                    if candidate_status == "completed" and not coverage_fail and unres_err == 0 and (best_rank is None or rank_key < best_rank):
+                        best_rank = rank_key
+                        best_out = {
+                            "steps": [s.model_dump() for s in cand_objs],
+                        }
+                        raw_winner_steps = [s.model_dump() for s in cand_objs]
+                        selected_strategy = s_id
+                    if score_cb:
+                        comp_cnt = sum(1 for row in strategy_scores if row.get("status") == "completed")
+                        score_cb(list(strategy_scores), f"Best evaluated ({comp_cnt}/{len(candidate_strategies)})")
+            race_stop_event.set()
 
         if best_out is None:
             raise RuntimeError(
@@ -590,7 +659,9 @@ def generate_auto_recorded_sequence(
                     file_hash,
                     glb_files,
                     win_objs,
-                    settings=eval_settings or ProjectSettings(),
+                    settings=(
+                        (eval_settings or ProjectSettings()).model_copy(update={"up_axis": eff_up})
+                    ),
                     state_source="live_request",
                     cancel_check=cancel_check,
                 )
@@ -648,7 +719,9 @@ def generate_auto_recorded_sequence(
                     file_hash,
                     glb_files,
                     step_objs,
-                    settings=eval_settings or ProjectSettings(),
+                    settings=(
+                        (eval_settings or ProjectSettings()).model_copy(update={"up_axis": eff_up})
+                    ),
                     state_source="live_request",
                     cancel_check=cancel_check,
                 )
@@ -687,6 +760,30 @@ def generate_auto_recorded_sequence(
         deadlock_sccs_out = fix_out.get("deadlock_sccs", [])
 
     # Populate station, operation, joint_state, and gate_check cleanly on unlocked auto steps when unset
+    floating_unit_ids: set[str] = set()
+    if mode == "remaining" or strategy != "auto":
+        # Collect unit_ids that still lack physical support in simulation so shop-floor gate checks flag them
+        if glb_files and len(units) <= 150 and not (cancel_check and cancel_check()):
+            try:
+                from ..simulator import simulate_sequence
+                final_sim = simulate_sequence(
+                    tree,
+                    cache_dir,
+                    file_hash,
+                    glb_files,
+                    [AssemblyStep(**s) for s in combined],
+                    settings=(
+                        (eval_settings or ProjectSettings()).model_copy(update={"up_axis": eff_up})
+                    ),
+                    state_source="live_request",
+                    cancel_check=cancel_check,
+                )
+                for sr in final_sim.steps:
+                    for uid in sr.floating_unit_ids:
+                        floating_unit_ids.add(uid)
+            except Exception:
+                if cancel_check and cancel_check():
+                    raise
     for idx_s, s_d in enumerate(combined):
         if s_d.get("locked"):
             continue
@@ -698,7 +795,10 @@ def generate_auto_recorded_sequence(
                 s_d["station"] = "Final assembly"
             else:
                 s_d["station"] = "Assembly bench"
-        if idx_s == 0 and not s_d.get("gate_check"):
+        step_uids = {sp.get("unit_id") for sp in (s_d.get("parts") or [])}
+        if floating_unit_ids and (step_uids & floating_unit_ids) and not s_d.get("gate_check"):
+            s_d["gate_check"] = "Temporary support / fixture required"
+        elif idx_s == 0 and not s_d.get("gate_check"):
             s_d["gate_check"] = "Level check"
         if (s_d.get("operation") or "place") == "place" and ("door" in title_l or "closure" in title_l):
             s_d["operation"] = "close"
