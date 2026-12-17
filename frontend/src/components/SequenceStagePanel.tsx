@@ -81,7 +81,7 @@ export interface SequenceStagePanelProps {
   onHoverPart: (id: string | null) => void;
   onSelectPart: (id: string | null) => void;
   onFitSelected: () => void;
-  onMovePart: (fromIdx: number, unitId: string, toIdx: number) => void;
+  onMovePart: (fromIdx: number, unitId: string, toIdx: number, toPartIdx?: number) => void;
   onReorderStep: (idx: number, delta: -1 | 1) => void;
   onSplitStep: (idx: number) => void;
   onMergeNext: (idx: number) => void;

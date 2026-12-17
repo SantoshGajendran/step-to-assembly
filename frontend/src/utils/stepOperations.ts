@@ -52,15 +52,38 @@ export function createStepListOps(
   tree?: AssemblyNode | null,
 ) {
   return {
-    movePart: (fromIdx: number, unitId: string, toIdx: number) => {
+    movePart: (fromIdx: number, unitId: string, toIdx: number, toPartIdx?: number) => {
       if (stepsList[fromIdx]?.locked || stepsList[toIdx]?.locked) return;
       const next = stepsList.map((s) => ({ ...s, parts: [...s.parts] }));
       const pIdx = next[fromIdx]?.parts.findIndex((p) => p.unit_id === unitId) ?? -1;
       if (pIdx < 0) return;
+      if (fromIdx === toIdx) {
+        const targetPos =
+          toPartIdx !== undefined
+            ? Math.max(0, Math.min(toPartIdx, next[toIdx].parts.length - 1))
+            : next[toIdx].parts.length - 1;
+        if (pIdx === targetPos) return;
+        const [moved] = next[fromIdx].parts.splice(pIdx, 1);
+        next[toIdx].parts.splice(targetPos, 0, moved);
+        next[toIdx].bom = recomputeStepBom(next[toIdx].parts, tree);
+        commitSteps(next, true);
+        return;
+      }
       const targetStepRef = next[toIdx];
       const activeStepRef = currentIdx !== null ? next[currentIdx] : null;
       const [moved] = next[fromIdx].parts.splice(pIdx, 1);
-      next[toIdx].parts.push({ ...moved, manual_insertion: false, manual_fingerprint: null, collision_checked: false });
+      const resetMoved = {
+        ...moved,
+        manual_insertion: false,
+        manual_fingerprint: null,
+        collision_checked: false,
+      };
+      if (toPartIdx !== undefined) {
+        const insertAt = Math.max(0, Math.min(toPartIdx, next[toIdx].parts.length));
+        next[toIdx].parts.splice(insertAt, 0, resetMoved);
+      } else {
+        next[toIdx].parts.push(resetMoved);
+      }
       next[fromIdx].bom = recomputeStepBom(next[fromIdx].parts, tree);
       next[toIdx].bom = recomputeStepBom(next[toIdx].parts, tree);
       const filtered = filterEmptySteps

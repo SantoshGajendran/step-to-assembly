@@ -50,7 +50,7 @@ def _facade_override(name: str, default):
 from .classifiers import _classify_all_units, _detect_assembly_patterns, _detect_joints_from_geometry, _infer_category_profile, _select_base_anchor
 from .core import ENABLED_STRATEGIES, _STRATEGY_LABELS, _collect_leaves, _compute_effort_metrics, _get_cached_solver_context, _prepare_solver_context, _sequence_coverage, _sequence_signature, _up_vector
 from .dag import _apply_sequence_constraints, _build_support_dag, build_precedence_dag
-from .mounting_tree import build_mounting_tree, solve_mounting_tree_sequence
+from .mounting_tree import build_mounting_tree, extract_hierarchical_subassembly_plans, solve_mounting_tree_sequence
 from .repair import diagnose_and_fix_sequence
 from .replay import compute_manual_correction_diff, replay_strategy_conformance
 from .strategies.beam import _solve_beam_sequence
@@ -362,6 +362,19 @@ def generate_auto_recorded_sequence(
     start_step_num = (len(prefix_steps) + 1) if mode == "selection" else (len(preserved_steps) + 1)
 
     shared_strat_cache: dict = {}
+    if mounting_tree is not None and active_subset:
+        try:
+            shared_strat_cache["mt_plans"] = extract_hierarchical_subassembly_plans(
+                units,
+                ctx,
+                mounting_tree,
+                tiers,
+                joints=mounting_joints,
+                patterns=detected_patterns,
+                tolerance_mm=eff_tol,
+            )
+        except Exception:
+            pass
 
     def _run_one_strategy(
         strat_id: str,
@@ -433,8 +446,10 @@ def generate_auto_recorded_sequence(
                 start_step_num=start_step_num,
                 step_source="auto",
                 cancel_check=eff_cancel,
+                custom_subassembly_groups=(getattr(settings, "custom_subassembly_groups", None) if settings is not None else None),
                 joints=mounting_joints,
                 patterns=detected_patterns,
+                fastener_order=eff_fastener_order,
             )
         return _solve_forward_strategy(
             strat_id,  # type: ignore[arg-type]
@@ -495,7 +510,7 @@ def generate_auto_recorded_sequence(
             steps_out = _run_one_strategy(
                 s_id,
                 time_budget_s=rem_b,
-                local_cache={},
+                local_cache=dict(shared_strat_cache),
                 strat_cancel_check=_race_cancel,
             )
             return s_id, time.time() - c_t0, steps_out
@@ -737,28 +752,19 @@ def generate_auto_recorded_sequence(
     # Populate station, operation, joint_state, and gate_check cleanly on unlocked auto steps when unset
     floating_unit_ids: set[str] = set()
     if mode == "remaining" or strategy != "auto":
-        # Collect unit_ids that still lack physical support in simulation so shop-floor gate checks flag them
-        if glb_files and len(units) <= 150 and not (cancel_check and cancel_check()):
-            try:
-                from ..simulator import simulate_sequence
-                final_sim = simulate_sequence(
-                    tree,
-                    cache_dir,
-                    file_hash,
-                    glb_files,
-                    [AssemblyStep(**s) for s in combined],
-                    settings=(
-                        (eval_settings or ProjectSettings()).model_copy(update={"up_axis": eff_up})
-                    ),
-                    state_source="live_request",
-                    cancel_check=cancel_check,
-                )
-                for sr in final_sim.steps:
-                    for uid in sr.floating_unit_ids:
-                        floating_unit_ids.add(uid)
-            except Exception:
-                if cancel_check and cancel_check():
-                    raise
+        # Fast O(N) support check using already-computed holders/adj (deep swept-path simulation runs in Verify step)
+        idx_by_uid = {u.id: idx for idx, u in enumerate(units)}
+        placed_so_far: set[int] = set()
+        for s_d in combined:
+            step_idxs = [idx_by_uid[sp["unit_id"]] for sp in (s_d.get("parts") or []) if sp.get("unit_id") in idx_by_uid]
+            avail_support = placed_so_far | set(step_idxs)
+            for u_idx in step_idxs:
+                if u_idx == anchor_idx or geom.units[u_idx].is_grounded:
+                    continue
+                sup_set = holders[u_idx] if holders[u_idx] else set(adj.get(u_idx, []))
+                if not (sup_set & avail_support):
+                    floating_unit_ids.add(units[u_idx].id)
+            placed_so_far.update(step_idxs)
     for idx_s, s_d in enumerate(combined):
         if s_d.get("locked"):
             continue

@@ -69,7 +69,7 @@ export interface StepListEditorProps {
   onStartNewStep?: (insertAt?: number) => void;
   onRequestClearSequence?: () => void;
   onSelectStep: (idx: number) => void;
-  onMovePart: (fromStepIdx: number, unitId: string, toStepIdx: number) => void;
+  onMovePart: (fromStepIdx: number, unitId: string, toStepIdx: number, toPartIdx?: number) => void;
   onReorderStep: (idx: number, delta: -1 | 1) => void;
   onToggleLock?: (idx: number) => void;
   onSplitStep: (idx: number) => void;
@@ -396,7 +396,7 @@ export const StepListEditor: React.FC<StepListEditorProps> = ({
               try {
                 const parsed = JSON.parse(raw) as { fromIdx?: unknown; unitId?: unknown };
                 if (typeof parsed.fromIdx !== 'number' || typeof parsed.unitId !== 'string') return;
-                if (parsed.fromIdx !== idx && !steps[parsed.fromIdx]?.locked) {
+                if (!steps[parsed.fromIdx]?.locked) {
                   onMovePart(parsed.fromIdx, parsed.unitId, idx);
                 }
               } catch {
@@ -636,6 +636,7 @@ export const StepListEditor: React.FC<StepListEditorProps> = ({
                       return (
                         <React.Fragment key={groupId}>
                           {grp.items.map((p) => {
+                            const partIdx = s.parts.findIndex((sp) => sp.unit_id === p.unit_id);
                             const isPartLocated = Boolean(
                               (locateUnitId && p.unit_id === locateUnitId) ||
                                 p.leaf_ids.some((lid) => locatedLeafIds?.has(lid))
@@ -660,6 +661,28 @@ export const StepListEditor: React.FC<StepListEditorProps> = ({
                                     'application/json',
                                     JSON.stringify({ fromIdx: idx, unitId: p.unit_id })
                                   );
+                                }}
+                                onDragOver={(e) => {
+                                  if (!s.locked) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  if (s.locked) return;
+                                  const raw = e.dataTransfer.getData('application/json');
+                                  if (!raw) return;
+                                  try {
+                                    const parsed = JSON.parse(raw) as { fromIdx?: unknown; unitId?: unknown };
+                                    if (typeof parsed.fromIdx !== 'number' || typeof parsed.unitId !== 'string') return;
+                                    if (!steps[parsed.fromIdx]?.locked && partIdx >= 0) {
+                                      onMovePart(parsed.fromIdx, parsed.unitId, idx, partIdx);
+                                    }
+                                  } catch {
+                                    // Ignore non-JSON drag payloads
+                                  }
                                 }}
                                 className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded border text-[10px] font-semibold cursor-grab active:cursor-grabbing max-w-full ${
                                   isPartLocated

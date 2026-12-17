@@ -127,6 +127,12 @@ def _solve_beam_sequence(
         (set(remaining), set(fixed), [], 0.0)
     ]
     checks = 0
+    dir_memo: dict[tuple[int, frozenset[int]], tuple] = {}
+    joints_by_fastener: dict[str, list] = {}
+    for joint in (settings.joints if settings is not None else []) or []:
+        for fid in {joint.fastener_unit_id, *list(getattr(joint, "fastener_unit_ids", []) or [])}:
+            if fid:
+                joints_by_fastener.setdefault(fid, []).append(joint)
 
     while beam and beam[0][0]:
         if cancel_check and cancel_check():
@@ -156,32 +162,35 @@ def _solve_beam_sequence(
             for u in candidates:
                 if checks >= max_checks:
                     break
-                checks += 1
-                rem_dir, is_free, blockers = _find_collision_free_dir(
-                    u,
-                    obstacles,
-                    pts_list,
-                    unit_leaf_records,
-                    centers,
-                    geom.model_center,
-                    geom.model_diag,
-                    geom.up_vec,
-                    tolerance_mm,
-                    mesh_cache,
-                    intersector_cache,
-                    principal_ax=principal_axes[u],
-                    unit_boxes=boxes,
-                    include_diagonals=True,
-                )
+                obs_key = (u, frozenset(obstacles))
+                cached_dir = dir_memo.get(obs_key)
+                if cached_dir is not None:
+                    rem_dir, is_free, blockers = cached_dir
+                else:
+                    checks += 1
+                    rem_dir, is_free, blockers = _find_collision_free_dir(
+                        u,
+                        obstacles,
+                        pts_list,
+                        unit_leaf_records,
+                        centers,
+                        geom.model_center,
+                        geom.model_diag,
+                        geom.up_vec,
+                        tolerance_mm,
+                        mesh_cache,
+                        intersector_cache,
+                        principal_ax=principal_axes[u],
+                        unit_boxes=boxes,
+                        include_diagonals=True,
+                    )
+                    dir_memo[obs_key] = (rem_dir, is_free, blockers)
 
                 # Reverse-disassembly tool check: a fastener must remain removable
                 # when the unit that is currently on the fixture would block its cone.
                 tool_blocked = False
                 if u in fastener_indexes:
-                    for joint in (settings.joints if settings is not None else []) or []:
-                        ids = {joint.fastener_unit_id, *list(getattr(joint, "fastener_unit_ids", []) or [])}
-                        if units[u].id not in ids:
-                            continue
+                    for joint in joints_by_fastener.get(units[u].id, []):
                         cone_dir = joint.tool_access_dir
                         if cone_dir:
                             d = np.asarray(cone_dir, dtype=np.float64)

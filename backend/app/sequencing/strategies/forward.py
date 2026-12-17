@@ -416,7 +416,8 @@ def _solve_forward_strategy(
             )
         if strategy_id == "line_sweep":
             axis_sign = -1 if line_axis and line_axis.startswith("-") else 1
-            axis_index = {"X": 0, "Y": 1, "Z": 2}.get(line_axis[-1:] if line_axis else "", 2)
+            default_ax = int(np.argmax(np.ptp(centers, axis=0))) if len(centers) > 1 else 2
+            axis_index = {"X": 0, "Y": 1, "Z": 2}.get(line_axis[-1:] if line_axis else "", default_ax)
             line_coord = float(centers[u][axis_index]) * axis_sign
             return (
                 needs_anchor,

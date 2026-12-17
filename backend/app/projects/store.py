@@ -174,6 +174,9 @@ def hydrate_project_result(raw_result: ImportResult, proj_path: Path) -> ImportR
     return hydrated
 
 
+_RAW_RESULT_MEMO: dict[tuple[str, str], tuple[int, int, ImportResult]] = {}
+
+
 def load_raw_cached_result(file_hash: str) -> ImportResult:
     """Load the unhydrated cached ImportResult from disk under per-project lock."""
     validate_file_hash(file_hash)
@@ -184,7 +187,16 @@ def load_raw_cached_result(file_hash: str) -> ImportResult:
         if not p.exists():
             raise HTTPException(status_code=404, detail="Cached STEP result not found")
         job_mgr.touch_active_project(file_hash)
-        return ImportResult.model_validate_json(p.read_text(encoding="utf-8"))
+        st = p.stat()
+        memo_key = (str(p), file_hash)
+        cached = _RAW_RESULT_MEMO.get(memo_key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2].model_copy()
+        res = ImportResult.model_validate_json(p.read_text(encoding="utf-8"))
+        if len(_RAW_RESULT_MEMO) >= 16:
+            _RAW_RESULT_MEMO.clear()
+        _RAW_RESULT_MEMO[memo_key] = (st.st_mtime_ns, st.st_size, res)
+        return res.model_copy()
 
 
 def load_cached_result(file_hash: str) -> ImportResult:

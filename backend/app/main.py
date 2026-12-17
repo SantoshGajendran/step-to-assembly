@@ -185,6 +185,17 @@ def _maybe_rebuild_frontend() -> None:
     frontend_dir = ROOT_DIR / "frontend"
     if not (frontend_dir / "package.json").exists():
         return
+    dist_index = frontend_dir / "dist" / "index.html"
+    if dist_index.exists():
+        dist_mtime = dist_index.stat().st_mtime
+        src_dir = frontend_dir / "src"
+        latest_src = max(
+            (p.stat().st_mtime for p in src_dir.rglob("*") if p.is_file()),
+            default=0.0,
+        )
+        pkg_mtime = (frontend_dir / "package.json").stat().st_mtime
+        if max(latest_src, pkg_mtime) <= dist_mtime:
+            return
     npm_bin = shutil.which("npm.cmd") or shutil.which("npm")
     if not npm_bin:
         print("[startup] Warning: npm not found; skipping frontend build.")

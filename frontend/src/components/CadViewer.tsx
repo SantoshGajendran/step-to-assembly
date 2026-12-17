@@ -232,16 +232,18 @@ export const CadViewer: React.FC<{
                   const merged = geoms.length === 1 ? geoms[0] : mergeGeometries(geoms, false);
                   if (merged) {
                     merged.computeVertexNormals();
-                    const edges = new THREE.EdgesGeometry(merged, 24);
+                    const posCount = merged.getAttribute('position')?.count ?? 0;
+                    const edges =
+                      posCount > 60000
+                        ? new THREE.EdgesGeometry(new THREE.BufferGeometry())
+                        : new THREE.EdgesGeometry(merged, 24);
                     loaded.set(meshId, { geometry: merged, edges });
                   }
                 }
-                if (!cancelled) setSettledCount((c) => c + 1);
                 resolve();
               },
               undefined,
               () => {
-                if (!cancelled) setSettledCount((c) => c + 1);
                 resolve();
               }
             );
@@ -261,6 +263,7 @@ export const CadViewer: React.FC<{
       });
       assetsRef.current = loaded;
       setAssets(loaded);
+      setSettledCount(entries.length);
       if (onThumbnailsReady) {
         requestAnimationFrame(() => {
           if (!cancelled) onThumbnailsReady(renderMeshThumbnails(loaded));

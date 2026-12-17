@@ -36,7 +36,7 @@ from ..step_parser import PARSER_VERSION
 from ..u3d_writer import decimate_mesh_to
 from ..sequence_scorer import score_candidate
 
-from .classifiers import _classify_all_units, _detect_assembly_patterns, _detect_joints_from_geometry
+from .classifiers import _classify_all_units, _detect_assembly_patterns, _detect_joints_from_geometry, _identify_fastener_hosts
 from .core import TIER_BASE, TIER_DOOR, TIER_INNER, TIER_PANEL, _find_collision_free_dir
 from .step_builder import _materialize_steps_from_order
 
@@ -476,6 +476,7 @@ def solve_mounting_tree_sequence(
     custom_subassembly_groups: Optional[list] = None,
     joints: Optional[list[JointSpec]] = None,
     patterns: Optional[dict[str, list[dict]]] = None,
+    fastener_order: str = "after_host",
 ) -> list[dict]:
     """Linearize the mounting tree with parent/cross-edge hard prerequisites."""
     n = len(units)
@@ -489,9 +490,20 @@ def solve_mounting_tree_sequence(
     if root_idx is None:
         return []
 
+    geom, adj = ctx[4], ctx[5]
+    fasteners, _ = _identify_fastener_hosts(units, geom, adj)
+
+    def _child_sort_key(cid: str):
+        idx = id_to_idx.get(cid)
+        if idx is None:
+            return (1, 0.0, 0.0, cid)
+        g = geom.units[idx]
+        f_flag = 1 if (fastener_order == "batch_end" and idx in fasteners) else 0
+        return (f_flag, round(g.u_min / max(1.0, tolerance_mm), 2), -round(g.volume, 2), cid)
+
     node_by_id = {node.unit_id: node for node in mounting_tree.nodes}
     children_by_id: dict[str, list[str]] = {
-        node.unit_id: sorted(node.child_unit_ids)
+        node.unit_id: sorted(node.child_unit_ids, key=_child_sort_key)
         for node in mounting_tree.nodes
     }
 
