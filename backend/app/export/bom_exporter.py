@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 
+from ..cad.geometry_utils import collect_extracted_metadata_by_part_no, resolve_effective_part_meta
 from ..models import ImportResult
 from .sheet_planner import (
     _assign_stable_item_numbers,
@@ -24,6 +25,7 @@ def _safe_csv_cell(val: object) -> str:
 
 def _build_bom_rows(result: ImportResult) -> list[list]:
     meta_map = result.settings.part_metadata or {}
+    extracted_map = collect_extracted_metadata_by_part_no(result.tree)
     resolve_part_no = _build_part_no_resolver(result)
     active_steps, _ = _resolve_steps_for_export(
         result,
@@ -32,7 +34,7 @@ def _build_bom_rows(result: ImportResult) -> list[list]:
     _, bom_item_map = _assign_stable_item_numbers(result, active_steps)
     rows: list[list] = []
     for idx_b, b in enumerate(result.top_level_bom, start=1):
-        pm = meta_map.get(b.part_no)
+        eff = resolve_effective_part_meta(b.part_no, meta_map, extracted_map)
         ino = b.item_no if b.item_no is not None else bom_item_map.get((b.part_no, b.step_name), idx_b)
         rows.append([
             ino,
@@ -40,10 +42,10 @@ def _build_bom_rows(result: ImportResult) -> list[list]:
             b.qty,
             _safe_csv_cell(b.step_name),
             b.node_type,
-            _safe_csv_cell(pm.material if pm else ""),
-            _safe_csv_cell(pm.finish if pm else ""),
-            _safe_csv_cell(pm.vendor if pm else ""),
-            _safe_csv_cell(pm.make_or_buy if pm else ""),
+            _safe_csv_cell(eff["material"]),
+            _safe_csv_cell(eff["finish"]),
+            _safe_csv_cell(eff["vendor"]),
+            _safe_csv_cell(eff["make_or_buy"]),
         ])
     return rows
 

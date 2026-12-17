@@ -475,6 +475,7 @@ def parse_step_file(
                         volume_mm3=round(c_vol, 3),
                         bbox=_transform_bbox(c_lbox, world_mat),
                         mesh_id=c_mid,
+                        extracted_metadata=extracted_meta,
                         children=[],
                     )
                     children_nodes.append(c_node)

@@ -56,6 +56,7 @@ def diagnose_and_fix_sequence(
     include_two_segment: bool = True,
     cancel_check: Optional[Callable[[], bool]] = None,
     simulation_report: Optional[object] = None,
+    skip_simulation: bool = False,
 ) -> dict:
     """
     6-rung escalation auto-fixer across unlocked steps:
@@ -206,6 +207,18 @@ def diagnose_and_fix_sequence(
                     f"{rung}: locked step {', '.join(locked_titles[:2]) or '(unnamed)'} prevents repair"
                 )
                 return False
+
+            if skip_simulation:
+                old_validation = _get_val(work_steps)
+                new_validation = _get_val(candidate)
+                old_unresolved = int(old_validation.get("unresolved_count", 0))
+                new_unresolved = int(new_validation.get("unresolved_count", 0))
+                if not _repair_quality_is_acceptable(0, 0, old_unresolved, 0, 0, new_unresolved):
+                    msg = f"{rung}: regression rollback unresolved {old_unresolved}->{new_unresolved}"
+                    rung3_skips.append(msg)
+                    return False
+                visited_hashes.add(candidate_sig)
+                return True
 
             expected_current_hash = compute_step_state_hash(tree, work_steps, effective_settings)
             if (
@@ -1208,57 +1221,67 @@ def diagnose_and_fix_sequence(
                     fixed_directions = fixed_directions_before_generic
                     val = _get_val(work_steps)
                 else:
-                    baseline_hash = compute_step_state_hash(tree, safe_steps_before_generic, effective_settings)
-                    baseline_report = cur_repair_report
-                    if baseline_report is None or baseline_report.step_state_hash != baseline_hash:
-                        baseline_report = simulate_sequence(
+                    if skip_simulation:
+                        baseline_validation = _get_val(safe_steps_before_generic)
+                        if int(val.get("unresolved_count", 0)) > int(baseline_validation.get("unresolved_count", 0)):
+                            rung3_skips.append("Final repair rolled back: unresolved root issues increased.")
+                            work_steps = safe_steps_before_generic
+                            fixed_directions = fixed_directions_before_generic
+                            val = _get_val(work_steps)
+                        else:
+                            repair_iterations += 1
+                    else:
+                        baseline_hash = compute_step_state_hash(tree, safe_steps_before_generic, effective_settings)
+                        baseline_report = cur_repair_report
+                        if baseline_report is None or baseline_report.step_state_hash != baseline_hash:
+                            baseline_report = simulate_sequence(
+                                tree,
+                                cache_dir,
+                                file_hash,
+                                glb_files,
+                                safe_steps_before_generic,
+                                settings=effective_settings,
+                                state_source="live_request",
+                                cancel_check=cancel_check,
+                            )
+                        candidate_report = simulate_sequence(
                             tree,
                             cache_dir,
                             file_hash,
                             glb_files,
-                            safe_steps_before_generic,
+                            work_steps,
                             settings=effective_settings,
                             state_source="live_request",
                             cancel_check=cancel_check,
                         )
-                    candidate_report = simulate_sequence(
-                        tree,
-                        cache_dir,
-                        file_hash,
-                        glb_files,
-                        work_steps,
-                        settings=effective_settings,
-                        state_source="live_request",
-                        cancel_check=cancel_check,
-                    )
-                    baseline_validation = _get_val(safe_steps_before_generic)
-                    if (
-                        baseline_report.step_state_hash != baseline_hash
-                        or candidate_report.step_state_hash
-                        != compute_step_state_hash(tree, work_steps, effective_settings)
-                        or not _repair_quality_is_acceptable(
-                            int(baseline_report.red_count),
-                            int(baseline_report.amber_count),
-                            int(baseline_validation.get("unresolved_count", 0)),
-                            int(candidate_report.red_count),
-                            int(candidate_report.amber_count),
-                            int(val.get("unresolved_count", 0)),
-                        )
-                    ):
-                        msg = (
-                            "Final repair rolled back after simulation: Red, Amber, or unresolved root issues did not meet the safe-improvement rule."
-                        )
-                        rung3_skips.append(msg)
-                        if int(candidate_report.amber_count) > int(baseline_report.amber_count):
-                            rejected_amber_repairs.append(
-                                f"final_repair: amber {int(baseline_report.amber_count)}->{int(candidate_report.amber_count)}"
+                        baseline_validation = _get_val(safe_steps_before_generic)
+                        if (
+                            baseline_report.step_state_hash != baseline_hash
+                            or candidate_report.step_state_hash
+                            != compute_step_state_hash(tree, work_steps, effective_settings)
+                            or not _repair_quality_is_acceptable(
+                                int(baseline_report.red_count),
+                                int(baseline_report.amber_count),
+                                int(baseline_validation.get("unresolved_count", 0)),
+                                int(candidate_report.red_count),
+                                int(candidate_report.amber_count),
+                                int(val.get("unresolved_count", 0)),
                             )
-                        work_steps = safe_steps_before_generic
-                        fixed_directions = fixed_directions_before_generic
-                        val = _get_val(work_steps)
-                    else:
-                        cur_repair_report = candidate_report
-                        repair_iterations += 1
+                        ):
+                            msg = (
+                                "Final repair rolled back after simulation: Red, Amber, or unresolved root issues did not meet the safe-improvement rule."
+                            )
+                            rung3_skips.append(msg)
+                            if int(candidate_report.amber_count) > int(baseline_report.amber_count):
+                                rejected_amber_repairs.append(
+                                    f"final_repair: amber {int(baseline_report.amber_count)}->{int(candidate_report.amber_count)}"
+                                )
+                            work_steps = safe_steps_before_generic
+                            fixed_directions = fixed_directions_before_generic
+                            val = _get_val(work_steps)
+                        else:
+                            cur_repair_report = candidate_report
+                            repair_iterations += 1
             except Exception as exc:
                 if cancel_check and cancel_check():
                     raise

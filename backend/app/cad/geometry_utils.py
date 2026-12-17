@@ -9,7 +9,7 @@ from typing import Any, Callable, Optional, Sequence, TypeVar
 
 import numpy as np
 
-from ..models import AssemblyNode
+from ..models import AssemblyNode, ExtractedMetadata, PartMeta
 
 T = TypeVar("T")
 
@@ -45,6 +45,39 @@ def collect_leaves(node: AssemblyNode) -> list[AssemblyNode]:
 def collect_leaf_ids(node: AssemblyNode) -> list[str]:
     """Return leaf `id`s under `node` in depth-first order."""
     return [leaf.id for leaf in collect_leaves(node)]
+
+
+def collect_extracted_metadata_by_part_no(root: Optional[AssemblyNode]) -> dict[str, ExtractedMetadata]:
+    """Collect non-authoritative STEP XCAF metadata keyed by `part_no` (and `step_name` fallback)."""
+    out: dict[str, ExtractedMetadata] = {}
+    if root is None:
+        return out
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur.extracted_metadata is not None:
+            for key in (cur.part_no, cur.step_name):
+                if key and key not in out:
+                    out[key] = cur.extracted_metadata
+        stack.extend(reversed(cur.children))
+    return out
+
+
+def resolve_effective_part_meta(
+    part_no: str,
+    part_metadata: Optional[dict[str, PartMeta]],
+    extracted_by_part: Optional[dict[str, ExtractedMetadata]],
+) -> dict[str, str]:
+    """Resolve display/export PartMeta fields, falling back to XCAF material only when unset."""
+    pm = (part_metadata or {}).get(part_no)
+    em = (extracted_by_part or {}).get(part_no)
+    material = (pm.material if pm and pm.material else None) or (em.material if em and em.material else "") or ""
+    return {
+        "material": material,
+        "finish": (pm.finish if pm and pm.finish else "") or "",
+        "vendor": (pm.vendor if pm and pm.vendor else "") or "",
+        "make_or_buy": (pm.make_or_buy if pm and pm.make_or_buy else "") or "",
+    }
 
 
 def resolve_up_vector(

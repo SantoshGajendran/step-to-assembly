@@ -16,11 +16,9 @@ export interface WorkbenchHeaderProps {
   activeStepCount: number;
   saveMsg: string | null;
   dirty: boolean;
-  advancedMode: boolean;
   onReturnToProjects: () => void;
   onSaveProject: () => void;
   onOpenSettings: () => void;
-  onToggleAdvancedMode: () => void;
   onResetToAutoBaseline: () => void;
   onResetProject: () => void;
   onOpenExportModal: () => void;
@@ -31,11 +29,9 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   activeStepCount,
   saveMsg,
   dirty,
-  advancedMode,
   onReturnToProjects,
   onSaveProject,
   onOpenSettings,
-  onToggleAdvancedMode,
   onResetToAutoBaseline,
   onResetProject,
   onOpenExportModal,
@@ -95,14 +91,6 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
               More <ChevronDown size={12} />
             </summary>
             <div className="app-header-menu-panel">
-              <button
-                type="button"
-                data-testid="workbench-mode-toggle"
-                onClick={onToggleAdvancedMode}
-                title="Toggle Simple vs. Advanced workbench controls"
-              >
-                {advancedMode ? 'Use Simple controls' : 'Use Advanced controls'}
-              </button>
               <button
                 type="button"
                 onClick={onResetToAutoBaseline}

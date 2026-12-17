@@ -348,6 +348,47 @@ export const SetupStagePanel: React.FC<SetupStagePanelProps> = ({
             </div>
           )}
 
+          {(result.checks.geometry_warnings ?? []).length > 0 && !ignoredQaKeys.includes('geometry_warnings') && (
+            <div className="flex items-center justify-between gap-2 bg-slate-50 rounded-lg p-2 border border-amber-200 text-[11px]">
+              <button
+                type="button"
+                onClick={() => {
+                  const gw = result.checks.geometry_warnings![0];
+                  if (gw.node_id) onFocusLeaf(gw.node_id);
+                  else focusNamedIssue(gw.part_no);
+                }}
+                className="text-left hover:underline text-[#0B2A4A]"
+                title="Click to focus part with geometry warning in 3D"
+              >
+                • Geometry ({result.checks.geometry_warnings!.length}):{' '}
+                {result.checks.geometry_warnings!.slice(0, 3).map((g) => g.message).join('; ')}
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ ignored_qa_keys: [...ignoredQaKeys, 'geometry_warnings'] })}
+                className="text-slate-500 hover:underline shrink-0"
+              >
+                Ignore
+              </button>
+            </div>
+          )}
+
+          {(result.checks.transform_warnings ?? []).length > 0 && !ignoredQaKeys.includes('transform_warnings') && (
+            <div className="flex items-center justify-between gap-2 bg-slate-50 rounded-lg p-2 border border-amber-200 text-[11px]">
+              <span className="text-left text-[#0B2A4A]">
+                • Transform ({result.checks.transform_warnings!.length}):{' '}
+                {result.checks.transform_warnings!.slice(0, 3).join('; ')}
+              </span>
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ ignored_qa_keys: [...ignoredQaKeys, 'transform_warnings'] })}
+                className="text-slate-500 hover:underline shrink-0"
+              >
+                Ignore
+              </button>
+            </div>
+          )}
+
           {qaWarningCount === 0 && (
             <div className="stage-empty-state">
               <CheckCircle2 size={18} className="text-emerald-600 mx-auto mb-1" />

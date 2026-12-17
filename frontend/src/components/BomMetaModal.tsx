@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { previewBomImportFile } from '../api';
-import type { ImportResult, PartMeta } from '../types';
+import type { AssemblyNode, ExtractedMetadata, ImportResult, PartMeta } from '../types';
 import { ModalShell } from './ui/ModalShell';
 
 export interface BomPreviewData {
@@ -29,6 +29,22 @@ export const BomMetaModal: React.FC<BomMetaModalProps> = ({
 }) => {
   const [bomPreviewData, setBomPreviewData] = useState<BomPreviewData | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+
+  const extractedByPart = useMemo(() => {
+    const map: Record<string, ExtractedMetadata> = {};
+    const stack: AssemblyNode[] = result.tree ? [result.tree] : [];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (node.extracted_metadata) {
+        if (node.part_no && !map[node.part_no]) map[node.part_no] = node.extracted_metadata;
+        if (node.step_name && !map[node.step_name]) map[node.step_name] = node.extracted_metadata;
+      }
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        stack.push(node.children[i]);
+      }
+    }
+    return map;
+  }, [result.tree]);
 
   const handleClose = () => {
     setBomPreviewData(null);
@@ -192,7 +208,16 @@ export const BomMetaModal: React.FC<BomMetaModalProps> = ({
                         value={pm.material ?? ''}
                         onChange={(e) => setMeta({ material: e.target.value || null })}
                         className="w-full px-1.5 py-0.5 border border-slate-200 rounded"
-                        placeholder="e.g. 304 SS"
+                        placeholder={
+                          extractedByPart[b.part_no]?.material
+                            ? `STEP: ${extractedByPart[b.part_no].material}`
+                            : 'e.g. 304 SS'
+                        }
+                        title={
+                          extractedByPart[b.part_no]?.material
+                            ? `Extracted from STEP XCAF: ${extractedByPart[b.part_no].material}`
+                            : undefined
+                        }
                       />
                     </td>
                     <td className="p-1">

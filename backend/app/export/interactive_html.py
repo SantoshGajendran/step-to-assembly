@@ -10,6 +10,7 @@ from typing import Literal, Optional
 
 import numpy as np
 
+from ..cad.geometry_utils import collect_extracted_metadata_by_part_no, resolve_effective_part_meta
 from ..core.io_utils import atomic_write_text, sanitize_export_filename
 from ..models import ImportResult
 from ..simulator import compute_simulation_badge, load_simulation_report
@@ -63,15 +64,27 @@ def export_interactive_html(
         for l in leaves
         if l.mesh_id in meshes_json
     ]
+    extracted_map = collect_extracted_metadata_by_part_no(result.tree)
+    part_meta_payload = {k: v.model_dump() for k, v in (result.settings.part_metadata or {}).items()}
+    for b in result.top_level_bom:
+        if b.part_no and b.part_no not in part_meta_payload:
+            eff = resolve_effective_part_meta(b.part_no, result.settings.part_metadata, extracted_map)
+            if eff["material"]:
+                part_meta_payload[b.part_no] = eff
+        elif b.part_no in part_meta_payload and not part_meta_payload[b.part_no].get("material"):
+            eff = resolve_effective_part_meta(b.part_no, result.settings.part_metadata, extracted_map)
+            if eff["material"]:
+                part_meta_payload[b.part_no]["material"] = eff["material"]
+
     payload = {
         "assembly_name": result.assembly_name,
         "sequence_source": src_label,
         "meshes": meshes_json,
         "instances": instances,
         "steps": [s.model_dump() for s in active_steps],
-        "part_metadata": {k: v.model_dump() for k, v in (result.settings.part_metadata or {}).items()},
+        "part_metadata": part_meta_payload,
         "doc_number": result.settings.doc_number or "",
-        "revision": result.settings.revision or "",
+        "revision": result.settings.revision or (result.tree.extracted_metadata.revision if result.tree.extracted_metadata else None) or "",
     }
     safe_payload_json = (
         json.dumps(payload)

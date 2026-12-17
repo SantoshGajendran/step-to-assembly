@@ -19,6 +19,7 @@ import numpy as np
 import trimesh
 
 from ..cad.brep_features import get_cached_brep_features, infer_pair_mate_evidence
+from ..part_classifier import classify_part_with_evidence
 from ..models import (
     AssemblyNode,
     AssemblyStep,
@@ -352,6 +353,13 @@ def _identify_fastener_hosts(
         gi = geom.units[i]
         name = f"{u.part_no} {u.step_name}".lower()
         name_hit = bool(_FASTENER_TOKEN_RE.search(name))
+        if not name_hit:
+            cls_res = classify_part_with_evidence(
+                u.part_no,
+                u.step_name,
+                extracted_metadata=getattr(u, "extracted_metadata", None),
+            )
+            name_hit = cls_res.get("assembly_role") == "fastener"
         nbs = adj.get(i, [])
         larger_hosts = {
             nb for nb in nbs

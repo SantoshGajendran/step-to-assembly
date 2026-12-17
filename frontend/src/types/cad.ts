@@ -7,6 +7,15 @@ export interface BoundingBox {
   max: [number, number, number];
 }
 
+export interface ExtractedMetadata {
+  product_name?: string | null;
+  description?: string | null;
+  revision?: string | null;
+  material?: string | null;
+  density?: number | null;
+  source?: string;
+}
+
 export interface AssemblyNode {
   id: string;
   instance_name: string;
@@ -19,6 +28,7 @@ export interface AssemblyNode {
   volume_mm3: number;
   bbox?: BoundingBox | null;
   mesh_id?: string | null;
+  extracted_metadata?: ExtractedMetadata | null;
   children: AssemblyNode[];
 }
 
@@ -40,12 +50,23 @@ export interface DuplicateWarning {
   message: string;
 }
 
+export interface GeometryWarning {
+  part_no: string;
+  node_id?: string;
+  mesh_id?: string | null;
+  check_type: 'brep_validity' | 'solid_validity' | 'shell_closure' | 'edge_validity';
+  severity: 'warning' | 'error';
+  message: string;
+}
+
 export interface ModelChecks {
   duplicates: DuplicateWarning[];
   unnamed_parts: string[];
   zero_volume_parts: string[];
   no_contact_parts: string[];
   single_part_subassemblies: string[];
+  geometry_warnings?: GeometryWarning[];
+  transform_warnings?: string[];
 }
 
 export interface SubassemblyPart {

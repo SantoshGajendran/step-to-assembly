@@ -19,10 +19,8 @@ import { ModalShell } from './ui/ModalShell';
 export interface ProjectSettingsModalProps {
   result: ImportResult;
   settingsSection: 'document' | 'assembly' | 'sequence' | 'advanced';
-  advancedMode: boolean;
   dirty: boolean;
   onChangeSection: (sec: 'document' | 'assembly' | 'sequence' | 'advanced') => void;
-  onToggleAdvancedMode: (next: boolean) => void;
   onUpdateSettings: (patch: Partial<ProjectSettings>) => void;
   onRotateUpAxis: (nextAxis: UpAxisChoice) => void;
   onRecomputeDirections: () => void;
@@ -36,10 +34,8 @@ export interface ProjectSettingsModalProps {
 export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
   result,
   settingsSection,
-  advancedMode,
   dirty,
   onChangeSection,
-  onToggleAdvancedMode,
   onUpdateSettings,
   onRotateUpAxis,
   onRecomputeDirections,
@@ -287,20 +283,11 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
               }
               className="max-w-56 border border-slate-300 rounded px-2 py-1"
             >
-              {SEQUENCE_STRATEGIES.filter((s) => !s.isAdvanced).map((s) => (
+              {SEQUENCE_STRATEGIES.map((s) => (
                 <option key={s.value} value={s.value}>
                   {s.label}
                 </option>
               ))}
-              {advancedMode && (
-                <optgroup label="Advanced">
-                  {SEQUENCE_STRATEGIES.filter((s) => s.isAdvanced).map((s) => (
-                    <option key={s.value} value={s.value}>
-                      {s.label}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
             </select>
           </label>
           <label className="flex items-center justify-between gap-3">
@@ -382,18 +369,6 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
               onChange={(e) => onUpdateSettings({ lock_camera: e.target.checked })}
             />
           </label>
-          <label className="flex items-center justify-between">
-            <span>Show advanced solver strategies &amp; diagnostics</span>
-            <input
-              type="checkbox"
-              data-testid="workbench-mode-toggle"
-              checked={advancedMode}
-              onChange={(e) => onToggleAdvancedMode(e.target.checked)}
-            />
-          </label>
-          <p className="text-slate-500">
-            Advanced solver strategies, strategy score chips, and blocking-graph diagnostics appear when enabled.
-          </p>
         </div>
       )}
 

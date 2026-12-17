@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import itertools
 import json
 import math
@@ -647,39 +648,25 @@ def generate_auto_recorded_sequence(
         )
         # Finalize winning candidate with simulation-guided auto-repair (when meshes exist and budget allows) + Rung 5/6
         win_objs = [AssemblyStep(**s_d) for s_d in best_out["steps"]]
-        win_sim_report = None
-        if glb_files and len(units) <= 150 and (time.time() - race_t0) < race_budget_s and not (cancel_check and cancel_check()):
-            try:
-                from ..simulator import simulate_sequence
-                if progress_cb:
-                    progress_cb(90.0, "Running simulation check on best candidate")
-                win_sim_report = simulate_sequence(
-                    tree,
-                    cache_dir,
-                    file_hash,
-                    glb_files,
-                    win_objs,
-                    settings=(
-                        (eval_settings or ProjectSettings()).model_copy(update={"up_axis": eff_up})
-                    ),
-                    state_source="live_request",
-                    cancel_check=cancel_check,
-                )
-            except Exception:
-                if cancel_check and cancel_check():
-                    raise
-                win_sim_report = None
-        best_out = _facade_override("diagnose_and_fix_sequence", diagnose_and_fix_sequence)(
+        if progress_cb:
+            progress_cb(94.0, "Validating & repairing sequence")
+        diag_fn = _facade_override("diagnose_and_fix_sequence", diagnose_and_fix_sequence)
+        diag_kwargs = {
+            "settings": eval_settings,
+            "up_axis": eff_up,
+            "include_two_segment": True,
+            "cancel_check": cancel_check,
+            "simulation_report": None,
+        }
+        if "skip_simulation" in inspect.signature(diag_fn).parameters:
+            diag_kwargs["skip_simulation"] = True
+        best_out = diag_fn(
             tree,
             cache_dir,
             file_hash,
             glb_files,
             win_objs,
-            settings=eval_settings,
-            up_axis=eff_up,
-            include_two_segment=True,
-            cancel_check=cancel_check,
-            simulation_report=win_sim_report,
+            **diag_kwargs,
         )
         combined = best_out["steps"]
         if mode == "remaining":
@@ -709,36 +696,24 @@ def generate_auto_recorded_sequence(
             s["step_number"] = idx
         raw_combined_steps = [dict(s) for s in combined]
         step_objs = [AssemblyStep(**s) for s in combined]
-        single_sim_report = None
-        if glb_files and len(units) <= 150 and not (cancel_check and cancel_check()):
-            try:
-                from ..simulator import simulate_sequence
-                single_sim_report = simulate_sequence(
-                    tree,
-                    cache_dir,
-                    file_hash,
-                    glb_files,
-                    step_objs,
-                    settings=(
-                        (eval_settings or ProjectSettings()).model_copy(update={"up_axis": eff_up})
-                    ),
-                    state_source="live_request",
-                    cancel_check=cancel_check,
-                )
-            except Exception:
-                if cancel_check and cancel_check():
-                    raise
-                single_sim_report = None
-        fix_out = _facade_override("diagnose_and_fix_sequence", diagnose_and_fix_sequence)(
+        if progress_cb:
+            progress_cb(96.0, "Validating & repairing sequence")
+        diag_fn = _facade_override("diagnose_and_fix_sequence", diagnose_and_fix_sequence)
+        diag_kwargs = {
+            "settings": eval_settings,
+            "up_axis": eff_up,
+            "cancel_check": cancel_check,
+            "simulation_report": None,
+        }
+        if "skip_simulation" in inspect.signature(diag_fn).parameters:
+            diag_kwargs["skip_simulation"] = True
+        fix_out = diag_fn(
             tree,
             cache_dir,
             file_hash,
             glb_files,
             step_objs,
-            settings=eval_settings,
-            up_axis=eff_up,
-            cancel_check=cancel_check,
-            simulation_report=single_sim_report,
+            **diag_kwargs,
         )
         combined = fix_out["steps"]
         raw_sequence_steps = [dict(s) for s in raw_combined_steps]

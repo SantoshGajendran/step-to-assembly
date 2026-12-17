@@ -26,7 +26,9 @@ from OCP.TopoDS import TopoDS, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Vec
 from pydantic import BaseModel, Field
 
+from ..core.config import CACHE_DIR
 from ..core.io_utils import atomic_write_text
+from ..core.runtime import main_attr
 
 BREP_FEATURES_VERSION = 1
 _CACHE_LOCK = threading.RLock()
@@ -69,14 +71,30 @@ def clear_brep_feature_cache() -> None:
         _MEMORY_CACHE.clear()
 
 
-def get_cached_brep_features(mesh_id: Optional[str]) -> Optional[PrototypeBrepFeatures]:
-    """Return cached PrototypeBrepFeatures for `mesh_id` if already extracted."""
+def get_cached_brep_features(
+    mesh_id: Optional[str],
+    cache_dir: Optional[Path] = None,
+) -> Optional[PrototypeBrepFeatures]:
+    """Return cached PrototypeBrepFeatures for `mesh_id` from memory or disk cache."""
     if not mesh_id:
         return None
     with _CACHE_LOCK:
         for (mid, _), feat in _MEMORY_CACHE.items():
             if mid == mesh_id:
                 return feat
+
+    eff_cache_dir = cache_dir if cache_dir is not None else main_attr("CACHE_DIR", CACHE_DIR)
+    if eff_cache_dir is not None:
+        disk_path = Path(eff_cache_dir) / "brep_features" / f"{mesh_id}.json"
+        if disk_path.exists():
+            try:
+                loaded = PrototypeBrepFeatures.model_validate_json(disk_path.read_text(encoding="utf-8"))
+                if loaded.schema_version == BREP_FEATURES_VERSION:
+                    with _CACHE_LOCK:
+                        _MEMORY_CACHE[(mesh_id, 1.0)] = loaded
+                    return loaded
+            except Exception:
+                pass
     return None
 
 

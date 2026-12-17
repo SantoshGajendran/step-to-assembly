@@ -122,7 +122,7 @@ export function App() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [healthHints, setHealthHints] = useState<string[]>([]);
   const [healthData, setHealthData] = useState<HealthInfo | null>(null);
-  const [advancedMode, setAdvancedMode] = useState<boolean>(() => Boolean(loadUserPreferences().advanced_mode));
+  const advancedMode = true;
   const [dragOverUpload, setDragOverUpload] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [showBomMetaModal, setShowBomMetaModal] = useState(false);
@@ -2528,7 +2528,9 @@ export function App() {
     ? result.checks.duplicates.filter((d) => !(result.settings.ignored_qa_keys ?? []).includes(`dup:${d.part_no}`)).length +
       ((result.settings.ignored_qa_keys ?? []).includes('unnamed') ? 0 : result.checks.unnamed_parts.length) +
       ((result.settings.ignored_qa_keys ?? []).includes('zero_vol') ? 0 : result.checks.zero_volume_parts.length) +
-      ((result.settings.ignored_qa_keys ?? []).includes('no_contact') ? 0 : result.checks.no_contact_parts.length)
+      ((result.settings.ignored_qa_keys ?? []).includes('no_contact') ? 0 : result.checks.no_contact_parts.length) +
+      ((result.settings.ignored_qa_keys ?? []).includes('geometry_warnings') ? 0 : (result.checks.geometry_warnings ?? []).length) +
+      ((result.settings.ignored_qa_keys ?? []).includes('transform_warnings') ? 0 : (result.checks.transform_warnings ?? []).length)
     : 0;
 
   const isJobActive = (candidate: JobStatus | null): candidate is JobStatus =>
@@ -2750,7 +2752,6 @@ export function App() {
         activeStepCount={activeSteps.length}
         saveMsg={saveMsg}
         dirty={dirty}
-        advancedMode={advancedMode}
         onReturnToProjects={() => {
           const returnToProjects = () => {
             setRecordMode(false);
@@ -2789,11 +2790,6 @@ export function App() {
         }}
         onSaveProject={() => void saveProject()}
         onOpenSettings={() => setShowSettings(true)}
-        onToggleAdvancedMode={() => {
-          const next = !advancedMode;
-          setAdvancedMode(next);
-          saveUserPreferences({ advanced_mode: next });
-        }}
         onResetToAutoBaseline={handleResetToAutoBaseline}
         onResetProject={resetProject}
         onOpenExportModal={() => openExportModal('static')}
@@ -3883,13 +3879,8 @@ export function App() {
         <ProjectSettingsModal
           result={result}
           settingsSection={settingsSection}
-          advancedMode={advancedMode}
           dirty={dirty}
           onChangeSection={setSettingsSection}
-          onToggleAdvancedMode={(next) => {
-            setAdvancedMode(next);
-            saveUserPreferences({ advanced_mode: next });
-          }}
           onUpdateSettings={(patch) => updateSettings(patch)}
           onRotateUpAxis={(nextAxis) => void handleQuickRotateUpAxis(nextAxis)}
           onRecomputeDirections={() => void handleRecomputeDirections()}

@@ -149,16 +149,9 @@ export const StrategyConfigBar: React.FC<{
               aria-label="Build strategy"
               className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-[#0B2A4A]"
             >
-              {SEQUENCE_STRATEGIES.filter((s) => !s.isAdvanced).map((s) => (
+              {SEQUENCE_STRATEGIES.map((s) => (
                 <option key={s.value} value={s.value}>{s.label}</option>
               ))}
-              {advancedMode && (
-                <optgroup label="Advanced">
-                  {SEQUENCE_STRATEGIES.filter((s) => s.isAdvanced).map((s) => (
-                    <option key={s.value} value={s.value}>{s.label}</option>
-                  ))}
-                </optgroup>
-              )}
             </select>
           )}
           {onChangeCategoryProfile && (

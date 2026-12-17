@@ -11,9 +11,11 @@ import uuid
 
 from fastapi import APIRouter, HTTPException
 
+from ..cad.brep_features import compute_shape_fingerprint, get_cached_brep_features
 from ..cad.geometry_utils import collect_leaves
 from ..core.config import CACHE_DIR
 from ..core.runtime import _job_manager, main_attr, submit_background_job
+from ..part_classifier import classify_part_with_evidence, suggest_role_by_shape_similarity
 from ..project_migration import apply_up_axis_to_result, recompute_step_boms, suggest_up_axis
 from ..projects.store import (
     get_hash_lock,
@@ -295,6 +297,78 @@ def get_base_suggestion(file_hash: str):
         "instance_path": best.instance_path,
         "volume_mm3": best.volume_mm3,
     }
+
+
+@router.get("/api/project/{file_hash}/part-classifications")
+def get_part_classifications(file_hash: str):
+    """Return explainable per-part classifications and non-authoritative shape-similarity suggestions."""
+    cache_dir = main_attr("CACHE_DIR", CACHE_DIR)
+    result = main_attr("_load_cached_result", load_cached_result)(file_hash)
+    leaves = collect_leaves(result.tree)
+
+    override_rows: list[dict] = []
+    ov_path = Path(cache_dir) / "classifier_overrides.jsonl"
+    if ov_path.exists():
+        for line in ov_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                override_rows.append(json.loads(line))
+            except Exception:
+                continue
+
+    rep_by_part: dict[str, AssemblyNode] = {}
+    for leaf in leaves:
+        if leaf.part_no and leaf.part_no not in rep_by_part:
+            rep_by_part[leaf.part_no] = leaf
+
+    # Classify each part once and build confirmed-only reference pool for shape similarity
+    classifications: dict[str, dict] = {}
+    confirmed_refs: list[dict] = []
+    fp_by_part: dict[str, dict] = {}
+
+    for b in result.top_level_bom:
+        pn = b.part_no
+        rep = rep_by_part.get(pn)
+        cls_res = classify_part_with_evidence(
+            pn,
+            b.step_name,
+            role_overrides=result.settings.role_overrides,
+            override_rows=override_rows,
+            extracted_metadata=rep.extracted_metadata if rep else None,
+        )
+        classifications[pn] = cls_res
+        if rep and rep.mesh_id:
+            feat = get_cached_brep_features(rep.mesh_id, cache_dir=cache_dir)
+            if feat is not None:
+                local_bbox = (rep.bbox.min, rep.bbox.max) if rep.bbox is not None else None
+                fp = compute_shape_fingerprint(feat, local_bbox=local_bbox)
+                fp_by_part[pn] = fp
+                if cls_res.get("confirmed") is True:
+                    confirmed_refs.append({
+                        "part_no": pn,
+                        "mesh_id": rep.mesh_id,
+                        "part_type": cls_res["part_type"],
+                        "assembly_role": cls_res["assembly_role"],
+                        "confirmed": True,
+                        "fingerprint": fp,
+                    })
+
+    items: list[dict] = []
+    for b in result.top_level_bom:
+        pn = b.part_no
+        cls_res = classifications[pn]
+        sim_suggestion = None
+        if not cls_res.get("confirmed") and pn in fp_by_part and confirmed_refs:
+            sim_suggestion = suggest_role_by_shape_similarity(fp_by_part[pn], confirmed_refs)
+        items.append({
+            "part_no": pn,
+            "step_name": b.step_name,
+            **cls_res,
+            "similarity_suggestion": sim_suggestion,
+        })
+    return {"parts": items}
 
 
 @router.get("/api/project/{file_hash}/auto-baseline")

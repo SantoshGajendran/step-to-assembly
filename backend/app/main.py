@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import sys
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -166,6 +171,31 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
         },
     )
 
+
+def _maybe_rebuild_frontend() -> None:
+    """Rebuild `frontend/dist` automatically when launched via uvicorn (skipped in pytest/workers)."""
+    if (
+        "pytest" in sys.modules
+        or os.environ.get("PYTEST_CURRENT_TEST")
+        or os.environ.get("SKIP_FRONTEND_BUILD") == "1"
+    ):
+        return
+    if not any("uvicorn" in str(arg).lower() for arg in sys.argv):
+        return
+    frontend_dir = ROOT_DIR / "frontend"
+    if not (frontend_dir / "package.json").exists():
+        return
+    npm_bin = shutil.which("npm.cmd") or shutil.which("npm")
+    if not npm_bin:
+        print("[startup] Warning: npm not found; skipping frontend build.")
+        return
+    print("[startup] Rebuilding frontend/dist via `npm run build`...")
+    res = subprocess.run([npm_bin, "run", "build"], cwd=str(frontend_dir), check=False)
+    if res.returncode != 0:
+        print(f"[startup] Warning: frontend build exited with code {res.returncode}; serving existing dist.")
+
+
+_maybe_rebuild_frontend()
 
 for router in ALL_ROUTERS:
     app.include_router(router)

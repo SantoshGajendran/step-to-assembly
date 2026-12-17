@@ -141,11 +141,24 @@ _STANDARD_DESIGNATION_RULES: tuple[tuple[re.Pattern[str], str, str, str, float, 
 _BARE_BEARING_CODE_RE = re.compile(r"^(?:6[0-3]\d{2})(?:[-_ ]?(?:2rs|zz|z|rs|2z))?$", re.I)
 
 
+def _extract_meta_text(extracted_metadata: object | None) -> str:
+    if extracted_metadata is None:
+        return ""
+    if isinstance(extracted_metadata, dict):
+        pname = str(extracted_metadata.get("product_name") or "").strip()
+        desc = str(extracted_metadata.get("description") or "").strip()
+    else:
+        pname = str(getattr(extracted_metadata, "product_name", None) or "").strip()
+        desc = str(getattr(extracted_metadata, "description", None) or "").strip()
+    return f"{pname} {desc}".strip()
+
+
 def classify_part_with_evidence(
     part_no: str,
     step_name: str = "",
     role_overrides: dict[str, str] | None = None,
     override_rows: Iterable[dict] = (),
+    extracted_metadata: object | None = None,
 ) -> dict:
     """
     Deterministic explainable part classifier separating `part_type` from `assembly_role`.
@@ -202,9 +215,14 @@ def classify_part_with_evidence(
                 "evidence": [f"override_memory:{norm_key}"],
             }
 
-    text = f"{pn} {sn}".strip()
+    base_text = f"{pn} {sn}".strip()
+    meta_text = _extract_meta_text(extracted_metadata)
+    text = f"{base_text} {meta_text}".strip() if meta_text else base_text
     for pat, ptype, role, tier, score, ev in _STANDARD_DESIGNATION_RULES:
         if pat.search(text):
+            evs = [ev]
+            if not pat.search(base_text) and meta_text:
+                evs.append("xcaf_metadata_fallback")
             return {
                 "part_type": ptype,
                 "assembly_role": role,
@@ -212,7 +230,7 @@ def classify_part_with_evidence(
                 "confidence_tier": tier,
                 "confidence": score,
                 "confirmed": False,
-                "evidence": [ev],
+                "evidence": evs,
             }
 
     # Bare 4-digit bearing code only when standalone (not e.g. PART_6205)
@@ -229,10 +247,15 @@ def classify_part_with_evidence(
             }
 
     text_l = text.lower()
+    base_l = base_text.lower()
     tokens = set(re.findall(r"[a-z0-9]+", text_l))
+    base_tokens = set(re.findall(r"[a-z0-9]+", base_l))
     for role_name, keywords in _TOKEN_ROLE_KEYWORDS:
         matched_kws = [kw for kw in keywords if kw in tokens or ("_" in kw and kw in text_l)]
         if matched_kws:
+            evs = [f"token_keyword:{matched_kws[0]}"]
+            if not any(kw in base_tokens or ("_" in kw and kw in base_l) for kw in matched_kws) and meta_text:
+                evs.append("xcaf_metadata_fallback")
             return {
                 "part_type": matched_kws[0],
                 "assembly_role": role_name,
@@ -240,7 +263,7 @@ def classify_part_with_evidence(
                 "confidence_tier": "medium",
                 "confidence": 0.60,
                 "confirmed": False,
-                "evidence": [f"token_keyword:{matched_kws[0]}"],
+                "evidence": evs,
             }
 
     return {
@@ -259,6 +282,7 @@ def predict_role_token_baseline(
     step_name: str = "",
     role_overrides: dict[str, str] | None = None,
     override_rows: Iterable[dict] = (),
+    extracted_metadata: object | None = None,
 ) -> tuple[str, str]:
     """
     Deterministic Phase 6a baseline classifier:
@@ -274,6 +298,7 @@ def predict_role_token_baseline(
         step_name=step_name,
         role_overrides=role_overrides,
         override_rows=override_rows,
+        extracted_metadata=extracted_metadata,
     )
     return str(res["assembly_role"]), str(res["source"])
 
