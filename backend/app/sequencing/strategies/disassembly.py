@@ -36,7 +36,7 @@ from ...step_parser import PARSER_VERSION
 from ...u3d_writer import decimate_mesh_to
 from ...sequence_scorer import score_candidate
 
-from ..classifiers import _classify_all_units, _select_base_anchor
+from ..classifiers import _classify_all_units, _collect_unit_mate_axes, _select_base_anchor
 from ..core import TIER_BASE, _find_collision_free_dir, _is_removal_supported
 from ..dag import _apply_sequence_constraints, _build_support_dag, cluster_tightly_coupled_units
 from ..step_builder import _materialize_steps_from_order
@@ -61,6 +61,8 @@ def _solve_disassembly_sequence(
     step_source: Literal["auto", "manual"] = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    use_mate_axes: bool = False,
+    mate_cache_dir: Optional[Path] = None,
 ) -> list[dict]:
     """
     Solve physically valid base-to-top assembly order via DAG-constrained disassembly:
@@ -113,6 +115,11 @@ def _solve_disassembly_sequence(
 
     # Active dependent count: a unit u can only be removed once held_count[u] == 0
     held_count = {u: len(holds[u] & active) for u in active}
+    unit_mate_axes: dict[int, list[np.ndarray]] = (
+        _collect_unit_mate_axes(units, adj, cache_dir=mate_cache_dir, fit_tol_mm=max(0.1, min(1.0, tolerance_mm)))
+        if use_mate_axes
+        else {}
+    )
 
     disassembly_order: list[tuple[int, np.ndarray, bool]] = []
     solved_cnt = 0
@@ -173,6 +180,7 @@ def _solve_disassembly_sequence(
                     unit_boxes=boxes,
                     seen_blockers=blk_set,
                     include_diagonals=False,
+                    mate_axes=unit_mate_axes.get(idx),
                 )
                 ortho_cache[idx] = (rem_dir, is_free, blockers, blk_set)
             if is_free:
@@ -217,6 +225,7 @@ def _solve_disassembly_sequence(
                         seen_blockers=blk_set,
                         include_diagonals=True,
                         diagonals_only_seed=seed,
+                        mate_axes=unit_mate_axes.get(idx),
                     )
                     diag_cache[idx] = (rem_dir, is_free, blockers, blk_set)
                 if is_free:
@@ -259,6 +268,7 @@ def _solve_disassembly_sequence(
                         unit_boxes=boxes,
                         seen_blockers=blk_set,
                         include_diagonals=False,
+                        mate_axes=unit_mate_axes.get(idx),
                     )
                     ortho_cache[idx] = (rem_dir, is_free, blockers, blk_set)
                 if is_free:

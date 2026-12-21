@@ -144,6 +144,17 @@ def infer_pair_mate_evidence(
     coaxial_int_ext = False
     planar_match = False
     best_axis: Optional[list[float]] = None
+    candidate_axes: list[list[float]] = []
+
+    def _add_candidate_axis(vec: np.ndarray) -> None:
+        nrm = float(np.linalg.norm(vec))
+        if nrm < 1e-9:
+            return
+        u = vec / nrm
+        for existing in candidate_axes:
+            if abs(float(np.dot(u, np.asarray(existing, dtype=np.float64)))) > 0.995:
+                return
+        candidate_axes.append([round(float(v), 4) for v in u])
 
     # 1. Coaxial cylindrical mate check
     for ca in feat_a.cylinders[:32]:
@@ -170,6 +181,7 @@ def infer_pair_mate_evidence(
                 continue
             coaxial_match = True
             best_axis = [round(float(v), 4) for v in da]
+            _add_candidate_axis(da)
             if {ca.surface_sense, cb.surface_sense} == {"internal", "external"}:
                 coaxial_int_ext = True
             break
@@ -205,6 +217,7 @@ def infer_pair_mate_evidence(
             sep = abs(float(np.dot(ob - oa, na)))
             if sep <= tol:
                 planar_match = True
+                _add_candidate_axis(na)
                 break
         if planar_match:
             break
@@ -225,6 +238,7 @@ def infer_pair_mate_evidence(
         "coaxial_internal_external": coaxial_int_ext,
         "planar_mate": planar_match,
         "axis": best_axis,
+        "candidate_axes": candidate_axes,
         "evidence": evidence,
         "score": round(min(0.95, score), 3),
     }

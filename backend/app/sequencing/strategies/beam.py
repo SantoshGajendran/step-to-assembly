@@ -36,7 +36,7 @@ from ...step_parser import PARSER_VERSION
 from ...u3d_writer import decimate_mesh_to
 from ...sequence_scorer import get_weights_snapshot, score_candidate
 
-from ..classifiers import _classify_all_units, _select_base_anchor
+from ..classifiers import _classify_all_units, _collect_unit_mate_axes, _select_base_anchor
 from ..core import _find_blocking_obstacles_for_dir, _find_collision_free_dir, _is_removal_supported
 from ..dag import _apply_sequence_constraints, _build_support_dag, cluster_tightly_coupled_units
 from ..step_builder import _materialize_steps_from_order
@@ -66,6 +66,7 @@ def _solve_beam_sequence(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     scorer_cache_dir: Optional[Path] = None,
+    use_mate_axes: bool = False,
 ):
     """Bounded hybrid beam search over disassembly states.
 
@@ -118,6 +119,11 @@ def _solve_beam_sequence(
     cluster_groups = [c for c in cluster_tightly_coupled_units(units, adj, geom, tolerance_mm) if len(c) > 1]
     all_grouped_units = [*grouped_units, *cluster_groups]
     scorer_weights = get_weights_snapshot(scorer_cache_dir, category_profile)
+    unit_mate_axes: dict[int, list[np.ndarray]] = (
+        _collect_unit_mate_axes(units, adj, cache_dir=scorer_cache_dir, fit_tol_mm=max(0.1, min(1.0, tolerance_mm)))
+        if use_mate_axes
+        else {}
+    )
     group_id_by_u: dict[int, int] = {}
     for g_idx, grp in enumerate(all_grouped_units):
         for m in grp:
@@ -189,6 +195,7 @@ def _solve_beam_sequence(
                         principal_ax=principal_axes[u],
                         unit_boxes=boxes,
                         include_diagonals=True,
+                        mate_axes=unit_mate_axes.get(u),
                     )
                     dir_memo[obs_key] = (rem_dir, is_free, blockers)
 

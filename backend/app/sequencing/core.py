@@ -58,6 +58,10 @@ _RAW_DIRS = (
 
 
 CANDIDATE_DIRS = [np.array(d, dtype=np.float64) / np.linalg.norm(d) for d in _RAW_DIRS]
+DIRECTIONS_HASH = hashlib.sha256(
+    json.dumps([[round(float(x), 6) for x in v] for v in CANDIDATE_DIRS], separators=(",", ":")).encode("utf-8")
+).hexdigest()[:16]
+PROXY_MAX_TRIS = 2500
 
 
 SEQUENCER_VERSION = 5
@@ -1282,10 +1286,11 @@ def _find_collision_free_dir(
     seen_blockers: Optional[set[int]] = None,
     include_diagonals: bool = True,
     diagonals_only_seed: Optional[tuple[np.ndarray, int]] = None,
+    mate_axes: Optional[list[np.ndarray]] = None,
 ) -> tuple[np.ndarray, bool, int]:
     """
-    Test candidate directions (axial first if elongated, then 26 symmetric directions)
-    using broad-phase leaf AABB + narrow-phase mesh ray-bundle intersection.
+    Test candidate directions (optional B-Rep mate axes first, then axial if elongated,
+    then 26 symmetric directions) using vectorized AABB mask + narrow-phase ray-bundle intersection.
     """
     pts = pts_list[idx]
     outward = centers[idx] - model_center
@@ -1294,6 +1299,16 @@ def _find_collision_free_dir(
         outward = outward / out_norm
 
     dirs_to_test: list[tuple[np.ndarray, bool, bool]] = []
+    mate_count = 0
+    if mate_axes:
+        for ax in mate_axes:
+            ax_v = np.asarray(ax, dtype=np.float64)
+            ax_n = float(np.linalg.norm(ax_v))
+            if ax_n > 1e-9:
+                ax_u = ax_v / ax_n
+                dirs_to_test.append((ax_u, False, True))
+                dirs_to_test.append((-ax_u, False, True))
+                mate_count += 2
     if principal_ax is not None:
         dirs_to_test.append((principal_ax, False, True))
         dirs_to_test.append((-principal_ax, False, True))
@@ -1306,7 +1321,7 @@ def _find_collision_free_dir(
     best_blockers = diagonals_only_seed[1] if diagonals_only_seed is not None else 10**9
     best_score = -1e9
     found_free = False
-    primary_count = (2 if principal_ax is not None else 0) + 6
+    primary_count = mate_count + (2 if principal_ax is not None else 0) + 6
 
     for dir_pos, (d, is_cardinal, is_axial) in enumerate(dirs_to_test):
         if diagonals_only_seed is not None and dir_pos < primary_count:

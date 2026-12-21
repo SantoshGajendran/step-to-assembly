@@ -77,6 +77,11 @@ class ProjectSettings(BaseModel):
     reference_sequence: list[SequenceReferenceRow] = Field(default_factory=list)
     joints: list[JointSpec] = Field(default_factory=list)
     learned_rules: list[SequenceConstraint] = Field(default_factory=list)
+    # Opt-in B-Rep mate-axis seeding for direction search (gated until judged against marked baselines).
+    use_mate_axes: bool = False
+    # When True, auto mode waits for all candidate strategies to finish (under a safety cap)
+    # instead of truncating at 18s, ensuring machine-load-independent deterministic winners.
+    deterministic_auto_race: bool = True
     # Default to 2 so legacy project.json files without this field preserve v2 validation semantics;
     # new STEP imports and resets explicitly set CURRENT_SOLVER_RULE_VERSION (3).
     solver_rule_version: int = LEGACY_SOLVER_RULE_VERSION

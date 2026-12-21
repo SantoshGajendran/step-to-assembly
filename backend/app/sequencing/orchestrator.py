@@ -54,6 +54,7 @@ from .classifiers import _classify_all_units, _detect_assembly_patterns, _detect
 from .core import ENABLED_STRATEGIES, _STRATEGY_LABELS, _collect_leaves, _compute_effort_metrics, _get_cached_solver_context, _prepare_solver_context, _sequence_coverage, _sequence_signature, _up_vector
 from .dag import _apply_sequence_constraints, _build_support_dag, build_precedence_dag
 from .mounting_tree import build_mounting_tree, extract_hierarchical_subassembly_plans, solve_mounting_tree_sequence
+from .hierarchical import select_safe_hierarchical_groups
 from .repair import diagnose_and_fix_sequence
 from .replay import compute_manual_correction_diff, replay_strategy_conformance
 from .strategies.beam import _solve_beam_sequence
@@ -366,9 +367,11 @@ def generate_auto_recorded_sequence(
     start_step_num = (len(prefix_steps) + 1) if mode == "selection" else (len(preserved_steps) + 1)
 
     shared_strat_cache: dict = {}
+    safe_hierarchical_groups: list[list[int]] = []
+    fallback_hierarchical_groups: list[list[int]] = []
     if mounting_tree is not None and active_subset:
         try:
-            shared_strat_cache["mt_plans"] = extract_hierarchical_subassembly_plans(
+            mt_plans_res = extract_hierarchical_subassembly_plans(
                 units,
                 ctx,
                 mounting_tree,
@@ -377,6 +380,20 @@ def generate_auto_recorded_sequence(
                 patterns=detected_patterns,
                 tolerance_mm=eff_tol,
             )
+            shared_strat_cache["mt_plans"] = mt_plans_res
+            cand_groups = [
+                list(p.get("unit_indices") or [])
+                for p in (mt_plans_res[0] if isinstance(mt_plans_res, tuple) else mt_plans_res)
+                if isinstance(p, dict) and p.get("unit_indices")
+            ]
+            safe_hierarchical_groups, fallback_hierarchical_groups = select_safe_hierarchical_groups(
+                cand_groups,
+                len(units),
+                ctx,
+                tolerance_mm=eff_tol,
+                min_units_for_hierarchy=24,
+            )
+            shared_strat_cache["safe_hierarchical_groups"] = safe_hierarchical_groups
         except Exception as exc:
             _LOGGER.warning("Failed to extract hierarchical subassembly plans: %s", exc)
 
@@ -412,6 +429,7 @@ def generate_auto_recorded_sequence(
                 progress_cb=prog_cb,
                 cancel_check=eff_cancel,
                 scorer_cache_dir=cache_dir,
+                use_mate_axes=bool(getattr(settings, "use_mate_axes", False)) if settings is not None else False,
             )
         if strat_id == "outside_in":
             return _solve_disassembly_sequence(
@@ -433,6 +451,8 @@ def generate_auto_recorded_sequence(
                 step_source="auto",
                 progress_cb=prog_cb,
                 cancel_check=eff_cancel,
+                use_mate_axes=bool(getattr(settings, "use_mate_axes", False)) if settings is not None else False,
+                mate_cache_dir=cache_dir,
             )
         if strat_id in ("mounting_tree_dfs", "mounting_tree_bfs"):
             return solve_mounting_tree_sequence(
@@ -484,6 +504,7 @@ def generate_auto_recorded_sequence(
             shared_cache=(local_cache if local_cache is not None else shared_strat_cache),
             time_budget_s=time_budget_s,
             scorer_cache_dir=cache_dir,
+            use_mate_axes=bool(getattr(settings, "use_mate_axes", False)) if settings is not None else False,
         )
 
     strategy_scores: list[dict] = []
@@ -513,7 +534,8 @@ def generate_auto_recorded_sequence(
         locked_prefix = [s.model_copy(update={"locked": True}) for s in prefix_steps] if mode == "remaining" else list(prefix_steps)
         tier_by_unit_id = {units[i].id: int(tiers[i]) for i in range(len(units))}
         race_t0 = time.time()
-        race_budget_s = 18.0
+        deterministic_auto = bool(getattr(settings, "deterministic_auto_race", True)) if settings is not None else True
+        race_budget_s = 120.0 if deterministic_auto else 18.0
         incomplete_race = False
         race_stop_event = threading.Event()
 
@@ -522,7 +544,7 @@ def generate_auto_recorded_sequence(
 
         def _run_candidate_worker(s_id: str) -> tuple[str, float, list[dict]]:
             c_t0 = time.time()
-            rem_b = max(1.5, race_budget_s - (time.time() - race_t0))
+            rem_b = None if deterministic_auto else max(1.5, race_budget_s - (time.time() - race_t0))
             steps_out = _run_one_strategy(
                 s_id,
                 time_budget_s=rem_b,
@@ -665,6 +687,17 @@ def generate_auto_recorded_sequence(
                         comp_cnt = sum(1 for row in strategy_scores if row.get("status") == "completed")
                         score_cb(list(strategy_scores), f"Best evaluated ({comp_cnt}/{len(candidate_strategies)})")
             race_stop_event.set()
+
+        # Sort scoreboard deterministically so thread completion order never affects output ordering
+        strategy_scores.sort(
+            key=lambda row: (
+                0 if row.get("status") == "completed" else 1,
+                row.get("unresolved_errors") if row.get("unresolved_errors") is not None else 10**6,
+                row.get("unresolved_warnings") if row.get("unresolved_warnings") is not None else 10**6,
+                row.get("effort_score") if row.get("effort_score") is not None else 10**6,
+                str(row.get("id") or ""),
+            )
+        )
 
         if best_out is None:
             raise RuntimeError(
@@ -878,5 +911,7 @@ def generate_auto_recorded_sequence(
         "joints_total_count": joints_total_out,
         "forced_precedence": forced_precedence_out,
         "deadlock_sccs": deadlock_sccs_out,
+        "hierarchical_groups_accepted": len(safe_hierarchical_groups),
+        "hierarchical_groups_fallback": len(fallback_hierarchical_groups),
     }
 

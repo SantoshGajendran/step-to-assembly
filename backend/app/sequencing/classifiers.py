@@ -526,6 +526,57 @@ def _detect_joints_from_geometry(
     return joints
 
 
+def _collect_unit_mate_axes(
+    units: list[AssemblyNode],
+    adj: dict[int, list[int]],
+    cache_dir: Optional[Path] = None,
+    fit_tol_mm: float = 0.5,
+    max_axes_per_unit: int = 4,
+) -> dict[int, list[np.ndarray]]:
+    """Collect deduplicated B-Rep mate candidate axes per unit across adjacent pairs only."""
+    feats: list[Optional[object]] = [
+        get_cached_brep_features(u.mesh_id, cache_dir=cache_dir) for u in units
+    ]
+    out: dict[int, list[np.ndarray]] = {}
+    if not any(f is not None for f in feats):
+        return out
+
+    def _add_axis(uidx: int, ax_list: list[float]) -> None:
+        arr = np.asarray(ax_list, dtype=np.float64)
+        nrm = float(np.linalg.norm(arr))
+        if nrm < 1e-9:
+            return
+        u = arr / nrm
+        bucket = out.setdefault(uidx, [])
+        if len(bucket) >= max_axes_per_unit:
+            return
+        for ex in bucket:
+            if abs(float(np.dot(u, ex))) > 0.995:
+                return
+        bucket.append(u)
+
+    seen_pairs: set[tuple[int, int]] = set()
+    for i in range(len(units)):
+        fi = feats[i]
+        if fi is None:
+            continue
+        for j in adj.get(i, []):
+            if j == i:
+                continue
+            pair = (i, j) if i < j else (j, i)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            fj = feats[j]
+            if fj is None:
+                continue
+            mate = infer_pair_mate_evidence(fi, units[i].transform, fj, units[j].transform, fit_tol_mm=fit_tol_mm)
+            for ax in mate.get("candidate_axes") or []:
+                _add_axis(i, ax)
+                _add_axis(j, ax)
+    return out
+
+
 def build_fastener_bindings(units: list[AssemblyNode], settings: Optional[ProjectSettings]) -> list[dict]:
     if settings is None:
         return []

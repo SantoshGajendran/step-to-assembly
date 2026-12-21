@@ -39,6 +39,7 @@ from ...sequence_scorer import get_weights_snapshot, score_candidate
 from ..classifiers import (
     _classify_all_units,
     _classify_category_phases,
+    _collect_unit_mate_axes,
     _detect_assembly_patterns,
     _detect_joints_from_geometry,
     _identify_fastener_hosts,
@@ -110,6 +111,7 @@ def _solve_forward_strategy(
     shared_cache: Optional[dict] = None,
     time_budget_s: Optional[float] = None,
     scorer_cache_dir: Optional[Path] = None,
+    use_mate_axes: bool = False,
 ) -> list[dict]:
     """Forward base-to-top greedy assembly solver parameterized by pluggable `SequenceStrategy` soft costs."""
     (
@@ -175,6 +177,11 @@ def _solve_forward_strategy(
         units, holders, holds, merged_constraints
     )
     fasteners, fastener_hosts = _identify_fastener_hosts(units, geom, adj)
+    unit_mate_axes: dict[int, list[np.ndarray]] = (
+        _collect_unit_mate_axes(units, adj, cache_dir=scorer_cache_dir, fit_tol_mm=max(0.1, min(1.0, tolerance_mm)))
+        if use_mate_axes
+        else {}
+    )
 
     sub_group_by_u: dict[int, Optional[str]] = {}
     station_overrides: dict[int, str] = {}
@@ -544,6 +551,7 @@ def _solve_forward_strategy(
                 unit_boxes=boxes,
                 seen_blockers=bset,
                 include_diagonals=include_diags,
+                mate_axes=unit_mate_axes.get(idx),
             )
             if use_cache and not include_diags:
                 dir_cache[idx] = (rdir, is_free, blks, bset)

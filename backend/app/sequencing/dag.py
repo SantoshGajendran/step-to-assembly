@@ -38,7 +38,7 @@ from ..step_parser import PARSER_VERSION
 from ..u3d_writer import decimate_mesh_to
 from ..sequence_scorer import score_candidate
 
-from .core import CANDIDATE_DIRS, TIER_BASE, _AssemblyGeomSummary, _BLOCKING_GRAPH_CACHE, _EXPOSURE_CACHE_LOCK, _collect_leaves, _compute_unit_exposures, _find_blocking_obstacles_for_dir, _horizontal_overlap, _settings_fingerprint
+from .core import CANDIDATE_DIRS, DIRECTIONS_HASH, PROXY_MAX_TRIS, SEQUENCER_VERSION, TIER_BASE, _AssemblyGeomSummary, _BLOCKING_GRAPH_CACHE, _EXPOSURE_CACHE_LOCK, _collect_leaves, _compute_unit_exposures, _find_blocking_obstacles_for_dir, _horizontal_overlap, _settings_fingerprint
 
 
 def _build_support_dag(
@@ -421,7 +421,16 @@ def _build_blocking_graph(
         round(float(getattr(geom, "model_diag", 0.0)), 4),
         tuple(round(float(x), 3) for x in getattr(geom, "model_center", (0.0, 0.0, 0.0))),
     )
-    bg_key = (geom_sig, round(float(tolerance_mm), 4), tuple(u.id for u in units), holders_sig, max_units)
+    bg_key = (
+        SEQUENCER_VERSION,
+        PROXY_MAX_TRIS,
+        DIRECTIONS_HASH,
+        geom_sig,
+        round(float(tolerance_mm), 4),
+        tuple(u.id for u in units),
+        holders_sig,
+        max_units,
+    )
     with _EXPOSURE_CACHE_LOCK:
         cached_bg = _BLOCKING_GRAPH_CACHE.get(bg_key)
         if cached_bg is not None:
