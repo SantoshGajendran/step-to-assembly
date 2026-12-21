@@ -1,5 +1,6 @@
 import React from 'react';
 import { SequenceTriagePanel } from './StepEditorPanel';
+import { Button } from './ui';
 import type {
   JobStatus,
   JointSpec,
@@ -39,6 +40,7 @@ export interface ReviewStagePanelProps {
   onConfirmJointGroup: (groupKey: string, confirmed: boolean) => void;
   onSaveLearnedRule: (earlierPart: string, laterPart: string) => void;
   onRemoveLearnedRule: (idx: number) => void;
+  onOpenStepsStage?: () => void;
 }
 
 export const ReviewStagePanel: React.FC<ReviewStagePanelProps> = ({
@@ -72,97 +74,132 @@ export const ReviewStagePanel: React.FC<ReviewStagePanelProps> = ({
   onConfirmJointGroup,
   onSaveLearnedRule,
   onRemoveLearnedRule,
-}) => (
-  <div className="stage-panel-content flex-1 overflow-auto space-y-3">
-    <div className="stage-status-grid">
-      <div className="stage-status-card">
-        <span>Conformance</span>
-        <strong>{strategyStatusLabel}</strong>
+  onOpenStepsStage,
+}) => {
+  const isSimRunning = Boolean(
+    simJob &&
+      simJob.status !== 'done' &&
+      simJob.status !== 'error' &&
+      simJob.status !== 'cancelled'
+  );
+  const needsRepair = reviewIssueCount > 0 || simBadge?.status === 'failed';
+
+  return (
+    <div className="stage-panel-content flex-1 overflow-auto space-y-3">
+      <div className="stage-status-grid">
+        <div className="stage-status-card">
+          <span>Order check</span>
+          <strong>{strategyStatusLabel}</strong>
+        </div>
+        <div className="stage-status-card">
+          <span>Clearance</span>
+          <strong>{physicalStatusLabel}</strong>
+        </div>
+        <div className="stage-status-card">
+          <span>Simulation</span>
+          <strong title={simBadge?.label}>
+            {simBadge?.status === 'not_simulated'
+              ? 'Not run'
+              : simBadge?.status === 'passed'
+              ? 'Passed'
+              : simBadge?.status === 'passed_with_unchecked'
+              ? 'Partial'
+              : simBadge?.label ?? 'Not run'}
+          </strong>
+        </div>
       </div>
-      <div className="stage-status-card">
-        <span>Physical checks</span>
-        <strong>{physicalStatusLabel}</strong>
+
+      <div className="grid grid-cols-2 gap-2">
+        <Button
+          variant="primary"
+          size="sm"
+          loading={validatingSeq}
+          disabled={validatingSeq || activeStepsCount === 0}
+          onClick={onRunValidation}
+          className="w-full"
+        >
+          {validatingSeq ? 'Checking...' : 'Check steps'}
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          loading={isSimRunning}
+          disabled={activeStepsCount === 0 || isSimRunning}
+          onClick={onRunSimulation}
+          title="Run full build simulation to check support and clearance"
+          className="w-full"
+        >
+          {isSimRunning ? `Simulating ${Math.round(simJob?.progress ?? 0)}%` : 'Run simulation'}
+        </Button>
       </div>
-      <div className="stage-status-card">
-        <span>Simulation</span>
-        <strong title={simBadge?.label}>
-          {simBadge?.status === 'not_simulated'
-            ? 'Not simulated'
-            : simBadge?.status === 'passed'
-            ? 'Passed'
-            : simBadge?.status === 'passed_with_unchecked'
-            ? 'Partial'
-            : simBadge?.label ?? 'Not simulated'}
-        </strong>
-      </div>
+
+      {simBadge && simBadge.status !== 'not_simulated' && (
+        <Button variant="secondary" size="sm" onClick={onToggleSimPanel} className="w-full">
+          {showSimPanel ? 'Hide simulation details' : 'Show simulation details'}
+        </Button>
+      )}
+
+      {needsRepair && (
+        <div className="rounded-lg border border-[var(--color-warning-border)] bg-[var(--color-warning-soft)] p-2.5 text-[11px] text-[var(--color-warning-text)] space-y-2">
+          <div className="font-bold text-[var(--color-brand)]">How to fix these issues</div>
+          <ol className="list-decimal pl-4 space-y-1 leading-snug">
+            <li>
+              Click <strong>Fix eligible issues</strong> to auto-adjust directions and split blocked parts using both validation and simulation data.
+            </li>
+            <li>
+              Run <strong>Check steps</strong> first (fast), then re-run <strong>Run simulation</strong> once clear.
+            </li>
+            <li>
+              Use <strong>Edit steps</strong> to split crowded steps, drag arrows in 3D, or accept valid manual moves below.
+            </li>
+          </ol>
+          <div className="flex items-center gap-2 pt-0.5">
+            <Button
+              variant="primary"
+              size="sm"
+              loading={autoFixing}
+              disabled={autoFixing || validatingSeq}
+              onClick={onAutoFixSequence}
+              className="flex-1"
+            >
+              {autoFixing ? 'Fixing...' : 'Fix eligible issues'}
+            </Button>
+            {onOpenStepsStage && (
+              <Button variant="secondary" size="sm" onClick={onOpenStepsStage}>
+                Edit steps
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {diagnostics.length > 0 || actionWarnings.length > 0 || joints.length > 0 || validationNote !== null ? (
+        <SequenceTriagePanel
+          validationNote={validationNote}
+          actionWarnings={actionWarnings}
+          diagnostics={diagnostics}
+          rungSummary={rungSummary}
+          rawWarningsCount={rawWarningsCount}
+          acceptedManualCount={acceptedManualCount}
+          autoFixing={autoFixing}
+          onAutoFixSequence={onAutoFixSequence}
+          onAcceptManual={onAcceptManual}
+          onJumpToDiagnostic={onJumpToDiagnostic}
+          onDismissWarnings={onDismissWarnings}
+          joints={joints}
+          onConfirmJointGroup={onConfirmJointGroup}
+          learnedRules={learnedRules}
+          onSaveLearnedRule={onSaveLearnedRule}
+          onRemoveLearnedRule={onRemoveLearnedRule}
+          forcedPrecedence={forcedPrecedence}
+          deadlockSccs={deadlockSccs}
+          advancedMode={advancedMode}
+        />
+      ) : (
+        <div className="stage-empty-state">
+          Run checks to verify part support, clearance, and step coverage.
+        </div>
+      )}
     </div>
-
-    <div className="grid grid-cols-2 gap-2">
-      <button
-        type="button"
-        onClick={onRunValidation}
-        disabled={validatingSeq || activeStepsCount === 0}
-        className="stage-primary-action w-full"
-      >
-        {validatingSeq ? 'Checking…' : 'Run validation'}
-      </button>
-      <button
-        type="button"
-        onClick={onRunSimulation}
-        disabled={activeStepsCount === 0 || (simJob !== null && simJob.status !== 'error')}
-        title="Run independent full-resolution kinematic & static build simulation"
-        className="stage-secondary-action w-full"
-      >
-        {simJob && simJob.status !== 'error' ? `Simulating ${Math.round(simJob.progress)}%` : 'Run simulation'}
-      </button>
-    </div>
-    {simBadge && simBadge.status !== 'not_simulated' && (
-      <button
-        type="button"
-        onClick={onToggleSimPanel}
-        className="stage-secondary-action w-full"
-      >
-        {showSimPanel ? 'Hide sim details' : 'View sim details'}
-      </button>
-    )}
-
-    {reviewIssueCount > 0 && (
-      <button
-        type="button"
-        onClick={onAutoFixSequence}
-        disabled={autoFixing || validatingSeq}
-        className="stage-secondary-action w-full"
-      >
-        {autoFixing ? 'Repairing…' : 'Auto-fix eligible issues'}
-      </button>
-    )}
-
-    {diagnostics.length > 0 || actionWarnings.length > 0 || joints.length > 0 || validationNote !== null ? (
-      <SequenceTriagePanel
-        validationNote={validationNote}
-        actionWarnings={actionWarnings}
-        diagnostics={diagnostics}
-        rungSummary={rungSummary}
-        rawWarningsCount={rawWarningsCount}
-        acceptedManualCount={acceptedManualCount}
-        autoFixing={autoFixing}
-        onAutoFixSequence={onAutoFixSequence}
-        onAcceptManual={onAcceptManual}
-        onJumpToDiagnostic={onJumpToDiagnostic}
-        onDismissWarnings={onDismissWarnings}
-        joints={joints}
-        onConfirmJointGroup={onConfirmJointGroup}
-        learnedRules={learnedRules}
-        onSaveLearnedRule={onSaveLearnedRule}
-        onRemoveLearnedRule={onRemoveLearnedRule}
-        forcedPrecedence={forcedPrecedence}
-        deadlockSccs={deadlockSccs}
-        advancedMode={advancedMode}
-      />
-    ) : (
-      <div className="stage-empty-state">
-        Run validation to check support, clearance, and sequence coverage.
-      </div>
-    )}
-  </div>
-);
+  );
+};

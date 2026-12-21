@@ -17,6 +17,7 @@ from ..models import (
     StepPart,
     UpAxisChoice,
 )
+from ..sequence_scorer import score_candidate
 from .classifiers import _classify_all_units, _select_base_anchor
 from .core import (
     MAX_ADDED_AMBER_FINDINGS,
@@ -144,6 +145,10 @@ def diagnose_and_fix_sequence(
     rung4_resolved = 0
     rung4_skips: list[str] = []
     rung5_proposed = 0
+    scorer_profile = str(getattr(settings, "category_profile", "generic") or "generic")
+    scorer_intra_moved = 0
+    scorer_cross_moved = 0
+    scorer_new_steps = 0
     rejected_amber_repairs: list[str] = []
     iteration_cap_hit = False
     blocked_locked_steps: set[str] = set()
@@ -154,11 +159,20 @@ def diagnose_and_fix_sequence(
     ]
 
     cur_repair_report = simulation_report
+    # Collect any blocking (red) unit IDs reported by the latest simulation report
+    sim_red_unit_ids: set[str] = set()
+    if simulation_report is not None:
+        for sr in getattr(simulation_report, "steps", []) or []:
+            for pr in getattr(sr, "parts", []) or []:
+                if getattr(pr, "verdict", None) == "red":
+                    uid = getattr(pr, "unit_id", None)
+                    if uid:
+                        sim_red_unit_ids.add(str(uid))
     cur_validation_cache: dict[str, dict] = {}
 
     def _get_val(cand_steps: list[AssemblyStep]) -> dict:
         meta_key = tuple((bool(st.requires_loose_fit), st.gate_check or "") for st in cand_steps)
-        sig = f"{_sequence_signature(cand_steps)}|{hash(meta_key)}"
+        sig = f"{_sequence_signature(cand_steps)}|{json.dumps(meta_key, separators=(',', ':'))}"
         cached_v = cur_validation_cache.get(sig)
         if cached_v is not None:
             return cached_v
@@ -286,6 +300,16 @@ def diagnose_and_fix_sequence(
         visited_hashes.add(candidate_sig)
         return True
 
+    def _joint_hosts_for_unit(unit_id: str) -> list[str]:
+        out_h: list[str] = []
+        for j in (settings.joints if settings else []) or []:
+            f_ids = [j.fastener_unit_id] + list(getattr(j, "fastener_unit_ids", []) or [])
+            if unit_id in f_ids:
+                for cand_h in [j.host_unit_id] + list(j.mate_unit_ids or []):
+                    if cand_h and cand_h != unit_id and cand_h not in out_h:
+                        out_h.append(cand_h)
+        return out_h
+
     # Route obvious process failures before entering the generic rung ladder.
     # Run fastener/tool-cone pre-routing before gravity/loose-fit passes so obstructed fasteners
     # are placed ahead of caps/covers before any loose-fit fallback consumes the pre-pass budget.
@@ -316,168 +340,157 @@ def diagnose_and_fix_sequence(
             for pr in [*fastener_candidates, *other_candidates]:
                 if repair_iterations >= MAX_REPAIR_ITERS or sim_preroute_iters >= 3 or committed_this_pass:
                     break
-                if True:
-                    ui = getattr(pr, "unit_id", "")
+                ui = getattr(pr, "unit_id", "")
 
-                    def _joint_hosts_for_unit(unit_id: str) -> list[str]:
-                        out_h: list[str] = []
-                        for j in (settings.joints if settings else []) or []:
-                            f_ids = [j.fastener_unit_id] + list(getattr(j, "fastener_unit_ids", []) or [])
-                            if unit_id in f_ids:
-                                for cand_h in [j.host_unit_id] + list(j.mate_unit_ids or []):
-                                    if cand_h and cand_h != unit_id and cand_h not in out_h:
-                                        out_h.append(cand_h)
-                        return out_h
-
-                    if getattr(pr, "fastener_after_host_ok", True) is False or getattr(pr, "tool_access_ok", True) is False:
-                        source_i = next(
-                            (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
-                            None,
-                        )
-                        if source_i is not None and not work_steps[source_i].locked:
-                            joint_hosts = _joint_hosts_for_unit(ui)
-                            preroute_committed = False
-                            if getattr(pr, "fastener_after_host_ok", True) is False:
-                                cand_hosts = list(joint_hosts)
-                                if not cand_hosts and ui in idx_by_unit_id:
-                                    cand_hosts = [units_ordered[h].id for h in holders[idx_by_unit_id[ui]] if 0 <= h < len(units_ordered)]
-                                host_steps = [
-                                    s_i for s_i, st in enumerate(work_steps)
-                                    if any(sp.unit_id in cand_hosts for sp in st.parts)
-                                ]
-                                if host_steps:
-                                    max_host_i = max(host_steps)
-                                    candidates_fast: list[list[AssemblyStep]] = []
-                                    if max_host_i + 1 < len(work_steps) and not work_steps[max_host_i + 1].locked and max_host_i + 1 != source_i:
-                                        rep1 = [st.model_copy(deep=True) for st in work_steps]
-                                        r_src = rep1[source_i]
-                                        r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
-                                        if r_pt is not None:
-                                            r_src.parts.remove(r_pt)
-                                            rep1[max_host_i + 1].parts.insert(0, r_pt)
-                                            candidates_fast.append([st for st in rep1 if st.parts or st.locked])
-                                    if not work_steps[max_host_i].locked:
-                                        rep2 = [st.model_copy(deep=True) for st in work_steps]
-                                        r_src = rep2[source_i]
-                                        r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
-                                        if r_pt is not None:
-                                            r_src.parts.remove(r_pt)
-                                            rep2[max_host_i].parts.append(r_pt)
-                                            candidates_fast.append([st for st in rep2 if st.parts or st.locked])
-                                    for cand in candidates_fast:
-                                        if _commit_simulated_repair(cand, "Rung 2/3 fastener-after-host repair"):
-                                            work_steps = cand
-                                            repair_iterations += 1
-                                            sim_preroute_iters += 1
-                                            rung2_moved += 1
-                                            preroute_committed = True
-                                            committed_this_pass = True
-                                            break
-                            if not preroute_committed and getattr(pr, "tool_access_ok", True) is False:
-                                blk_ids = list(getattr(pr, "tool_cone_blockers", []) or [])
-                                blk_steps = [
-                                    s_i for s_i, st in enumerate(work_steps)
-                                    if any(sp.unit_id in blk_ids for sp in st.parts)
-                                ]
-                                host_steps = [
-                                    s_i for s_i, st in enumerate(work_steps)
-                                    if any(sp.unit_id in joint_hosts for sp in st.parts)
-                                ]
-                                min_blk_i = min(blk_steps, default=None)
-                                max_host_i = max(host_steps, default=-1)
-                                candidates_tool: list[list[AssemblyStep]] = []
-                                if min_blk_i is not None and max_host_i < min_blk_i and source_i >= min_blk_i:
-                                    target_before = max(max_host_i, min_blk_i - 1)
-                                    if 0 <= target_before < source_i and not work_steps[target_before].locked:
-                                        rep_t = [st.model_copy(deep=True) for st in work_steps]
-                                        r_src = rep_t[source_i]
-                                        r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
-                                        if r_pt is not None:
-                                            r_src.parts.remove(r_pt)
-                                            rep_t[target_before].parts.append(r_pt)
-                                            candidates_tool.append([st for st in rep_t if st.parts or st.locked])
-                                if blk_ids and min_blk_i is not None and min_blk_i < source_i and not work_steps[min_blk_i].locked:
-                                    rep_d = [st.model_copy(deep=True) for st in work_steps]
-                                    blk_st = rep_d[min_blk_i]
-                                    mv_blks = [sp for sp in blk_st.parts if sp.unit_id in blk_ids]
-                                    if mv_blks:
-                                        for bsp in mv_blks:
-                                            blk_st.parts.remove(bsp)
-                                        if source_i + 1 < len(rep_d) and not rep_d[source_i + 1].locked:
-                                            for bsp in reversed(mv_blks):
-                                                rep_d[source_i + 1].parts.insert(0, bsp)
-                                        else:
-                                            rep_d[source_i].parts.extend(mv_blks)
-                                        candidates_tool.append([st for st in rep_d if st.parts or st.locked])
-                                for cand in candidates_tool:
-                                    if _commit_simulated_repair(cand, "Rung 2/3 tool-cone clearance repair"):
+                if getattr(pr, "fastener_after_host_ok", True) is False or getattr(pr, "tool_access_ok", True) is False:
+                    source_i = next(
+                        (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
+                        None,
+                    )
+                    if source_i is not None and not work_steps[source_i].locked:
+                        joint_hosts = _joint_hosts_for_unit(ui)
+                        preroute_committed = False
+                        if getattr(pr, "fastener_after_host_ok", True) is False:
+                            cand_hosts = list(joint_hosts)
+                            if not cand_hosts and ui in idx_by_unit_id:
+                                cand_hosts = [units_ordered[h].id for h in holders[idx_by_unit_id[ui]] if 0 <= h < len(units_ordered)]
+                            host_steps = [
+                                s_i for s_i, st in enumerate(work_steps)
+                                if any(sp.unit_id in cand_hosts for sp in st.parts)
+                            ]
+                            if host_steps:
+                                max_host_i = max(host_steps)
+                                candidates_fast: list[list[AssemblyStep]] = []
+                                if max_host_i + 1 < len(work_steps) and not work_steps[max_host_i + 1].locked and max_host_i + 1 != source_i:
+                                    rep1 = [st.model_copy(deep=True) for st in work_steps]
+                                    r_src = rep1[source_i]
+                                    r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
+                                    if r_pt is not None:
+                                        r_src.parts.remove(r_pt)
+                                        rep1[max_host_i + 1].parts.insert(0, r_pt)
+                                        candidates_fast.append([st for st in rep1 if st.parts or st.locked])
+                                if not work_steps[max_host_i].locked:
+                                    rep2 = [st.model_copy(deep=True) for st in work_steps]
+                                    r_src = rep2[source_i]
+                                    r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
+                                    if r_pt is not None:
+                                        r_src.parts.remove(r_pt)
+                                        rep2[max_host_i].parts.append(r_pt)
+                                        candidates_fast.append([st for st in rep2 if st.parts or st.locked])
+                                for cand in candidates_fast:
+                                    if _commit_simulated_repair(cand, "Rung 2/3 fastener-after-host repair"):
                                         work_steps = cand
                                         repair_iterations += 1
                                         sim_preroute_iters += 1
                                         rung2_moved += 1
+                                        preroute_committed = True
                                         committed_this_pass = True
                                         break
-                    if not committed_this_pass and getattr(pr, "supported", True) is False:
-                        source_i = next(
-                            (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
-                            None,
-                        )
-                        if source_i is not None and not work_steps[source_i].locked:
-                            u_idx = idx_by_unit_id.get(ui)
-                            support_neighbors = (
-                                (set(holders[u_idx]) | set(adj.get(u_idx, [])))
-                                if u_idx is not None
-                                else set()
-                            )
-                            support_ids = {units_ordered[nb].id for nb in support_neighbors if 0 <= nb < len(units_ordered)}
-                            later_support_i = max(
-                                (
-                                    s_i
-                                    for s_i, st in enumerate(work_steps)
-                                    if s_i > source_i and any(sp.unit_id in support_ids for sp in st.parts)
-                                ),
-                                default=None,
-                            )
-                            candidate_targets = []
-                            if later_support_i is not None:
-                                candidate_targets.append(min(len(work_steps) - 1, later_support_i + 1))
-                            candidate_targets.append(min(len(work_steps) - 1, source_i + 1))
-                            moved_ok = False
-                            for target in dict.fromkeys(candidate_targets):
-                                if target == source_i or work_steps[target].locked:
-                                    continue
-                                repaired = [st.model_copy(deep=True) for st in work_steps]
-                                repaired_source = repaired[source_i]
-                                repaired_part = next((sp for sp in repaired_source.parts if sp.unit_id == ui), None)
-                                if repaired_part is not None:
-                                    repaired_source.parts.remove(repaired_part)
-                                    repaired[target].parts.insert(0, repaired_part)
-                                    cleaned = [st for st in repaired if st.parts or st.locked]
-                                    if _commit_simulated_repair(cleaned, "Rung 2 floating-part move"):
-                                        work_steps = cleaned
-                                        repair_iterations += 1
-                                        sim_preroute_iters += 1
-                                        rung2_moved += 1
-                                        moved_ok = True
-                                        committed_this_pass = True
-                                        break
-                            if not moved_ok:
-                                cand_loose = [st.model_copy(deep=True) for st in work_steps]
-                                cand_loose[source_i] = cand_loose[source_i].model_copy(
-                                    update={
-                                        "requires_loose_fit": True,
-                                        "gate_check": cand_loose[source_i].gate_check or "Temporary support / fixture required",
-                                    }
-                                )
-                                if _commit_simulated_repair(cand_loose, "Rung 2 loose-fit fallback"):
-                                    work_steps = cand_loose
+                        if not preroute_committed and getattr(pr, "tool_access_ok", True) is False:
+                            blk_ids = list(getattr(pr, "tool_cone_blockers", []) or [])
+                            blk_steps = [
+                                s_i for s_i, st in enumerate(work_steps)
+                                if any(sp.unit_id in blk_ids for sp in st.parts)
+                            ]
+                            host_steps = [
+                                s_i for s_i, st in enumerate(work_steps)
+                                if any(sp.unit_id in joint_hosts for sp in st.parts)
+                            ]
+                            min_blk_i = min(blk_steps, default=None)
+                            max_host_i = max(host_steps, default=-1)
+                            candidates_tool: list[list[AssemblyStep]] = []
+                            if min_blk_i is not None and max_host_i < min_blk_i and source_i >= min_blk_i:
+                                target_before = max(max_host_i, min_blk_i - 1)
+                                if 0 <= target_before < source_i and not work_steps[target_before].locked:
+                                    rep_t = [st.model_copy(deep=True) for st in work_steps]
+                                    r_src = rep_t[source_i]
+                                    r_pt = next((sp for sp in r_src.parts if sp.unit_id == ui), None)
+                                    if r_pt is not None:
+                                        r_src.parts.remove(r_pt)
+                                        rep_t[target_before].parts.append(r_pt)
+                                        candidates_tool.append([st for st in rep_t if st.parts or st.locked])
+                            if blk_ids and min_blk_i is not None and min_blk_i < source_i and not work_steps[min_blk_i].locked:
+                                rep_d = [st.model_copy(deep=True) for st in work_steps]
+                                blk_st = rep_d[min_blk_i]
+                                mv_blks = [sp for sp in blk_st.parts if sp.unit_id in blk_ids]
+                                if mv_blks:
+                                    for bsp in mv_blks:
+                                        blk_st.parts.remove(bsp)
+                                    if source_i + 1 < len(rep_d) and not rep_d[source_i + 1].locked:
+                                        for bsp in reversed(mv_blks):
+                                            rep_d[source_i + 1].parts.insert(0, bsp)
+                                    else:
+                                        rep_d[source_i].parts.extend(mv_blks)
+                                    candidates_tool.append([st for st in rep_d if st.parts or st.locked])
+                            for cand in candidates_tool:
+                                if _commit_simulated_repair(cand, "Rung 2/3 tool-cone clearance repair"):
+                                    work_steps = cand
                                     repair_iterations += 1
                                     sim_preroute_iters += 1
+                                    rung2_moved += 1
                                     committed_this_pass = True
-                    if getattr(pr, "local_interference_mm", 0.0) > eff_tol:
-                        rung3_skips.append(
-                            f"{getattr(pr, 'part_no', ui)}: True physical interlock — group as subassembly or accept manual fit"
+                                    break
+                if not committed_this_pass and getattr(pr, "supported", True) is False:
+                    source_i = next(
+                        (s_i for s_i, st in enumerate(work_steps) if any(sp.unit_id == ui for sp in st.parts)),
+                        None,
+                    )
+                    if source_i is not None and not work_steps[source_i].locked:
+                        u_idx = idx_by_unit_id.get(ui)
+                        support_neighbors = (
+                            (set(holders[u_idx]) | set(adj.get(u_idx, [])))
+                            if u_idx is not None
+                            else set()
                         )
+                        support_ids = {units_ordered[nb].id for nb in support_neighbors if 0 <= nb < len(units_ordered)}
+                        later_support_i = max(
+                            (
+                                s_i
+                                for s_i, st in enumerate(work_steps)
+                                if s_i > source_i and any(sp.unit_id in support_ids for sp in st.parts)
+                            ),
+                            default=None,
+                        )
+                        candidate_targets = []
+                        if later_support_i is not None:
+                            candidate_targets.append(min(len(work_steps) - 1, later_support_i + 1))
+                        candidate_targets.append(min(len(work_steps) - 1, source_i + 1))
+                        moved_ok = False
+                        for target in dict.fromkeys(candidate_targets):
+                            if target == source_i or work_steps[target].locked:
+                                continue
+                            repaired = [st.model_copy(deep=True) for st in work_steps]
+                            repaired_source = repaired[source_i]
+                            repaired_part = next((sp for sp in repaired_source.parts if sp.unit_id == ui), None)
+                            if repaired_part is not None:
+                                repaired_source.parts.remove(repaired_part)
+                                repaired[target].parts.insert(0, repaired_part)
+                                cleaned = [st for st in repaired if st.parts or st.locked]
+                                if _commit_simulated_repair(cleaned, "Rung 2 floating-part move"):
+                                    work_steps = cleaned
+                                    repair_iterations += 1
+                                    sim_preroute_iters += 1
+                                    rung2_moved += 1
+                                    moved_ok = True
+                                    committed_this_pass = True
+                                    break
+                        if not moved_ok:
+                            cand_loose = [st.model_copy(deep=True) for st in work_steps]
+                            cand_loose[source_i] = cand_loose[source_i].model_copy(
+                                update={
+                                    "requires_loose_fit": True,
+                                    "gate_check": cand_loose[source_i].gate_check or "Temporary support / fixture required",
+                                }
+                            )
+                            if _commit_simulated_repair(cand_loose, "Rung 2 loose-fit fallback"):
+                                work_steps = cand_loose
+                                repair_iterations += 1
+                                sim_preroute_iters += 1
+                                committed_this_pass = True
+                if getattr(pr, "local_interference_mm", 0.0) > eff_tol:
+                    rung3_skips.append(
+                        f"{getattr(pr, 'part_no', ui)}: True physical interlock — group as subassembly or accept manual fit"
+                    )
             if not committed_this_pass:
                 break
 
@@ -495,12 +508,16 @@ def diagnose_and_fix_sequence(
 
     def _make_extra_step(part_objs: list[StepPart], tier_hint: int) -> AssemblyStep:
         short_title, base_note = _TIER_TITLES.get(tier_hint, _TIER_TITLES[TIER_INNER])
+        norm_parts = [
+            p if isinstance(p, StepPart) else StepPart(**p.model_dump())
+            for p in part_objs
+        ]
         return AssemblyStep(
             step_number=len(work_steps) + 1,
             title=f"Step {len(work_steps) + 1} - {short_title}",
             notes=f"PRELIMINARY: {base_note}",
             bom=[],
-            parts=part_objs,
+            parts=norm_parts,
             source="auto",
             locked=False,
         )
@@ -765,10 +782,11 @@ def diagnose_and_fix_sequence(
             chosen_insert_new = False
             chosen_blk_dirs: dict[int, np.ndarray] = {}
 
-            for r_size in (1, 2):
+            for r_size in (1, 2, 3):
                 if len(unlocked_blks) < r_size or chosen_subset is not None:
                     break
-                for cand_b in itertools.combinations(unlocked_blks[:6], r_size):
+                max_combos = 10 if r_size == 3 else 15
+                for cand_b in itertools.islice(itertools.combinations(unlocked_blks[:6], r_size), max_combos):
                     b_set = set(cand_b)
                     # Check ui stays free AND anchored without b_set
                     prior_without_b = placed_prefix - b_set
@@ -1020,7 +1038,7 @@ def diagnose_and_fix_sequence(
                 ui, cur_dir, set(prior_in_step), pts_list, unit_leaf_records, boxes,
                 geom.model_diag, eff_tol, mesh_cache, intersector_cache, stop_after=3,
             )
-            if not intra_blks:
+            if not intra_blks and (sp.unit_id not in sim_red_unit_ids or len(st.parts) <= 1):
                 new_order.append(sp)
                 prior_in_step.append(ui)
                 continue
@@ -1090,13 +1108,17 @@ def diagnose_and_fix_sequence(
                         rung4_skips.append(f"{sp.part_no}: sibling support prevented automatic step split")
 
         st.parts = new_order
-        if split_out:
-            next_unlocked = s_i + 1 if (s_i + 1 < len(work_steps) and not work_steps[s_i + 1].locked) else None
-            if next_unlocked is not None:
-                work_steps[next_unlocked].parts = split_out + work_steps[next_unlocked].parts
-            else:
-                first_ui = _u_idx_for_part(split_out[0])
-                work_steps.insert(s_i + 1, _make_extra_step(split_out, tiers[first_ui] if first_ui is not None else TIER_INNER))
+        if split_out and len(new_order) > 0:
+            # Insert a dedicated consecutive step instead of piling conflicts into the next step
+            first_ui = _u_idx_for_part(split_out[0])
+            work_steps.insert(
+                s_i + 1,
+                _make_extra_step(split_out, tiers[first_ui] if first_ui is not None else TIER_INNER),
+            )
+            # Skip over the freshly split-out step once only if it was pure overflow; let the loop
+            # still inspect it on the next iteration so chained same-step conflicts resolve cleanly.
+        elif split_out:
+            st.parts = new_order + split_out
         if changed_step:
             work_steps = [ws for ws in work_steps if len(ws.parts) > 0]
         for sp in st.parts:
@@ -1116,6 +1138,254 @@ def diagnose_and_fix_sequence(
     # Re-run fast vector heal after Rungs 3-4 before checking Rung 5
     h_post, _ = _heal_directions(work_steps)
     fixed_directions += h_post
+
+    # Fast second pass: if Rung 4 split crowded steps and issues remain, run one more quick
+    # intra-step heal & split pass so newly separated parts can take clean straight-line paths.
+    if rung4_resolved > 0 and sum(_count_phys_issues(work_steps)) > 0:
+        if cancel_check and cancel_check():
+            raise RuntimeError("Auto-fix cancelled by user.")
+        p2_before = _count_phys_issues(work_steps)
+        p2_snap = [s.model_copy(deep=True) for s in work_steps]
+        p2_fixed = 0
+        s_j = 0
+        placed_p2: set[int] = set()
+        while s_j < len(work_steps):
+            st2 = work_steps[s_j]
+            st2_indices = {ui for sp in st2.parts for ui in [_u_idx_for_part(sp)] if ui is not None}
+            if st2.locked or len(st2.parts) <= 1:
+                placed_p2.update(st2_indices)
+                s_j += 1
+                continue
+            prior2: list[int] = []
+            keep2: list[StepPart] = []
+            split2: list[StepPart] = []
+            for sp in st2.parts:
+                ui = _u_idx_for_part(sp)
+                if ui is None or sp.manual_insertion:
+                    keep2.append(sp)
+                    if ui is not None:
+                        prior2.append(ui)
+                    continue
+                cd = np.array(sp.remove_dir or [0.0, 1.0, 0.0], dtype=np.float64)
+                cn = float(np.linalg.norm(cd))
+                cd = (cd / cn) if cn > 1e-8 else geom.up_vec.copy()
+                blks2 = _find_blocking_obstacles_for_dir(
+                    ui, cd, set(prior2), pts_list, unit_leaf_records, boxes,
+                    geom.model_diag, eff_tol, mesh_cache, intersector_cache, stop_after=1,
+                )
+                if blks2 and ui not in grouped_members and not (holds[ui] & st2_indices):
+                    split2.append(sp)
+                    p2_fixed += 1
+                else:
+                    keep2.append(sp)
+                    prior2.append(ui)
+            if split2 and keep2:
+                st2.parts = keep2
+                first_ui2 = _u_idx_for_part(split2[0])
+                work_steps.insert(
+                    s_j + 1,
+                    _make_extra_step(split2, tiers[first_ui2] if first_ui2 is not None else TIER_INNER),
+                )
+                placed_p2.update(_u_idx_for_part(x) for x in keep2 if _u_idx_for_part(x) is not None)
+                s_j += 1
+            else:
+                placed_p2.update(st2_indices)
+            s_j += 1
+        if p2_fixed > 0:
+            h_p2, _ = _heal_directions(work_steps)
+            p2_after = _count_phys_issues(work_steps)
+            if p2_after < p2_before:
+                fixed_directions += h_p2
+                rung4_resolved += p2_fixed
+            else:
+                work_steps = p2_snap
+
+    # Scorer-guided intelligent rearrangement (ML local weights from `sequence_scorer.py`):
+    # For remaining blocked or unsupported unlocked parts, evaluate moving:
+    #   1) inside the same step (before or after siblings),
+    #   2) into another existing unlocked step, or
+    #   3) into a newly created dedicated step,
+    # and pick the lowest-cost valid collision-free & supported placement.
+    sg_initial = _count_phys_issues(work_steps)
+    if sum(sg_initial) > 0:
+        if cancel_check and cancel_check():
+            raise RuntimeError("Auto-fix cancelled by user.")
+        sg_before = sg_initial
+        sg_snap = [s.model_copy(deep=True) for s in work_steps]
+        sg_moved_ids: set[int] = set()
+        sg_changes = 0
+        sg_limit = min(16, max(4, sum(sg_before) * 2))
+
+        for _sg_round in range(sg_limit):
+            if cancel_check and cancel_check():
+                raise RuntimeError("Auto-fix cancelled by user.")
+            # Locate first unresolved unlocked part that hasn't already been moved this pass
+            target_info: Optional[tuple[int, int, StepPart, int, set[int]]] = None
+            prefix_pool: set[int] = set()
+            for st_idx, st_cur in enumerate(work_steps):
+                st_ids = {u for p_x in st_cur.parts for u in [_u_idx_for_part(p_x)] if u is not None}
+                if not st_cur.locked:
+                    prior_cur: set[int] = set()
+                    for p_idx, sp_cur in enumerate(st_cur.parts):
+                        u_cur = _u_idx_for_part(sp_cur)
+                        if u_cur is None:
+                            continue
+                        if not sp_cur.manual_insertion and u_cur not in sg_moved_ids and u_cur not in grouped_members:
+                            cd_cur = np.array(sp_cur.remove_dir or [0.0, 1.0, 0.0], dtype=np.float64)
+                            cn_cur = float(np.linalg.norm(cd_cur))
+                            cd_cur = (cd_cur / cn_cur) if cn_cur > 1e-8 else geom.up_vec.copy()
+                            obs_cur = prefix_pool | prior_cur
+                            is_blocked = bool(
+                                obs_cur
+                                and _find_blocking_obstacles_for_dir(
+                                    u_cur, cd_cur, obs_cur, pts_list, unit_leaf_records, boxes,
+                                    geom.model_diag, eff_tol, mesh_cache, intersector_cache, stop_after=1,
+                                )
+                            )
+                            is_unsup = bool(holders[u_cur] - (prefix_pool | st_ids))
+                            if is_blocked or is_unsup:
+                                target_info = (st_idx, p_idx, sp_cur, u_cur, set(st_ids))
+                                break
+                        prior_cur.add(u_cur)
+                if target_info is not None:
+                    break
+                prefix_pool.update(st_ids)
+
+            if target_info is None:
+                break
+
+            src_s, src_p, src_sp, ui, src_ids = target_info
+            sg_moved_ids.add(ui)
+
+            # Skip if moving this part out would leave parts resting directly on it unsupported in src_s
+            held_in_src = holds[ui] & (src_ids - {ui})
+            # Temporarily compute pools without `ui`
+            best_score: Optional[float] = None
+            best_action: Optional[tuple[str, int, int, np.ndarray]] = None  # (kind, target_step, insert_pos, dir)
+            src_step_obj = work_steps[src_s]
+            src_center = centers[ui]
+
+            # Build step index sets without ui
+            step_sets: list[set[int]] = []
+            for st_i, st_o in enumerate(work_steps):
+                s_set = {u for x in st_o.parts for u in [_u_idx_for_part(x)] if u is not None and u != ui}
+                step_sets.append(s_set)
+
+            def _score_slot(kind: str, tgt_s: int, pool_before: set[int], pool_step: set[int], cand_dir: np.ndarray) -> float:
+                step_dist = abs(tgt_s - src_s)
+                same_part_bonus = 1.0 if any(
+                    x.part_no == src_sp.part_no and x.unit_id != src_sp.unit_id
+                    for x in (work_steps[tgt_s].parts if 0 <= tgt_s < len(work_steps) else [])
+                ) else 0.0
+                top_down = float(np.dot(cand_dir, geom.up_vec))
+                raw_prev_dir = np.array(src_sp.remove_dir or [0.0, 1.0, 0.0], dtype=np.float64)
+                prev_norm = float(np.linalg.norm(raw_prev_dir))
+                prev_dir = (raw_prev_dir / prev_norm) if prev_norm > 1e-8 else geom.up_vec
+                reorient = 1.0 if float(np.dot(cand_dir, prev_dir)) < 0.95 else 0.0
+                unheld_pen = 0.0 if (geom.units[ui].is_grounded or not (holders[ui] - (pool_before | pool_step))) else 1.0
+                new_step_pen = 0.35 if kind == "new_step" else 0.0
+                return score_candidate(
+                    {
+                        "travel": float(step_dist) / max(1.0, float(len(work_steps))) + float(np.linalg.norm(src_center - geom.model_center)) / max(1.0, geom.model_diag) * 0.1,
+                        "top_down": -top_down,
+                        "reorient": reorient,
+                        "unheld": unheld_pen,
+                        "same_pattern_group": same_part_bonus,
+                        "role_tier_delta": float(abs(tgt_s - src_s)) * 0.1 + new_step_pen,
+                    },
+                    profile=scorer_profile,
+                    cache_dir=cache_dir,
+                )
+
+            def _try_candidate(kind: str, tgt_s: int, ins_pos: int, obs_before: set[int], pool_step: set[int]) -> None:
+                nonlocal best_score, best_action
+                # Support & user-precedence check: never violate holders (A before B) or holds (B after A)
+                if not geom.units[ui].is_grounded and (holders[ui] - (obs_before | pool_step)):
+                    return
+                if holds[ui] & obs_before:
+                    return
+                c_dir, is_free, _ = _find_collision_free_dir(
+                    ui, obs_before, pts_list, unit_leaf_records, centers,
+                    geom.model_center, geom.model_diag, geom.up_vec, eff_tol,
+                    mesh_cache, intersector_cache, principal_ax=principal_axes[ui],
+                    unit_boxes=boxes, include_diagonals=True,
+                )
+                if not is_free:
+                    return
+                sc = _score_slot(kind, tgt_s, obs_before, pool_step, c_dir)
+                if best_score is None or sc < best_score:
+                    best_score = sc
+                    best_action = (kind, tgt_s, ins_pos, c_dir)
+
+            # 1) Try moving earlier/later inside the same step (if unlocked)
+            if len(src_step_obj.parts) > 1:
+                prefix_src: set[int] = set().union(*step_sets[:src_s]) if src_s > 0 else set()
+                _try_candidate("intra", src_s, 0, prefix_src, step_sets[src_s])
+                if not held_in_src:
+                    _try_candidate("intra", src_s, len(src_step_obj.parts) - 1, prefix_src | step_sets[src_s], step_sets[src_s])
+
+            # 2) Try moving to another existing unlocked step (only if not breaking held parts in src_s)
+            if not held_in_src:
+                cum_before: set[int] = set()
+                for tgt_s, tgt_obj in enumerate(work_steps):
+                    if tgt_s != src_s and not tgt_obj.locked:
+                        _try_candidate("cross", tgt_s, len(tgt_obj.parts), set(cum_before), step_sets[tgt_s])
+                    cum_before.update(step_sets[tgt_s])
+
+            # 3) Try creating a new dedicated step right before or after src_s (if src_s has >1 part)
+            if len(src_step_obj.parts) > 1:
+                prefix_src = set().union(*step_sets[:src_s]) if src_s > 0 else set()
+                _try_candidate("new_step", src_s, 0, prefix_src, set())
+                if not held_in_src:
+                    _try_candidate("new_step", src_s + 1, 0, prefix_src | step_sets[src_s], set())
+
+            if best_action is None:
+                continue
+
+            kind, tgt_s, ins_pos, best_dir = best_action
+            move_snap = [s.model_copy(deep=True) for s in work_steps]
+            move_before = _count_phys_issues(work_steps)
+            moved_part = src_sp.model_copy(
+                update={
+                    "remove_dir": [float(best_dir[0]), float(best_dir[1]), float(best_dir[2])],
+                    "collision_free": True,
+                    "collision_checked": False,
+                    "suggested": True,
+                }
+            )
+            # Remove from source step
+            src_step_obj.parts = [p for idx_p, p in enumerate(src_step_obj.parts) if idx_p != src_p]
+            if kind == "intra":
+                clamped_pos = max(0, min(ins_pos, len(src_step_obj.parts)))
+                src_step_obj.parts.insert(clamped_pos, moved_part)
+            elif kind == "cross":
+                work_steps[tgt_s].parts.append(moved_part)
+            else:
+                new_st = _make_extra_step([moved_part], tiers[ui] if ui < len(tiers) else TIER_INNER)
+                insert_at = max(0, min(tgt_s, len(work_steps)))
+                work_steps.insert(insert_at, new_st)
+            work_steps = [ws for ws in work_steps if len(ws.parts) > 0]
+            move_after = _count_phys_issues(work_steps)
+            if move_after < move_before:
+                if kind == "intra":
+                    scorer_intra_moved += 1
+                elif kind == "cross":
+                    scorer_cross_moved += 1
+                else:
+                    scorer_new_steps += 1
+                sg_changes += 1
+            else:
+                work_steps = move_snap
+
+        if sg_changes > 0:
+            sg_after = _count_phys_issues(work_steps)
+            if sg_after < sg_before:
+                reordered_parts += sg_changes
+            else:
+                work_steps = sg_snap
+                scorer_intra_moved = 0
+                scorer_cross_moved = 0
+                scorer_new_steps = 0
 
     # Rung 7: 2-segment / angled escape route hints (`manual_reason`) for remaining blocked parts
     if include_two_segment:
@@ -1300,6 +1570,7 @@ def diagnose_and_fix_sequence(
         + (f" — {'; '.join(dict.fromkeys(rung3_skips[:2]))}" if rung3_skips else "."),
         f"Rung 4 (Intra-step split): resolved {rung4_resolved} same-step conflict(s)"
         + (f" — {'; '.join(dict.fromkeys(rung4_skips[:2]))}" if rung4_skips else "."),
+        f"ML Scorer ({scorer_profile}): moved {scorer_intra_moved} in-step, {scorer_cross_moved} cross-step, created {scorer_new_steps} new step(s).",
         f"Rung 5 (2-segment paths): proposed {rung5_proposed} angled fit route(s).",
     ]
     rem_unres = int(val.get("unresolved_count", 0))

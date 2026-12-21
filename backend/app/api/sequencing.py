@@ -206,12 +206,22 @@ def _run_auto_fix_core(
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict:
     cache_dir = main_attr("CACHE_DIR", CACHE_DIR)
+    job_mgr = main_attr("_job_manager", _job_manager)
     result, eff_settings = hydrate_for_live_settings(file_hash, req.settings)
-    saved_report = load_simulation_report(cache_dir, result.file_hash)
-    if saved_report is not None and saved_report.step_state_hash != compute_step_state_hash(
-        result.tree, req.steps, eff_settings
-    ):
-        saved_report = None
+    expected_hash = compute_step_state_hash(result.tree, req.steps, eff_settings)
+    saved_report = None
+    if req.simulation_job_id:
+        in_mem_report = job_mgr.get_simulation_report(req.simulation_job_id)
+        if in_mem_report is not None and in_mem_report.step_state_hash == expected_hash:
+            saved_report = in_mem_report
+    if saved_report is None and req.variant_id:
+        rep_v = load_simulation_report(cache_dir, result.file_hash, variant_id=req.variant_id)
+        if rep_v is not None and rep_v.step_state_hash == expected_hash:
+            saved_report = rep_v
+    if saved_report is None:
+        rep_default = load_simulation_report(cache_dir, result.file_hash)
+        if rep_default is not None and rep_default.step_state_hash == expected_hash:
+            saved_report = rep_default
     out = diagnose_and_fix_sequence(
         result.tree,
         cache_dir,

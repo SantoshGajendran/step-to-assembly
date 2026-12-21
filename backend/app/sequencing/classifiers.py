@@ -41,6 +41,18 @@ from ..sequence_scorer import score_candidate
 from .core import TIER_BASE, TIER_DECK, TIER_DOOR, TIER_INNER, TIER_PANEL, TIER_UPRIGHT, _AssemblyGeomSummary, _FASTENER_TOKEN_RE, _TIER_ROLE_LABELS, _UnitGeom, _bbox_corners, _find_blocking_obstacles_for_dir, _horizontal_overlap, _orthonormal_basis, _unit_bbox, _up_vector
 
 
+def _matches_override_prefix(value: str, prefix: str) -> bool:
+    """Match exact key or prefix followed by a structural delimiter (so 'P1' never matches 'P10')."""
+    if not value or not prefix:
+        return False
+    if value == prefix:
+        return True
+    if not value.startswith(prefix):
+        return False
+    next_ch = value[len(prefix)]
+    return next_ch in ("-", "_", "/", ".", ":", " ") or prefix[-1] in ("-", "_", "/", ".", ":", " ")
+
+
 def _select_base_anchor(
     geom: _AssemblyGeomSummary,
     adj: dict[int, list[int]],
@@ -146,10 +158,6 @@ def _classify_all_units(
     med_d_mid = float(np.median(d_mids)) if d_mids else 1.0
     planar_ratios = [g.dims_sorted[0] / max(1e-6, g.dims_sorted[1]) for g in geom.units]
     med_planar = float(np.median(planar_ratios)) if planar_ratios else 0.5
-    horiz_model_span = max(
-        1e-3,
-        float(np.hypot(geom.model_h1_max - geom.model_h1_min, geom.model_h2_max - geom.model_h2_min)),
-    )
 
     # Helper: does `i` truly bear vertical weight from `nb` sitting on top of `i`?
     def _bears_load_on_top(i: int) -> bool:
@@ -280,7 +288,11 @@ def _classify_all_units(
                 candidates = [
                     (key, value)
                     for key, value in role_overrides.items()
-                    if u.id.startswith(key) or u.part_no.startswith(key) or u.step_name.startswith(key)
+                    if (
+                        _matches_override_prefix(u.id, key)
+                        or _matches_override_prefix(u.part_no, key)
+                        or _matches_override_prefix(u.step_name, key)
+                    )
                 ]
                 if candidates:
                     override = sorted(candidates, key=lambda pair: len(pair[0]), reverse=True)[0][1]
@@ -365,7 +377,7 @@ def _identify_fastener_hosts(
             nb for nb in nbs
             if geom.units[nb].volume > 4.0 * max(1e-6, gi.volume)
         }
-        if (name_hit and gi.volume <= ref_vol * 0.5) or (larger_hosts and gi.volume < ref_vol * 0.12):
+        if (name_hit and gi.volume <= ref_vol * 0.5) or (larger_hosts and gi.volume < ref_vol * 0.04):
             fasteners.add(i)
             hosts_of[i] = larger_hosts or set(nbs)
     return fasteners, hosts_of
@@ -599,7 +611,15 @@ def _classify_category_phases(
         for i, u in enumerate(units):
             ov = role_overrides.get(u.id) or role_overrides.get(u.part_no)
             if ov is None:
-                cands = [(k, v) for k, v in role_overrides.items() if u.id.startswith(k) or u.part_no.startswith(k) or u.step_name.startswith(k)]
+                cands = [
+                    (k, v)
+                    for k, v in role_overrides.items()
+                    if (
+                        _matches_override_prefix(u.id, k)
+                        or _matches_override_prefix(u.part_no, k)
+                        or _matches_override_prefix(u.step_name, k)
+                    )
+                ]
                 if cands:
                     ov = sorted(cands, key=lambda p: len(p[0]), reverse=True)[0][1]
             if ov in role_to_phase:

@@ -34,7 +34,7 @@ from ...models import (
 )
 from ...step_parser import PARSER_VERSION
 from ...u3d_writer import decimate_mesh_to
-from ...sequence_scorer import score_candidate
+from ...sequence_scorer import get_weights_snapshot, score_candidate
 
 from ..classifiers import _classify_all_units, _select_base_anchor
 from ..core import _find_blocking_obstacles_for_dir, _find_collision_free_dir, _is_removal_supported
@@ -65,6 +65,7 @@ def _solve_beam_sequence(
     settings: Optional[ProjectSettings] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    scorer_cache_dir: Optional[Path] = None,
 ):
     """Bounded hybrid beam search over disassembly states.
 
@@ -116,6 +117,11 @@ def _solve_beam_sequence(
     grouped_units = _apply_sequence_constraints(units, holders, holds, sequence_constraints or [])
     cluster_groups = [c for c in cluster_tightly_coupled_units(units, adj, geom, tolerance_mm) if len(c) > 1]
     all_grouped_units = [*grouped_units, *cluster_groups]
+    scorer_weights = get_weights_snapshot(scorer_cache_dir, category_profile)
+    group_id_by_u: dict[int, int] = {}
+    for g_idx, grp in enumerate(all_grouped_units):
+        for m in grp:
+            group_id_by_u.setdefault(m, g_idx)
 
     fastener_ids: set[str] = set()
     for joint in (settings.joints if settings is not None else []) or []:
@@ -220,19 +226,36 @@ def _solve_beam_sequence(
                 new_order = list(disassembly_order) + [(u, rem_dir, bool(is_free))]
                 travel = 0.0 if is_free else float(blockers) / max(1.0, float(n))
                 support_penalty = 0.0 if _is_removal_supported(u, obstacles, adj, anchor_idx) else 0.5
-                tier_delta = abs(float(tiers[u] - (max((tiers[x] for x in new_rem), default=tiers[u]))))
+                tier_delta = abs(float(tiers[u] - (max((tiers[x] for x in new_rem), default=tiers[u])))) / 5.0
+                prev_u, prev_dir = (
+                    (disassembly_order[-1][0], disassembly_order[-1][1])
+                    if disassembly_order
+                    else (None, None)
+                )
+                if prev_dir is None:
+                    reorient = 0.0
+                else:
+                    dot_prev = float(np.dot(rem_dir, prev_dir))
+                    reorient = 0.0 if dot_prev > 0.85 else (0.35 if dot_prev > -0.5 else 1.0)
+                top_down = 0.5 * (1.0 - float(np.dot(rem_dir, geom.up_vec)))
+                same_grp = (
+                    1.0
+                    if (prev_u is not None and prev_u in group_id_by_u and group_id_by_u.get(prev_u) == group_id_by_u.get(u))
+                    else 0.0
+                )
+                fastener_bias = -0.5 if (u in fastener_indexes and fastener_order == "batch_end") else (0.5 if u in fastener_indexes else 0.0)
                 features = {
-                    "reorient": travel,
+                    "reorient": reorient,
                     "travel": travel,
-                    "top_down": 0.0,
+                    "top_down": top_down,
                     "unheld": support_penalty,
                     "exposure": float(blockers) / max(1.0, float(n)),
-                    "fastener_bias": 0.0,
-                    "same_pattern_group": 0.0,
+                    "fastener_bias": fastener_bias,
+                    "same_pattern_group": same_grp,
                     "tool_clearance_margin": 0.0,
                     "role_tier_delta": tier_delta,
                 }
-                new_cost = cost + score_candidate(features)
+                new_cost = cost + score_candidate(features, weights_override=scorer_weights)
                 next_states.append((new_rem, new_placed, new_order, new_cost))
 
             if checks >= max_checks:

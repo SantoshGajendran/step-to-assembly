@@ -4,6 +4,7 @@ import {
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Pause,
   Play,
   Repeat,
@@ -11,6 +12,7 @@ import {
   SkipForward,
 } from 'lucide-react';
 import type { AssemblyStep, PlaybackOverlays } from '../types';
+import { DropdownMenu, Select } from './ui';
 
 export interface TimelineTransportProps {
   steps: AssemblyStep[];
@@ -176,9 +178,9 @@ export const TimelineTransport: React.FC<TimelineTransportProps> = ({
           <button
             type="button"
             onClick={() => onPrevModeChange(prevMode === 'grey' ? 'transparent' : 'grey')}
-            className="px-2 py-1 rounded border border-slate-300 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+            className="px-2 py-1 rounded border border-[var(--color-border-strong)] text-[11px] font-semibold text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)] cursor-pointer"
           >
-            Prev: {prevMode === 'grey' ? 'Grey' : 'Ghost'}
+            Earlier: {prevMode === 'grey' ? 'Grey' : 'Ghost'}
           </button>
         </div>
       </div>
@@ -290,15 +292,17 @@ export const TimelineTransport: React.FC<TimelineTransportProps> = ({
             ))}
         </div>
 
-        <select
+        <Select
+          selectSize="sm"
           value=""
+          aria-label="Jump to step"
           onChange={(e) => {
             const idx = parseInt(e.target.value, 10);
             if (!Number.isNaN(idx)) {
               onChangeCursor(buildModeType === 'step' ? idx : stepBoundaries[idx] ?? 0);
             }
           }}
-          className="px-2 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-[#0B2A4A]"
+          className="font-semibold text-[var(--color-brand)] max-w-[180px]"
         >
           <option value="">Jump to step...</option>
           {steps.map((s, idx) => (
@@ -306,7 +310,7 @@ export const TimelineTransport: React.FC<TimelineTransportProps> = ({
               {s.title}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
 
       <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -328,18 +332,19 @@ export const TimelineTransport: React.FC<TimelineTransportProps> = ({
             </button>
           </div>
 
-          <select
+          <Select
+            selectSize="sm"
             value={speed}
             onChange={(e) => onChangeSpeed(parseFloat(e.target.value))}
             aria-label="Playback speed"
-            className="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-[11px] font-semibold"
+            className="font-semibold w-[70px]"
           >
             {[0.25, 0.5, 1, 2, 4].map((sp) => (
               <option key={sp} value={sp}>
                 {sp}x
               </option>
             ))}
-          </select>
+          </Select>
 
           <button
             type="button"
@@ -353,29 +358,42 @@ export const TimelineTransport: React.FC<TimelineTransportProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-1 text-[10px]">
-          <span className="text-slate-500 font-semibold mr-1">Overlays:</span>
-          {([
-            ['arrows', 'Arrows'],
-            ['labels', 'Labels'],
-            ['titleNote', 'Title/Note'],
-            ['counter', 'Counter'],
-            ['autoFrame', 'Auto-frame'],
-          ] as const).map(([k, lbl]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => onToggleOverlay(k)}
-              className={`px-1.5 py-0.5 rounded border font-semibold ${
-                overlays[k]
-                  ? 'bg-[#FBF3D5] border-[#0B2A4A] text-[#0B2A4A]'
-                  : 'bg-white border-slate-300 text-slate-400'
-              }`}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
+        <DropdownMenu
+          align="right"
+          direction="up"
+          triggerAriaLabel="Playback overlays"
+          triggerClassName="ui-btn ui-btn-secondary ui-btn-sm"
+          trigger={
+            <>
+              Overlays <ChevronUp size={12} aria-hidden="true" />
+            </>
+          }
+        >
+          {() => (
+            <div className="p-1 space-y-0.5">
+              {([
+                ['arrows', 'Arrows'],
+                ['labels', 'Labels'],
+                ['titleNote', 'Title & note'],
+                ['counter', 'Counter'],
+                ['autoFrame', 'Auto-frame'],
+              ] as const).map(([k, lbl]) => (
+                <label
+                  key={k}
+                  className="flex items-center justify-between gap-3 px-2 py-1.5 rounded text-xs text-[var(--color-text-muted)] hover:bg-[var(--color-surface-muted)] cursor-pointer"
+                >
+                  <span>{lbl}</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(overlays[k])}
+                    onChange={() => onToggleOverlay(k)}
+                    className="accent-[var(--color-brand)] cursor-pointer"
+                  />
+                </label>
+              ))}
+            </div>
+          )}
+        </DropdownMenu>
       </div>
     </div>
   );

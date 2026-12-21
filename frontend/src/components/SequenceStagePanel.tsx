@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { GitCompare } from 'lucide-react';
+import { ChevronDown, GitCompare } from 'lucide-react';
 import type {
   AssemblyNode,
   AssemblyStep,
@@ -18,6 +18,7 @@ import {
   StrategyConfigBar,
 } from './recording/StrategyConfigBar';
 import { StepListEditor } from './StepEditorPanel';
+import { Badge, Button, DropdownMenu, DropdownMenuItem, Input, Select } from './ui';
 
 export interface SequenceStagePanelProps {
   result: import('../types').ImportResult;
@@ -246,18 +247,19 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
       </nav>
 
       {tab === 'steps' && (
-        <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 space-y-1.5 text-[11px]">
+        <div className="px-2.5 py-2 border-b border-[var(--color-border)] bg-[var(--color-surface-subtle)] space-y-2 text-[11px]">
           <div className="flex items-center justify-between gap-1.5">
             <div className="flex items-center gap-1.5 min-w-0 flex-1">
-              <span className="font-semibold text-slate-600 shrink-0">Working Build:</span>
+              <span className="font-semibold text-[var(--color-text-muted)] shrink-0">Build:</span>
               {variantsList.length > 0 ? (
-                <select
+                <Select
+                  selectSize="sm"
                   data-testid="variant-selector"
                   value={activeVariant?.variant_id ?? ''}
                   disabled={isExportRunning}
                   onChange={(e) => onSelectVariant(e.target.value)}
-                  aria-label="Working build variant"
-                  className="min-w-0 flex-1 px-1.5 py-0.5 rounded border border-slate-300 bg-white font-semibold text-[#0B2A4A] disabled:opacity-50"
+                  aria-label="Working build"
+                  className="min-w-0 flex-1 font-semibold text-[var(--color-brand)]"
                 >
                   {variantsList.map((v) => {
                     const vb = variantBadges[v.variant_id];
@@ -281,25 +283,22 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
                       </option>
                     );
                   })}
-                </select>
+                </Select>
               ) : (
-                <span className="px-1.5 py-0.5 rounded bg-[#0B2A4A] text-white font-bold uppercase">
+                <Badge tone="info">
                   {sequenceSource === 'recorded' && recordedSteps.length > 0 ? 'Edited' : 'Auto'}
-                </span>
+                </Badge>
               )}
-              <span
-                className={`px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0 ${
-                  dirty ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-800'
-                }`}
-              >
-                {dirty ? 'Unsaved*' : 'Saved'}
-              </span>
+              <Badge tone={dirty ? 'warning' : 'success'} className="shrink-0">
+                {dirty ? 'Unsaved' : 'Saved'}
+              </Badge>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 flex-wrap">
-            <button
-              type="button"
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <Button
+              variant="secondary"
+              size="sm"
               data-testid="create-build-variant"
               disabled={isExportRunning}
               onClick={() =>
@@ -309,53 +308,73 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
                   sourceMode: 'duplicate',
                 })
               }
-              className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] font-semibold disabled:opacity-45"
             >
               New build
-            </button>
-            <details className="variant-actions-menu">
-              <summary>Manage builds</summary>
-              <div className="variant-actions-panel">
-                {activeVariant && (
-                  <>
-                    <button
-                      type="button"
-                      disabled={isExportRunning}
-                      onClick={() => onCreateVariant(`${activeVariant.name} (Copy)`, 'duplicate')}
+            </Button>
+            <DropdownMenu
+              align="left"
+              direction="down"
+              triggerAriaLabel="Manage builds"
+              triggerClassName="ui-btn ui-btn-secondary ui-btn-sm"
+              trigger={
+                <>
+                  Manage builds <ChevronDown size={12} aria-hidden="true" />
+                </>
+              }
+            >
+              {({ close }) => (
+                <>
+                  {activeVariant && (
+                    <>
+                      <DropdownMenuItem
+                        disabled={isExportRunning}
+                        onClick={() => {
+                          close();
+                          onCreateVariant(`${activeVariant.name} (Copy)`, 'duplicate');
+                        }}
+                      >
+                        Duplicate build
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        disabled={isExportRunning}
+                        onClick={() => {
+                          close();
+                          setVariantDialog({
+                            mode: 'rename',
+                            name: activeVariant.name,
+                            sourceMode: 'duplicate',
+                          });
+                        }}
+                      >
+                        Rename build
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        danger
+                        disabled={isExportRunning || variantsList.length <= 1}
+                        onClick={() => {
+                          close();
+                          onDeleteVariant(activeVariant.variant_id);
+                        }}
+                      >
+                        Delete build
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                  {variantsList.length >= 2 && (
+                    <DropdownMenuItem
+                      icon={<GitCompare size={13} />}
+                      onClick={() => {
+                        close();
+                        onOpenCompareBuilds();
+                      }}
                     >
-                      Duplicate active build
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isExportRunning}
-                      onClick={() =>
-                        setVariantDialog({
-                          mode: 'rename',
-                          name: activeVariant.name,
-                          sourceMode: 'duplicate',
-                        })
-                      }
-                    >
-                      Rename active build
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isExportRunning || variantsList.length <= 1}
-                      onClick={() => onDeleteVariant(activeVariant.variant_id)}
-                      className="danger"
-                    >
-                      Delete active build
-                    </button>
-                  </>
-                )}
-                {variantsList.length >= 2 && (
-                  <button type="button" onClick={onOpenCompareBuilds}>
-                    <GitCompare size={13} /> Compare builds
-                  </button>
-                )}
-              </div>
-            </details>
-            <span className="ml-auto text-[10px] font-semibold text-slate-600">
+                      Compare builds
+                    </DropdownMenuItem>
+                  )}
+                </>
+              )}
+            </DropdownMenu>
+            <span className="ml-auto text-[11px] font-medium text-[var(--color-text-subtle)] tabular-nums">
               {sequencedCount}/{activeTotalCount} parts
             </span>
           </div>
@@ -420,21 +439,21 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
                 }
                 setVariantDialog(null);
               }}
-              className="p-2 rounded border border-blue-200 bg-blue-50/70 space-y-1.5"
+              className="p-2 rounded-lg border border-[var(--color-info-border)] bg-[var(--color-info-soft)] space-y-1.5"
             >
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="text"
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <Input
                   value={variantDialog.name}
                   onChange={(e) =>
                     setVariantDialog((prev) => (prev ? { ...prev, name: e.target.value } : prev))
                   }
-                  aria-label="Build variant name"
-                  className="flex-1 px-2 py-1 rounded border border-slate-300 bg-white text-[#0B2A4A]"
+                  aria-label="Build name"
+                  containerClassName="flex-1 min-w-[120px]"
                   autoFocus
                 />
                 {variantDialog.mode === 'create' && (
-                  <select
+                  <Select
+                    selectSize="sm"
                     value={variantDialog.sourceMode}
                     onChange={(e) =>
                       setVariantDialog((prev) =>
@@ -443,27 +462,19 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
                           : prev
                       )
                     }
-                    aria-label="New build source"
-                    className="px-1.5 py-1 rounded border border-slate-300 bg-white text-slate-700"
+                    aria-label="Copy from"
                   >
-                    <option value="duplicate">Clone Active</option>
-                    <option value="baseline">From Baseline</option>
+                    <option value="duplicate">Copy current</option>
+                    <option value="baseline">From auto</option>
                     <option value="empty">Empty</option>
-                  </select>
+                  </Select>
                 )}
-                <button
-                  type="submit"
-                  className="px-2.5 py-1 rounded bg-[#0B2A4A] text-white font-semibold"
-                >
+                <Button type="submit" variant="primary" size="sm">
                   {variantDialog.mode === 'create' ? 'Create' : 'Save'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVariantDialog(null)}
-                  className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700"
-                >
+                </Button>
+                <Button variant="secondary" size="sm" onClick={() => setVariantDialog(null)}>
                   Cancel
-                </button>
+                </Button>
               </div>
             </form>
           )}
@@ -601,7 +612,11 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
           />
         ) : (
           <div className="p-2">
-            <MountingTreeTab mountingTree={result.mounting_tree ?? null} />
+            <MountingTreeTab
+              mountingTree={result.mounting_tree ?? null}
+              isGenerating={isAutoRunning}
+              onGenerate={() => onAutoRecord('full', autoGranularity)}
+            />
           </div>
         )}
       </div>

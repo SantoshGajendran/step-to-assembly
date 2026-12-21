@@ -152,13 +152,21 @@ def build_precedence_dag(
     nodes = [u.id for u in units]
     node_set = set(nodes)
     id_to_index = {unit_id: idx for idx, unit_id in enumerate(nodes)}
-    part_or_id_to_id: dict[str, str] = {}
+    part_or_id_to_ids: dict[str, list[str]] = {}
     for u in units:
-        part_or_id_to_id[u.id] = u.id
+        part_or_id_to_ids.setdefault(u.id, []).append(u.id)
         if u.instance_path:
-            part_or_id_to_id[u.instance_path] = u.id
+            part_or_id_to_ids.setdefault(u.instance_path, []).append(u.id)
         if u.part_no:
-            part_or_id_to_id.setdefault(u.part_no, u.id)
+            lst = part_or_id_to_ids.setdefault(u.part_no, [])
+            if u.id not in lst:
+                lst.append(u.id)
+
+    def _resolve_ref_ids(raw: object) -> list[str]:
+        ref = str(raw or "").strip()
+        if not ref:
+            return []
+        return part_or_id_to_ids.get(ref) or [ref]
     edges: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -216,19 +224,18 @@ def build_precedence_dag(
     for constraint in sequence_constraints or []:
         kind = getattr(constraint, "kind", None)
         if kind == "before":
-            before_raw = getattr(constraint, "a_part_or_unit", None)
-            after_raw = getattr(constraint, "b_part_or_unit", None)
-            before_id = part_or_id_to_id.get(str(before_raw or ""), str(before_raw or ""))
-            after_id = part_or_id_to_id.get(str(after_raw or ""), str(after_raw or ""))
-            if before_id and after_id and before_id != after_id:
-                add(before_id, after_id, "user", True, "cross_edge")
+            before_ids = _resolve_ref_ids(getattr(constraint, "a_part_or_unit", None))
+            after_ids = _resolve_ref_ids(getattr(constraint, "b_part_or_unit", None))
+            for before_id in before_ids:
+                for after_id in after_ids:
+                    if before_id and after_id and before_id != after_id:
+                        add(before_id, after_id, "user", True, "cross_edge")
         elif kind == "last":
-            last_ids = {
-                part_or_id_to_id.get(str(ref or ""), str(ref or ""))
-                for ref in (getattr(constraint, "unit_or_part_nos", None) or [])
-                if str(ref or "").strip()
-            }
-            last_ids = {lid for lid in last_ids if lid in node_set}
+            last_ids: set[str] = set()
+            for ref in (getattr(constraint, "unit_or_part_nos", None) or []):
+                for lid in _resolve_ref_ids(ref):
+                    if lid in node_set:
+                        last_ids.add(lid)
             for before_id in nodes:
                 if before_id not in last_ids:
                     for after_id in last_ids:
@@ -311,12 +318,12 @@ def _build_trap_graph(
 
     t0 = time.time()
     axes_6 = [
-        np.array([0.0, 1.0, 0.0]),
-        np.array([1.0, 0.0, 0.0]),
-        np.array([-1.0, 0.0, 0.0]),
-        np.array([0.0, 0.0, 1.0]),
-        np.array([0.0, 0.0, -1.0]),
-        np.array([0.0, -1.0, 0.0]),
+        geom.up_vec,
+        geom.h1,
+        -geom.h1,
+        geom.h2,
+        -geom.h2,
+        -geom.up_vec,
     ]
     pad = max(5.0, tolerance_mm * 2.5)
     b_mins = np.array([b[0] for b in boxes], dtype=np.float64)

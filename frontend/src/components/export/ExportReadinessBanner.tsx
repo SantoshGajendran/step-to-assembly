@@ -26,9 +26,9 @@ export const ExportReadinessBanner: React.FC<ExportReadinessBannerProps> = ({
 }) => (
   <>
     {readinessError && (
-      <div className="px-3 py-2 rounded border border-red-300 bg-red-50 text-[11px] text-red-900 flex items-center justify-between gap-2">
-        <span>{readinessError} Exports are disabled until readiness can be verified.</span>
-        <button type="button" onClick={onRetryReadiness} className="shrink-0 underline font-semibold">
+      <div className="px-3 py-2 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-soft)] text-[11px] text-[var(--color-danger)] flex items-center justify-between gap-2">
+        <span>{readinessError} Exports are paused until readiness is verified.</span>
+        <button type="button" onClick={onRetryReadiness} className="shrink-0 underline font-semibold cursor-pointer">
           Retry
         </button>
       </div>

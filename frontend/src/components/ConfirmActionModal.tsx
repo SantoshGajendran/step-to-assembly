@@ -1,6 +1,6 @@
 import React from 'react';
-import { Save, Copy, AlertTriangle, Trash2, RotateCcw, Download } from 'lucide-react';
-import { ModalShell } from './ui/ModalShell';
+import { AlertTriangle } from 'lucide-react';
+import { Button, ModalShell } from './ui';
 
 export interface ConfirmActionModalProps {
   isOpen: boolean;
@@ -37,11 +37,11 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
     <ModalShell
       title={title}
       icon={
-        danger ? (
-          <AlertTriangle size={18} className="shrink-0 text-red-600" />
-        ) : (
-          <AlertTriangle size={18} className="shrink-0 text-amber-600" />
-        )
+        <AlertTriangle
+          size={18}
+          className={`shrink-0 ${danger ? 'text-[var(--color-danger)]' : 'text-[var(--color-warning-text)]'}`}
+          aria-hidden="true"
+        />
       }
       onClose={onClose}
       closeLabel="Close"
@@ -49,39 +49,33 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
       bodyClassName="p-4 space-y-4 overflow-y-auto flex-1"
       footer={
         <div className="flex gap-2 w-full">
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex-1 px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold text-sm hover:bg-slate-50 transition-colors"
-          >
+          <Button variant="secondary" onClick={onClose} className="flex-1">
             Cancel
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            variant={danger ? 'danger' : 'primary'}
             onClick={() => {
               onConfirm();
               onClose();
             }}
-            className={`flex-1 px-3 py-2 rounded-lg font-semibold text-sm text-white transition-colors ${
-              danger
-                ? 'bg-red-600 hover:bg-red-700 border-red-600'
-                : 'bg-slate-800 hover:bg-slate-900 border-slate-800'
-            }`}
+            className="flex-1"
           >
             {confirmLabel}
-          </button>
+          </Button>
         </div>
       }
     >
-      <div className="text-sm text-slate-700">{scopeSummary}</div>
+      <div className="text-sm text-[var(--color-text-muted)]">{scopeSummary}</div>
 
       {consequences.length > 0 && (
-        <div className="bg-slate-50 rounded-lg p-3 space-y-2">
-          <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide">What will happen:</p>
+        <div className="bg-[var(--color-surface-subtle)] border border-[var(--color-border)] rounded-lg p-3 space-y-2">
+          <p className="text-[11px] font-semibold text-[var(--color-text-subtle)] uppercase tracking-wide">
+            What will happen
+          </p>
           <ul className="space-y-1">
             {consequences.map((consequence, idx) => (
-              <li key={idx} className="flex items-start gap-2 text-xs text-slate-700">
-                <span className="flex-shrink-0 mt-0.5 w-1.5 h-1.5 rounded-full bg-slate-400" />
+              <li key={idx} className="flex items-start gap-2 text-xs text-[var(--color-text-muted)]">
+                <span className="flex-shrink-0 mt-1.5 w-1.5 h-1.5 rounded-full bg-[var(--color-border-strong)]" />
                 {consequence}
               </li>
             ))}
@@ -90,17 +84,17 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
       )}
 
       {showSecondaryAction && secondaryAction && (
-        <button
-          type="button"
+        <Button
+          variant="secondary"
+          leftIcon={secondaryAction.icon}
           onClick={() => {
             secondaryAction.onClick();
             onClose();
           }}
-          className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold text-sm hover:bg-slate-50 transition-colors flex items-center justify-center gap-2"
+          className="w-full"
         >
-          {secondaryAction.icon}
           {secondaryAction.label}
-        </button>
+        </Button>
       )}
     </ModalShell>
   );

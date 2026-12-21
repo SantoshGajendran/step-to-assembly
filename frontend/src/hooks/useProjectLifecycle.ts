@@ -42,11 +42,17 @@ export function useProjectLifecycle() {
 
   const refreshRecentProjects = useCallback(() => {
     fetch('/api/projects')
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`Could not load projects (HTTP ${r.status}).`);
+        return r.json();
+      })
       .then((rows) => {
         if (Array.isArray(rows)) setRecentProjects(rows);
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('Failed to refresh projects:', err);
+        setImportError(err instanceof Error ? err.message : 'Could not load recent projects.');
+      });
   }, []);
 
   const setApiError = useCallback((fallbackMsg: string, payload?: unknown) => {

@@ -13,6 +13,7 @@ import {
   LINE_AXIS_OPTIONS,
   AUTO_GRANULARITY_OPTIONS,
 } from '../../constants/strategies';
+import { Button, Input, Select } from '../ui';
 
 export type AutoRecordGranularity = 'units' | 'leaves';
 
@@ -73,130 +74,148 @@ export const StrategyConfigBar: React.FC<{
   onGroupFastener,
   onWatchPlayback,
 }) => (
-  <div className="rounded-lg bg-white border border-slate-200 p-1.5 space-y-1.5">
-    <div className="flex items-center gap-1">
-      <button
-        type="button"
+  <div className="rounded-lg bg-[var(--color-surface)] border border-[var(--color-border)] p-2 space-y-2">
+    <div className="flex items-center gap-1.5">
+      <Button
+        variant="primary"
+        size="sm"
         data-testid="auto-record-btn"
+        loading={isAutoRunning}
+        leftIcon={!isAutoRunning ? <Sparkles size={12} aria-hidden="true" /> : undefined}
         onClick={() =>
           onAutoRecord(sequencedCount > 0 && remainingLeafCount > 0 ? 'remaining' : 'full', autoGranularity)
         }
-        disabled={isAutoRunning}
-        className="flex-1 py-1.5 px-2 rounded-md bg-[#0B2A4A] hover:bg-[#133b66] text-white text-[11px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+        className="flex-1"
       >
-        <Sparkles size={12} />
         {isAutoRunning
-          ? 'Solving…'
+          ? 'Solving...'
           : sequencedCount > 0 && remainingLeafCount > 0
-          ? 'Auto Remaining'
-          : 'Auto-Record'}
-      </button>
+          ? 'Fill remaining'
+          : 'Generate steps'}
+      </Button>
       {isAutoRunning && onStopUseBestAutoRecord ? (
-        <button
-          type="button"
+        <Button
+          variant="secondary"
+          size="sm"
           onClick={onStopUseBestAutoRecord}
-          className="px-2 py-1.5 rounded-md border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-semibold shrink-0"
-          title="Stop candidate search early and apply best evaluated strategy so far"
+          className="border-[var(--color-warning-border)] bg-[var(--color-warning-soft)] text-[var(--color-warning-text)]"
+          title="Stop early and use the best result so far"
         >
-          Stop &amp; Best
-        </button>
+          Stop &amp; keep best
+        </Button>
       ) : (
         recordedStepsCount > 0 && (
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
+            leftIcon={<Clapperboard size={12} aria-hidden="true" />}
             onClick={onWatchPlayback}
-            className="px-2 py-1.5 rounded-md border border-emerald-600/40 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-semibold flex items-center gap-1 shrink-0"
-            title="Watch animated assembly playback"
+            className="border-[var(--color-success-border)] bg-[var(--color-success-soft)] text-[var(--color-success-text)]"
+            title="Watch assembly animation"
           >
-            <Clapperboard size={12} />
             Play
-          </button>
+          </Button>
         )
       )}
       {onOpenBomRoles && (
-        <button
-          type="button"
+        <Button
+          variant="secondary"
+          size="sm"
           onClick={onOpenBomRoles}
-          className="px-2 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 shrink-0"
-          title="Edit part roles and BOM metadata"
+          title="Edit parts and roles"
         >
           Roles
-        </button>
+        </Button>
       )}
       <button
         type="button"
         onClick={onToggleAutoSetup}
         aria-expanded={showAutoSetup}
-        aria-label="Solver options"
-        title="Solver strategy & options"
-        className={`p-1.5 rounded-md border transition-colors shrink-0 ${
+        aria-label="Step generation options"
+        title="Step generation options"
+        className={`ui-btn ui-btn-sm px-2 ${
           showAutoSetup
-            ? 'border-[#3F7CCB] bg-blue-50 text-[#0B2A4A]'
-            : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-600'
+            ? 'bg-[var(--color-accent-soft)] border-[var(--color-accent)] text-[var(--color-brand)]'
+            : 'ui-btn-secondary'
         }`}
       >
-        <SlidersHorizontal size={13} />
+        <SlidersHorizontal size={13} aria-hidden="true" />
       </button>
     </div>
+
     <HardwareClusterCard clusters={fastenerSuggestions} onGroupFastener={onGroupFastener} />
+
     {showAutoSetup && (
-      <div className="px-1.5 pb-1.5 space-y-1.5 border-t border-slate-100 pt-1.5">
-        <div className="grid grid-cols-2 gap-1">
+      <div className="pt-2 border-t border-[var(--color-border)] space-y-2">
+        <div className="grid grid-cols-2 gap-2">
           {onChangeStrategy && (
-            <select
-              value={strategy}
-              onChange={(e) => onChangeStrategy(e.target.value as SequenceStrategyChoice)}
-              aria-label="Build strategy"
-              className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-[#0B2A4A]"
-            >
-              {SEQUENCE_STRATEGIES.map((s) => (
-                <option key={s.value} value={s.value}>{s.label}</option>
-              ))}
-            </select>
+            <label className="flex flex-col gap-1 min-w-0">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-subtle)]">
+                Order
+              </span>
+              <Select
+                selectSize="sm"
+                value={strategy}
+                onChange={(e) => onChangeStrategy(e.target.value as SequenceStrategyChoice)}
+                aria-label="Build order"
+                className="w-full"
+              >
+                {SEQUENCE_STRATEGIES.map((s) => (
+                  <option key={s.value} value={s.value}>{s.label}</option>
+                ))}
+              </Select>
+            </label>
           )}
           {onChangeCategoryProfile && (
-            <select
-              value={categoryProfile}
-              onChange={(e) => onChangeCategoryProfile(e.target.value as CategoryProfileChoice)}
-              disabled={strategy.startsWith('mounting_tree_')}
-              title={
-                strategy.startsWith('mounting_tree_')
-                  ? 'Profile is not used by Mounting Tree strategies'
-                  : 'Assembly domain profile'
-              }
-              aria-label="Model profile"
-              className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-700 disabled:opacity-50"
-            >
-              {CATEGORY_PROFILES.map((p) => (
-                <option key={p.value} value={p.value}>{p.label}</option>
-              ))}
-            </select>
+            <label className="flex flex-col gap-1 min-w-0">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-subtle)]">
+                Product type
+              </span>
+              <Select
+                selectSize="sm"
+                value={categoryProfile}
+                onChange={(e) => onChangeCategoryProfile(e.target.value as CategoryProfileChoice)}
+                disabled={strategy.startsWith('mounting_tree_')}
+                title={
+                  strategy.startsWith('mounting_tree_')
+                    ? 'Not used with Mounting Tree orders'
+                    : 'Product type'
+                }
+                aria-label="Product type"
+                className="w-full"
+              >
+                {CATEGORY_PROFILES.map((p) => (
+                  <option key={p.value} value={p.value}>{p.label}</option>
+                ))}
+              </Select>
+            </label>
           )}
         </div>
+
         {(strategy === 'line_sweep' || strategy === 'exposure_peel') && (
-          <div className="flex items-center gap-1.5 pt-0.5">
+          <div className="flex items-center gap-2">
             {strategy === 'line_sweep' && onChangeLineAxis && (
-              <label className="flex items-center gap-1 text-[11px] text-slate-700 font-semibold">
-                <span>Sweep:</span>
-                <select
+              <label className="flex items-center gap-1.5 text-[11px] text-[var(--color-text-muted)] font-medium">
+                <span>Direction</span>
+                <Select
+                  selectSize="sm"
                   value={lineAxis ?? ''}
                   onChange={(e) => {
                     const v = e.target.value;
                     onChangeLineAxis(v ? (v as '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z') : null);
                   }}
-                  aria-label="Line sweep axis"
-                  className="px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-[#0B2A4A]"
+                  aria-label="Sweep direction"
                 >
                   {LINE_AXIS_OPTIONS.map((o) => (
                     <option key={o.value ?? 'auto'} value={o.value ?? ''}>{o.label}</option>
                   ))}
-                </select>
+                </Select>
               </label>
             )}
             {strategy === 'exposure_peel' && onChangeExposureBandMargin && (
-              <label className="flex items-center gap-1 text-[11px] text-slate-700 font-semibold">
-                <span>Band:</span>
-                <input
+              <label className="flex items-center gap-1.5 text-[11px] text-[var(--color-text-muted)] font-medium">
+                <span>Layer margin</span>
+                <Input
                   type="number"
                   min={0}
                   max={1}
@@ -208,38 +227,51 @@ export const StrategyConfigBar: React.FC<{
                       onChangeExposureBandMargin(Math.max(0, Math.min(1, num)));
                     }
                   }}
-                  aria-label="Exposure band margin"
-                  className="w-14 px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-[#0B2A4A]"
+                  aria-label="Layer margin"
+                  containerClassName="w-16"
                 />
               </label>
             )}
           </div>
         )}
-        <div className="flex items-center justify-between gap-1">
-          <select
-            value={autoGranularity}
-            onChange={(e) => onChangeAutoGranularity(e.target.value as AutoRecordGranularity)}
-            aria-label="Auto-record granularity"
-            className="flex-1 min-w-0 px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-700"
-          >
-            {AUTO_GRANULARITY_OPTIONS.map((o) => (
-              <option key={o.value} value={o.value}>{o.label}</option>
-            ))}
-          </select>
-          {onChangeFastenerOrder && (
-            <select
-              value={fastenerOrder}
-              onChange={(e) => onChangeFastenerOrder(e.target.value as 'after_host' | 'batch_end')}
-              aria-label="Fastener order preference"
-              className="px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-700"
-              title="Fastener scheduling preference"
+
+        <div className="grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-1 min-w-0">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-subtle)]">
+              Grouping
+            </span>
+            <Select
+              selectSize="sm"
+              value={autoGranularity}
+              onChange={(e) => onChangeAutoGranularity(e.target.value as AutoRecordGranularity)}
+              aria-label="Part grouping"
+              className="w-full"
             >
-              {FASTENER_ORDER_OPTIONS.map((o) => (
+              {AUTO_GRANULARITY_OPTIONS.map((o) => (
                 <option key={o.value} value={o.value}>{o.label}</option>
               ))}
-            </select>
+            </Select>
+          </label>
+          {onChangeFastenerOrder && (
+            <label className="flex flex-col gap-1 min-w-0">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-subtle)]">
+                Fasteners
+              </span>
+              <Select
+                selectSize="sm"
+                value={fastenerOrder}
+                onChange={(e) => onChangeFastenerOrder(e.target.value as 'after_host' | 'batch_end')}
+                aria-label="Fastener order"
+                className="w-full"
+              >
+                {FASTENER_ORDER_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </Select>
+            </label>
           )}
         </div>
+
         {advancedMode && strategyScores.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-0.5">
             {strategyScores.map((sc) => {
@@ -261,12 +293,12 @@ export const StrategyConfigBar: React.FC<{
                     onChangeStrategy?.(sc.id);
                     onAutoRecord('full', autoGranularity, sc.id);
                   }}
-                  className={`px-1.5 py-0.5 rounded text-[11px] font-semibold border transition-colors ${
+                  className={`px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer transition-colors ${
                     isWinner
-                      ? 'bg-[#0B2A4A] text-white border-[#0B2A4A]'
-                      : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-blue-50 disabled:opacity-60'
+                      ? 'bg-[var(--color-brand)] text-white border-[var(--color-brand)]'
+                      : 'bg-[var(--color-surface-subtle)] text-[var(--color-text-muted)] border-[var(--color-border-strong)] hover:bg-[var(--color-accent-soft)] disabled:opacity-50'
                   }`}
-                  title={`${sc.label}: ${sc.warnings} root issue(s), ${sc.steps} steps${sc.termination_reason ? ` (${sc.termination_reason})` : ''}`}
+                  title={`${sc.label}: ${sc.warnings} issue(s), ${sc.steps} steps${sc.termination_reason ? ` (${sc.termination_reason})` : ''}`}
                 >
                   {sc.label}: {statusBadge}
                 </button>

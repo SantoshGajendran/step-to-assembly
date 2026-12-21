@@ -215,17 +215,6 @@ def _store_prefix_entry(
         except OSError as exc:
             logger.warning("Could not persist simulation prefix cache entry %s: %s", path.name, exc)
 
-_AXIS_DIR_MAP: dict[str, np.ndarray] = {
-    "+X": np.array([1.0, 0.0, 0.0], dtype=np.float64),
-    "-X": np.array([-1.0, 0.0, 0.0], dtype=np.float64),
-    "+Y": np.array([0.0, 1.0, 0.0], dtype=np.float64),
-    "-Y": np.array([0.0, -1.0, 0.0], dtype=np.float64),
-    "+Z": np.array([0.0, 0.0, 1.0], dtype=np.float64),
-    "-Z": np.array([0.0, 0.0, -1.0], dtype=np.float64),
-}
-
-_TWO_SEG_RE = re.compile(r"Shift\s+([+-][XYZ])\s+\(~?(\d+(?:\.\d+)?)mm\)\s+then\s+install\s+along\s+([+-][XYZ])", re.I)
-
 
 
 

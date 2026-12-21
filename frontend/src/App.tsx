@@ -1739,7 +1739,12 @@ export function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
-        body: JSON.stringify({ steps: activeSteps, settings: result.settings }),
+        body: JSON.stringify({
+          steps: activeSteps,
+          settings: result.settings,
+          variant_id: activeVariantId,
+          simulation_job_id: simJob?.job_id || null,
+        }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -2654,24 +2659,36 @@ export function App() {
   const confirmSuggestedBase = () => {
     if (!baseSuggestion?.unit_id) return;
     const unit = nodeById.get(baseSuggestion.unit_id);
-    if (unit) addNodesToRecorded([unit], 0);
+    updateSettings({
+      anchor_unit_id: baseSuggestion.unit_id,
+      anchor_instance_path: baseSuggestion.instance_path ?? unit?.instance_path ?? null,
+      anchor_part_no: baseSuggestion.part_no ?? unit?.part_no ?? null,
+    });
+    if (unit && recordedSteps.length === 0) addNodesToRecorded([unit], 0);
   };
 
   const downloadProjectExport = async (kind: 'bom' | 'pngs' | 'interactive-html' | 'bundle') => {
     if (!result || (dirty && !(await saveProject()))) return;
-    if (kind === 'interactive-html') {
+    if (kind === 'interactive-html' || kind === 'bundle') {
+      if (stageExportReadiness?.can_export === false) {
+        setApiError('Export is blocked. Resolve the issues in Export options first.');
+        setShowExportModal(true);
+        return;
+      }
+      const hasWarnings =
+        Boolean(stageExportReadiness) &&
+        (stageExportReadiness!.unsequenced_leaf_ids.length > 0 ||
+          stageExportReadiness!.collision_warning_steps.length > 0);
+      if (hasWarnings) {
+        setShowExportModal(true);
+        return;
+      }
       const variantParam = activeVariantId ? `&variant_id=${encodeURIComponent(activeVariantId)}` : '';
-      window.open(
-        `/api/export/${result.file_hash}/interactive-html?sequence_source=${sequenceSource}${variantParam}&output_dir=output&warnings_acknowledged=true&state_hash=${encodeURIComponent(result.state_hash ?? '')}`,
-        '_blank'
-      );
-      return;
-    }
-    if (kind === 'bundle') {
-      window.open(
-        `/api/export/${result.file_hash}/bundle?warnings_acknowledged=true&state_hash=${encodeURIComponent(result.state_hash ?? '')}`,
-        '_blank'
-      );
+      const targetUrl =
+        kind === 'interactive-html'
+          ? `/api/export/${result.file_hash}/interactive-html?sequence_source=${sequenceSource}${variantParam}&output_dir=output&warnings_acknowledged=false&state_hash=${encodeURIComponent(result.state_hash ?? '')}`
+          : `/api/export/${result.file_hash}/bundle?warnings_acknowledged=false&state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
+      window.open(targetUrl, '_blank');
       return;
     }
     const url =
@@ -2682,13 +2699,33 @@ export function App() {
               ? `&included_subassembly_ids=${encodeURIComponent(result.settings.included_subassembly_ids.join(','))}`
               : ''
           }&state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
-    const link = document.createElement('a');
-    link.href = url;
-    link.download =
-      kind === 'bom' ? `${result.assembly_name}_BOM.xlsx` : `${result.assembly_name}_Sheets_PNG.zip`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    try {
+      const res = await fetch(url);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        setApiError(
+          kind === 'bom'
+            ? `Could not export parts list (HTTP ${res.status}).`
+            : `Could not export page images (HTTP ${res.status}).`,
+          errPayload
+        );
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objUrl;
+      link.download =
+        kind === 'bom' ? `${result.assembly_name}_BOM.xlsx` : `${result.assembly_name}_Sheets_PNG.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+    } catch (err) {
+      setApiError(
+        err instanceof Error ? err.message : 'Download failed. Check that the server is running.'
+      );
+    }
   };
 
   const exportCurrent3dPng = async () => {
@@ -2972,7 +3009,7 @@ export function App() {
                 checks:
                   reviewIssueCount > 0 || simBadge?.status === 'failed'
                     ? 'attention'
-                    : simBadge?.status === 'passed' || validationNote
+                    : simBadge?.status === 'passed' || simBadge?.status === 'passed_with_unchecked'
                     ? 'complete'
                     : 'default',
                 export: stageExportReadiness
@@ -3277,6 +3314,10 @@ export function App() {
                           onRunSimulation={() => handleRunSimulation()}
                           onToggleSimPanel={() => setShowSimPanel((v) => !v)}
                           onAutoFixSequence={() => void handleAutoFixSequence()}
+                          onOpenStepsStage={() => {
+                            setBuildPlaybackMode(false);
+                            setActivePanelSection('steps');
+                          }}
                           onAcceptManual={handleAcceptManualInsertion}
                           onJumpToDiagnostic={jumpToWarningTarget}
                           onDismissWarnings={() => {
@@ -3918,7 +3959,7 @@ export function App() {
             onClick={() => void restoreTrashedProject(trashToast.fileHash)}
             className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-white font-semibold text-[11px]"
           >
-            Undo Delete
+            Undo
           </button>
           <button
             type="button"

@@ -15,7 +15,7 @@ import { saveUserPreferences } from '../utils/preferences';
 import { ExportReadinessBanner } from './export/ExportReadinessBanner';
 import { StaticSheetOptions } from './export/StaticSheetOptions';
 import { Estimate3D, ThreeDPdfOptions } from './export/ThreeDPdfOptions';
-import { ModalShell } from './ui/ModalShell';
+import { ModalShell, Select } from './ui';
 
 interface SheetPlanPreview {
   total_sheets: number;
@@ -190,10 +190,16 @@ export const ExportPdfModal: React.FC<{
 
   useEffect(() => {
     if (mode !== '3d') return;
-    fetch(`/api/export/${result.file_hash}/3d-estimate?quality=${quality3d}`)
-      .then((r) => r.json())
-      .then((d: Estimate3D) => setEstimate(d))
+    const ctrl = new AbortController();
+    fetch(`/api/export/${result.file_hash}/3d-estimate?quality=${quality3d}`, {
+      signal: ctrl.signal,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: Estimate3D | null) => {
+        if (d && mountedRef.current && !ctrl.signal.aborted) setEstimate(d);
+      })
       .catch(() => {});
+    return () => ctrl.abort();
   }, [mode, quality3d, result.file_hash]);
 
   useEffect(() => {
@@ -339,8 +345,20 @@ export const ExportPdfModal: React.FC<{
     }
   };
 
+  const validatePdfFilename = (name: string): string | null => {
+    const trimmed = name.trim();
+    if (!trimmed) return 'Enter a file name before exporting.';
+    if (/[\\/:*?"<>|]/.test(trimmed)) return 'File name cannot contain \\ / : * ? " < > |';
+    return null;
+  };
+
   const startStaticExport = async () => {
     setRangeError(null);
+    const fnameErr = validatePdfFilename(staticFilename);
+    if (fnameErr) {
+      setRangeError(fnameErr);
+      return;
+    }
     if (scope === 'range' && !/^\s*\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*\s*$/.test(pageRange)) {
       setRangeError("Enter valid page numbers or ranges (e.g. '1-5, 8').");
       return;
@@ -379,6 +397,11 @@ export const ExportPdfModal: React.FC<{
 
   const start3dExport = async () => {
     setRangeError(null);
+    const fnameErr = validatePdfFilename(filename3d);
+    if (fnameErr) {
+      setRangeError(fnameErr);
+      return;
+    }
     if (!(await ensureSavedBeforeExport())) return;
     const payload = {
       output_dir: outputDir,
@@ -430,11 +453,19 @@ export const ExportPdfModal: React.FC<{
 
   const openPath = async (revealFolder: boolean) => {
     if (!exportedPath) return;
-    await fetch('/api/open-path', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: exportedPath, reveal_folder: revealFolder }),
-    });
+    try {
+      const r = await fetch('/api/open-path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: exportedPath, reveal_folder: revealFolder }),
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        setRangeError(d.detail || 'Could not open the exported file location.');
+      }
+    } catch {
+      setRangeError('Could not reach the server to open the file.');
+    }
   };
 
   const exportCurrent3dPng = async () => {
@@ -504,9 +535,9 @@ export const ExportPdfModal: React.FC<{
 
         {/* Target Build Variant selector */}
         <div>
-          <div className="font-semibold text-slate-700 mb-1">Target Build Variant</div>
+          <div className="font-semibold text-[var(--color-text-muted)] mb-1">Build to export</div>
           {variantsList.length > 0 ? (
-            <select
+            <Select
               value={selectedVariantId}
               disabled={!!isRunning}
               onChange={(e) => {
@@ -522,15 +553,15 @@ export const ExportPdfModal: React.FC<{
                   }
                 }
               }}
-              aria-label="Target Build Variant"
-              className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white font-semibold text-[#0B2A4A] disabled:opacity-50"
+              aria-label="Build to export"
+              className="w-full font-semibold text-[var(--color-brand)]"
             >
               {variantsList.map((v) => (
                 <option key={v.variant_id} value={v.variant_id}>
-                  {v.name} ({v.steps.length} steps{v.is_baseline ? ' • Baseline' : ''})
+                  {v.name} ({v.steps.length} steps{v.is_baseline ? ' • Auto' : ''})
                 </option>
               ))}
-            </select>
+            </Select>
           ) : (
             <div className="grid grid-cols-2 gap-2">
               <button

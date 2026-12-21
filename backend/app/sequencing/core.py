@@ -20,6 +20,7 @@ from typing import Callable, Optional
 import numpy as np
 import trimesh
 
+from ..cad.fast_kernels import fast_ray_bundle_hits_mesh as _fk_ray_bundle_hits_mesh
 from ..cad.geometry_utils import (
     UP_AXIS_VECTORS as _UP_AXIS_VECTORS,
     bbox_corners as _bbox_corners,
@@ -62,7 +63,7 @@ CANDIDATE_DIRS = [np.array(d, dtype=np.float64) / np.linalg.norm(d) for d in _RA
 SEQUENCER_VERSION = 5
 
 
-MAX_REPAIR_ITERS = 8
+MAX_REPAIR_ITERS = 24
 
 
 MAX_ADDED_AMBER_FINDINGS = 0
@@ -132,16 +133,6 @@ _TIER_ROLE_LABELS = {
     TIER_INNER: "Internal Component",
     TIER_PANEL: "Outer Panel / Cover",
     TIER_DOOR: "Outer Door / Closure",
-}
-
-
-_UP_AXIS_VECTORS: dict[str, np.ndarray] = {
-    "+X": np.array([1.0, 0.0, 0.0], dtype=np.float64),
-    "-X": np.array([-1.0, 0.0, 0.0], dtype=np.float64),
-    "+Y": np.array([0.0, 1.0, 0.0], dtype=np.float64),
-    "-Y": np.array([0.0, -1.0, 0.0], dtype=np.float64),
-    "+Z": np.array([0.0, 0.0, 1.0], dtype=np.float64),
-    "-Z": np.array([0.0, 0.0, -1.0], dtype=np.float64),
 }
 
 
@@ -345,108 +336,10 @@ def _fast_ray_bundle_hits_mesh(
     max_dist: float,
 ) -> bool:
     """
-    Exact vectorized ray-bundle vs triangle-mesh intersection.
-    Pre-culls cached local triangle AABBs against the 3D swept ray-bundle AABB,
-    then transforms surviving triangles into orthonormal (u, v, d) ray space.
+    Exact ray-bundle vs triangle-mesh intersection.
+    Delegates to Numba JIT kernel (with safe first-call warm-compile NumPy fallback).
     """
-    if len(tris) == 0 or len(origins) == 0:
-        return False
-
-    p_start = origins + contact_eps * direction
-    p_end = origins + max_dist * direction
-    b_lo = np.minimum(p_start.min(axis=0), p_end.min(axis=0)) - 1e-4
-    b_hi = np.maximum(p_start.max(axis=0), p_end.max(axis=0)) + 1e-4
-
-    box_mask = (
-        (t_max[:, 0] >= b_lo[0])
-        & (t_min[:, 0] <= b_hi[0])
-        & (t_max[:, 1] >= b_lo[1])
-        & (t_min[:, 1] <= b_hi[1])
-        & (t_max[:, 2] >= b_lo[2])
-        & (t_min[:, 2] <= b_hi[2])
-    )
-    if not np.any(box_mask):
-        return False
-
-    sub_tris = tris[box_mask]
-    ref = np.array([1.0, 0.0, 0.0]) if abs(float(direction[0])) < 0.9 else np.array([0.0, 1.0, 0.0])
-    u_ax = np.cross(ref, direction)
-    u_ax = u_ax / max(1e-12, float(np.linalg.norm(u_ax)))
-    v_ax = np.cross(direction, u_ax)
-    basis = np.column_stack((u_ax, v_ax, direction))
-
-    ro = origins @ basis
-    ru, rv, rd = ro[:, 0], ro[:, 1], ro[:, 2]
-
-    tp = sub_tris @ basis
-    pu, pv, pd = tp[:, :, 0], tp[:, :, 1], tp[:, :, 2]
-
-    cand = (
-        (pu.max(axis=1) >= ru.min() - 1e-6)
-        & (pu.min(axis=1) <= ru.max() + 1e-6)
-        & (pv.max(axis=1) >= rv.min() - 1e-6)
-        & (pv.min(axis=1) <= rv.max() + 1e-6)
-        & (pd.max(axis=1) >= rd.min() + contact_eps - 1e-6)
-        & (pd.min(axis=1) <= rd.max() + max_dist + 1e-6)
-    )
-    if not np.any(cand):
-        return False
-
-    pu, pv, pd = pu[cand], pv[cand], pd[cand]
-    u0, u1, u2 = pu[:, 0], pu[:, 1], pu[:, 2]
-    v0, v1, v2 = pv[:, 0], pv[:, 1], pv[:, 2]
-
-    area = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
-    non_deg = np.abs(area) > 1e-9
-    if not np.any(non_deg):
-        return False
-    pd = pd[non_deg]
-    u0, u1, u2 = u0[non_deg], u1[non_deg], u2[non_deg]
-    v0, v1, v2 = v0[non_deg], v1[non_deg], v2[non_deg]
-    area = area[non_deg]
-
-    t_u_lo = np.minimum(np.minimum(u0, u1), u2) - 1e-5
-    t_u_hi = np.maximum(np.maximum(u0, u1), u2) + 1e-5
-    t_v_lo = np.minimum(np.minimum(v0, v1), v2) - 1e-5
-    t_v_hi = np.maximum(np.maximum(v0, v1), v2) + 1e-5
-    t_d_lo = pd.min(axis=1) - 1e-5
-    t_d_hi = pd.max(axis=1) + 1e-5
-
-    uv_hit = (
-        (t_u_lo[:, None] <= ru[None, :])
-        & (t_u_hi[:, None] >= ru[None, :])
-        & (t_v_lo[:, None] <= rv[None, :])
-        & (t_v_hi[:, None] >= rv[None, :])
-        & (t_d_hi[:, None] >= rd[None, :] + contact_eps)
-        & (t_d_lo[:, None] <= rd[None, :] + max_dist)
-    )
-    ki, ri = np.where(uv_hit)
-    if len(ki) == 0:
-        return False
-
-    ou = ru[ri]
-    ov = rv[ri]
-    od = rd[ri]
-    u0k, u1k, u2k = u0[ki], u1[ki], u2[ki]
-    v0k, v1k, v2k = v0[ki], v1[ki], v2[ki]
-    ak = area[ki]
-    sign = np.sign(ak)
-    tol = -1e-6 * np.abs(ak)
-
-    w0 = (u2k - u1k) * (ov - v1k) - (v2k - v1k) * (ou - u1k)
-    w1 = (u0k - u2k) * (ov - v2k) - (v0k - v2k) * (ou - u2k)
-    w2 = (u1k - u0k) * (ov - v0k) - (v1k - v0k) * (ou - u0k)
-
-    inside = (w0 * sign >= tol) & (w1 * sign >= tol) & (w2 * sign >= tol)
-    if not np.any(inside):
-        return False
-
-    iki = ki[inside]
-    d_hit = (
-        w0[inside] * pd[iki, 0] + w1[inside] * pd[iki, 1] + w2[inside] * pd[iki, 2]
-    ) / ak[inside]
-    t = d_hit - od[inside]
-    return bool(np.any((t >= contact_eps) & (t <= max_dist)))
+    return _fk_ray_bundle_hits_mesh(tris, t_min, t_max, origins, direction, contact_eps, max_dist)
 
 
 def _narrow_phase_hits_leaf(
@@ -1305,13 +1198,33 @@ def _find_blocking_obstacles_for_dir(
     env_lo = np.minimum(p_lo, p_lo + max_dist * d) - env_pad
     env_hi = np.maximum(p_hi, p_hi + max_dist * d) + env_pad
 
+    # Vectorized (M, 6) NumPy AABB mask across active obstacles (thread-safe, sorted for determinism)
+    cand_indices = sorted(j for j in active_indices if j != idx)
+    if not cand_indices:
+        return []
+    if unit_boxes is not None and len(cand_indices) > 1:
+        b_arr = np.empty((len(cand_indices), 6), dtype=np.float64)
+        for k, j in enumerate(cand_indices):
+            ub_min, ub_max = unit_boxes[j]
+            b_arr[k, 0], b_arr[k, 1], b_arr[k, 2] = ub_min[0], ub_min[1], ub_min[2]
+            b_arr[k, 3], b_arr[k, 4], b_arr[k, 5] = ub_max[0], ub_max[1], ub_max[2]
+        hit_mask = (
+            (b_arr[:, 3] >= env_lo[0])
+            & (b_arr[:, 0] <= env_hi[0])
+            & (b_arr[:, 4] >= env_lo[1])
+            & (b_arr[:, 1] <= env_hi[1])
+            & (b_arr[:, 5] >= env_lo[2])
+            & (b_arr[:, 2] <= env_hi[2])
+        )
+        cand_indices = [cand_indices[int(k)] for k in np.flatnonzero(hit_mask)]
+        if not cand_indices:
+            return []
+
     blockers: list[int] = []
-    for j in sorted(active_indices):
-        if j == idx:
-            continue
+    for j in cand_indices:
         if unit_boxes is not None:
             ub_min, ub_max = unit_boxes[j]
-            if (
+            if len(cand_indices) == 1 and (
                 ub_max[0] < env_lo[0]
                 or ub_min[0] > env_hi[0]
                 or ub_max[1] < env_lo[1]

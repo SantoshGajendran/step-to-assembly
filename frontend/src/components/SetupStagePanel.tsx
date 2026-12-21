@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, GitCompare } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, GitCompare } from 'lucide-react';
 import type {
   AssemblyNode,
   ImportResult,
@@ -8,9 +8,12 @@ import type {
   SubassemblySpec,
   UpAxisChoice,
 } from '../types';
+import { pluralize } from '../utils/format';
 import type { BaseSuggestion } from './recording/BaseAxisBanner';
 import { BaseAxisBanner } from './recording/BaseAxisBanner';
 import { SubassemblyPanel } from './SubassemblyPanel';
+import { Badge, Button, Input } from './ui';
+import type { BadgeTone } from './ui';
 
 export type SetupPanelTab = 'orientation' | 'qa' | 'subassemblies' | 'parts' | 'joints' | 'revision' | null;
 
@@ -18,7 +21,7 @@ interface ChecklistRowProps {
   title: string;
   summary: string;
   statusLabel: string;
-  statusTone?: 'default' | 'complete' | 'attention';
+  statusTone?: BadgeTone;
   isOpen: boolean;
   onToggle: () => void;
   children: React.ReactNode;
@@ -28,7 +31,7 @@ const SetupChecklistSection: React.FC<ChecklistRowProps> = ({
   title,
   summary,
   statusLabel,
-  statusTone = 'default',
+  statusTone = 'neutral',
   isOpen,
   onToggle,
   children,
@@ -40,20 +43,24 @@ const SetupChecklistSection: React.FC<ChecklistRowProps> = ({
       aria-expanded={isOpen}
       onClick={onToggle}
     >
-      <span className="text-slate-400 shrink-0 mt-0.5">
-        {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      <span className="text-[var(--color-text-subtle)] shrink-0 mt-0.5">
+        {isOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
       </span>
       <span className="min-w-0 flex-1 text-left">
-        <span className="block text-[12px] font-bold text-[#0B2A4A] truncate">{title}</span>
-        <span className="block text-[11px] text-slate-500 truncate mt-0.5">{summary}</span>
+        <span className="block text-[12px] font-bold text-[var(--color-brand)] truncate">{title}</span>
+        <span className="block text-[11px] text-[var(--color-text-subtle)] truncate mt-0.5">{summary}</span>
       </span>
-      <span className={`stage-status-chip shrink-0 ${statusTone === 'default' ? '' : statusTone}`}>
+      <Badge tone={statusTone} className="shrink-0">
         {statusLabel}
-      </span>
+      </Badge>
     </button>
     {isOpen && <div className="setup-checklist-body">{children}</div>}
   </section>
 );
+
+function formatJointKind(kind: string): string {
+  return kind.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+}
 
 export interface SetupStagePanelProps {
   result: ImportResult;
@@ -133,22 +140,49 @@ export const SetupStagePanel: React.FC<SetupStagePanelProps> = ({
     if (leaf) onFocusLeaf(leaf.id);
   };
 
+  const commitUnnamedRename = () => {
+    if (!unnamedRenameId) return;
+    const trimmed = unnamedRenameText.trim();
+    if (!trimmed) return;
+    onUpdateSettings({
+      part_no_overrides: {
+        ...(result.settings.part_no_overrides ?? {}),
+        [unnamedRenameId]: trimmed,
+      },
+    });
+    setUnnamedRenameId(null);
+    setUnnamedRenameText('');
+    onSetSaveMsg(`Renamed part to ${trimmed}`);
+  };
+
   const roleOverridesCount = Object.keys(result.settings.role_overrides ?? {}).length;
   const confirmedJointsCount = setupJoints.filter((joint) => joint.confirmed).length;
   const toggleSection = (section: Exclude<SetupPanelTab, null>) =>
     onChangeTab(setupPanelTab === section ? null : section);
 
+  const jointStatusLabel =
+    setupJoints.length === 0 ? 'None' : unconfirmedJointsCount > 0 ? 'Needs review' : 'Confirmed';
+  const jointStatusTone: BadgeTone =
+    setupJoints.length === 0 ? 'neutral' : unconfirmedJointsCount > 0 ? 'warning' : 'success';
+
+  const zeroVolParts = result.checks.zero_volume_parts;
+  const noContactParts = result.checks.no_contact_parts;
+  const geomWarnings = result.checks.geometry_warnings ?? [];
+  const transformWarnings = result.checks.transform_warnings ?? [];
+
   return (
     <div className="stage-panel-content flex-1 overflow-auto space-y-2">
-      <p className="text-[11px] leading-relaxed text-slate-500 px-0.5">
-        Check CAD orientation, model warnings, subassemblies, part roles, and joints in order.
-      </p>
-
       <SetupChecklistSection
-        title="Orientation & Base"
-        summary={`Base: ${result.settings.anchor_part_no || baseSuggestion?.part_no || 'Needs confirmation'} · Up: ${result.settings.up_axis}`}
-        statusLabel={result.settings.anchor_unit_id ? 'Confirmed' : baseSuggestion ? 'Suggested' : 'Needs setup'}
-        statusTone={result.settings.anchor_unit_id ? 'complete' : 'attention'}
+        title="Orientation & base"
+        summary={
+          result.settings.anchor_unit_id
+            ? `Base: ${result.settings.anchor_part_no} · Up: ${result.settings.up_axis}`
+            : `Up: ${result.settings.up_axis}`
+        }
+        statusLabel={
+          result.settings.anchor_unit_id ? 'Confirmed' : baseSuggestion ? 'Suggested' : 'Needs setup'
+        }
+        statusTone={result.settings.anchor_unit_id ? 'success' : 'warning'}
         isOpen={setupPanelTab === 'orientation'}
         onToggle={() => toggleSection('orientation')}
       >
@@ -161,42 +195,39 @@ export const SetupStagePanel: React.FC<SetupStagePanelProps> = ({
             onConfirmBaseAndAxis={onConfirmBaseAndAxis}
             onConfirmBase={onConfirmSuggestedBase}
           />
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => onOpenSettings('assembly')}
-            className="stage-secondary-action"
           >
-            Edit orientation settings
-          </button>
+            More orientation options
+          </Button>
         </div>
       </SetupChecklistSection>
 
       <SetupChecklistSection
-        title="Model QA Checks"
+        title="Model checks"
         summary={
-          (qaWarningCount > 0 ? `${qaWarningCount} item(s) need attention` : 'No active model QA warnings') +
-          (suppressedLeafIds.length > 0 ? ` · ${suppressedLeafIds.length} suppressed` : '')
+          (qaWarningCount > 0 ? `${pluralize(qaWarningCount, 'warning')} open` : 'No warnings found') +
+          (suppressedLeafIds.length > 0 ? ` · ${suppressedLeafIds.length} hidden` : '')
         }
         statusLabel={qaWarningCount > 0 ? `${qaWarningCount} open` : 'Clean'}
-        statusTone={qaWarningCount > 0 ? 'attention' : 'complete'}
+        statusTone={qaWarningCount > 0 ? 'warning' : 'success'}
         isOpen={setupPanelTab === 'qa'}
         onToggle={() => toggleSection('qa')}
       >
         <div className="space-y-2 text-xs">
-          <p className="text-[11px] leading-relaxed text-slate-600">
-            Inspect duplicates, unnamed parts, zero-volume geometry, and isolated parts before building steps.
-          </p>
           {suppressedLeafIds.length > 0 && (
-            <div className="flex items-center justify-between bg-amber-50 rounded-lg px-2.5 py-2 border border-amber-300 text-[11px]">
-              <span className="font-semibold text-amber-900">
-                {suppressedLeafIds.length} duplicate leaf(s) suppressed
+            <div className="flex items-center justify-between bg-[var(--color-warning-soft)] rounded-lg px-2.5 py-2 border border-[var(--color-warning-border)] text-[11px]">
+              <span className="font-semibold text-[var(--color-warning-text)]">
+                {pluralize(suppressedLeafIds.length, 'duplicate part')} hidden
               </span>
               <button
                 type="button"
                 onClick={() => onUpdateSettings({ suppressed_leaf_ids: [] })}
-                className="font-semibold text-[#3F7CCB] hover:underline"
+                className="font-semibold text-[var(--color-accent-hover)] hover:underline cursor-pointer"
               >
-                Restore All
+                Restore all
               </button>
             </div>
           )}
@@ -204,204 +235,213 @@ export const SetupStagePanel: React.FC<SetupStagePanelProps> = ({
           {result.checks.duplicates
             .filter((d) => !ignoredQaKeys.includes(`dup:${d.part_no}`))
             .map((d, i) => (
-              <div key={`dup-${i}`} className="bg-slate-50 rounded-lg p-2 border border-amber-200 space-y-1.5 text-[11px]">
-                <div
-                  className="cursor-pointer hover:underline font-medium text-[#0B2A4A]"
+              <div
+                key={`dup-${i}`}
+                className="bg-[var(--color-surface-subtle)] rounded-lg p-2.5 border border-[var(--color-warning-border)] space-y-1.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  className="text-left hover:underline font-medium text-[var(--color-brand)] cursor-pointer"
                   onClick={() => {
                     const targetId = d.duplicate_pairs[0]?.[0] ?? null;
                     if (targetId) onFocusLeaf(targetId);
                   }}
-                  title="Click to zoom to duplicate instance in 3D"
+                  title="Zoom to duplicate part in 3D"
                 >
-                  • {d.message}
-                </div>
+                  {d.message}
+                </button>
                 <div className="flex items-center gap-1.5">
                   {d.duplicate_pairs.length > 0 && (
-                    <button
-                      type="button"
+                    <Button
+                      variant="primary"
+                      size="sm"
                       onClick={() => {
                         const dupLeaves = d.duplicate_pairs.map((pair) => pair[1]);
                         onUpdateSettings({
                           suppressed_leaf_ids: Array.from(new Set([...suppressedLeafIds, ...dupLeaves])),
                         });
                       }}
-                      className="px-2 py-0.5 rounded bg-[#0B2A4A] text-white font-semibold"
                     >
-                      Suppress Dup
-                    </button>
+                      Hide duplicate
+                    </Button>
                   )}
-                  <button
-                    type="button"
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     onClick={() =>
                       onUpdateSettings({ ignored_qa_keys: [...ignoredQaKeys, `dup:${d.part_no}`] })
                     }
-                    className="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-600"
                   >
                     Ignore
-                  </button>
+                  </Button>
                 </div>
               </div>
             ))}
 
           {result.checks.unnamed_parts.length > 0 && !ignoredQaKeys.includes('unnamed') && (
-            <div className="bg-slate-50 rounded-lg p-2 border border-amber-200 space-y-1.5 text-[11px]">
+            <div className="bg-[var(--color-surface-subtle)] rounded-lg p-2.5 border border-[var(--color-warning-border)] space-y-1.5 text-[11px]">
               <div className="flex items-center justify-between gap-2">
                 <button
                   type="button"
-                  className="text-left hover:underline font-medium text-[#0B2A4A]"
+                  className="text-left hover:underline font-medium text-[var(--color-brand)] cursor-pointer"
                   onClick={() => onFocusLeaf(result.checks.unnamed_parts[0])}
                 >
-                  • Unnamed parts ({result.checks.unnamed_parts.length})
+                  Unnamed parts ({result.checks.unnamed_parts.length})
                 </button>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
+                  <Button
+                    variant="primary"
+                    size="sm"
                     onClick={() => {
                       const targetId = result.checks.unnamed_parts[0];
                       onFocusLeaf(targetId);
                       setUnnamedRenameId(targetId);
                       setUnnamedRenameText(result.settings.part_no_overrides?.[targetId] ?? '');
                     }}
-                    className="px-2 py-0.5 rounded bg-[#0B2A4A] text-white font-semibold"
                   >
                     Rename
-                  </button>
-                  <button
-                    type="button"
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     onClick={() => onUpdateSettings({ ignored_qa_keys: [...ignoredQaKeys, 'unnamed'] })}
-                    className="text-slate-500 hover:underline"
                   >
                     Ignore
-                  </button>
+                  </Button>
                 </div>
               </div>
               {unnamedRenameId && result.checks.unnamed_parts.includes(unnamedRenameId) && (
                 <div className="flex items-center gap-1.5 pt-1">
-                  <input
-                    type="text"
+                  <Input
                     value={unnamedRenameText}
                     onChange={(e) => setUnnamedRenameText(e.target.value)}
-                    placeholder="Enter part number override…"
-                    className="flex-1 px-2 py-1 border border-slate-300 rounded bg-white text-[11px]"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitUnnamedRename();
+                      if (e.key === 'Escape') {
+                        setUnnamedRenameId(null);
+                        setUnnamedRenameText('');
+                      }
+                    }}
+                    aria-label="New part name"
+                    placeholder="Enter part name..."
+                    containerClassName="flex-1"
                   />
-                  <button
-                    type="button"
+                  <Button variant="primary" size="sm" onClick={commitUnnamedRename}>
+                    Save
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     onClick={() => {
-                      const trimmed = unnamedRenameText.trim();
-                      if (!trimmed) return;
-                      onUpdateSettings({
-                        part_no_overrides: {
-                          ...(result.settings.part_no_overrides ?? {}),
-                          [unnamedRenameId]: trimmed,
-                        },
-                      });
                       setUnnamedRenameId(null);
                       setUnnamedRenameText('');
-                      onSetSaveMsg(`Renamed part to ${trimmed}`);
                     }}
-                    className="px-2 py-1 rounded bg-[#3F7CCB] text-white font-semibold"
                   >
-                    Save
-                  </button>
+                    Cancel
+                  </Button>
                 </div>
               )}
             </div>
           )}
 
-          {result.checks.zero_volume_parts.length > 0 && !ignoredQaKeys.includes('zero_vol') && (
-            <div className="flex items-center justify-between gap-2 bg-slate-50 rounded-lg p-2 border border-amber-200 text-[11px]">
+          {zeroVolParts.length > 0 && !ignoredQaKeys.includes('zero_vol') && (
+            <div className="flex items-start justify-between gap-2 bg-[var(--color-surface-subtle)] rounded-lg p-2.5 border border-[var(--color-warning-border)] text-[11px]">
               <button
                 type="button"
-                onClick={() => focusNamedIssue(result.checks.zero_volume_parts[0])}
-                className="text-left hover:underline text-[#0B2A4A]"
-                title="Click to focus zero-volume part in 3D"
+                onClick={() => focusNamedIssue(zeroVolParts[0])}
+                className="text-left hover:underline text-[var(--color-brand)] cursor-pointer"
+                title="Focus part in 3D"
               >
-                • Zero-volume: {result.checks.zero_volume_parts.slice(0, 6).join(', ')}
+                Empty shape ({zeroVolParts.length}): {zeroVolParts.slice(0, 5).join(', ')}
+                {zeroVolParts.length > 5 && ` (+${zeroVolParts.length - 5} more)`}
               </button>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => onUpdateSettings({ ignored_qa_keys: [...ignoredQaKeys, 'zero_vol'] })}
-                className="text-slate-500 hover:underline shrink-0"
               >
                 Ignore
-              </button>
+              </Button>
             </div>
           )}
 
-          {result.checks.no_contact_parts.length > 0 && !ignoredQaKeys.includes('no_contact') && (
-            <div className="flex items-center justify-between gap-2 bg-slate-50 rounded-lg p-2 border border-amber-200 text-[11px]">
+          {noContactParts.length > 0 && !ignoredQaKeys.includes('no_contact') && (
+            <div className="flex items-start justify-between gap-2 bg-[var(--color-surface-subtle)] rounded-lg p-2.5 border border-[var(--color-warning-border)] text-[11px]">
               <button
                 type="button"
-                onClick={() => focusNamedIssue(result.checks.no_contact_parts[0])}
-                className="text-left hover:underline text-[#0B2A4A]"
-                title="Click to focus isolated part in 3D"
+                onClick={() => focusNamedIssue(noContactParts[0])}
+                className="text-left hover:underline text-[var(--color-brand)] cursor-pointer"
+                title="Focus part in 3D"
               >
-                • Isolated (no contact): {result.checks.no_contact_parts.slice(0, 6).join(', ')}
+                Not touching ({noContactParts.length}): {noContactParts.slice(0, 5).join(', ')}
+                {noContactParts.length > 5 && ` (+${noContactParts.length - 5} more)`}
               </button>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => onUpdateSettings({ ignored_qa_keys: [...ignoredQaKeys, 'no_contact'] })}
-                className="text-slate-500 hover:underline shrink-0"
               >
                 Ignore
-              </button>
+              </Button>
             </div>
           )}
 
-          {(result.checks.geometry_warnings ?? []).length > 0 && !ignoredQaKeys.includes('geometry_warnings') && (
-            <div className="flex items-center justify-between gap-2 bg-slate-50 rounded-lg p-2 border border-amber-200 text-[11px]">
+          {geomWarnings.length > 0 && !ignoredQaKeys.includes('geometry_warnings') && (
+            <div className="flex items-start justify-between gap-2 bg-[var(--color-surface-subtle)] rounded-lg p-2.5 border border-[var(--color-warning-border)] text-[11px]">
               <button
                 type="button"
                 onClick={() => {
-                  const gw = result.checks.geometry_warnings![0];
+                  const gw = geomWarnings[0];
                   if (gw.node_id) onFocusLeaf(gw.node_id);
                   else focusNamedIssue(gw.part_no);
                 }}
-                className="text-left hover:underline text-[#0B2A4A]"
-                title="Click to focus part with geometry warning in 3D"
+                className="text-left hover:underline text-[var(--color-brand)] cursor-pointer"
+                title="Focus part with shape warning in 3D"
               >
-                • Geometry ({result.checks.geometry_warnings!.length}):{' '}
-                {result.checks.geometry_warnings!.slice(0, 3).map((g) => g.message).join('; ')}
+                Shape warnings ({geomWarnings.length}):{' '}
+                {geomWarnings.slice(0, 3).map((g) => g.message).join('; ')}
+                {geomWarnings.length > 3 && ` (+${geomWarnings.length - 3} more)`}
               </button>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => onUpdateSettings({ ignored_qa_keys: [...ignoredQaKeys, 'geometry_warnings'] })}
-                className="text-slate-500 hover:underline shrink-0"
               >
                 Ignore
-              </button>
+              </Button>
             </div>
           )}
 
-          {(result.checks.transform_warnings ?? []).length > 0 && !ignoredQaKeys.includes('transform_warnings') && (
-            <div className="flex items-center justify-between gap-2 bg-slate-50 rounded-lg p-2 border border-amber-200 text-[11px]">
-              <span className="text-left text-[#0B2A4A]">
-                • Transform ({result.checks.transform_warnings!.length}):{' '}
-                {result.checks.transform_warnings!.slice(0, 3).join('; ')}
+          {transformWarnings.length > 0 && !ignoredQaKeys.includes('transform_warnings') && (
+            <div className="flex items-start justify-between gap-2 bg-[var(--color-surface-subtle)] rounded-lg p-2.5 border border-[var(--color-warning-border)] text-[11px]">
+              <span className="text-left text-[var(--color-brand)]">
+                Placement warnings ({transformWarnings.length}):{' '}
+                {transformWarnings.slice(0, 3).join('; ')}
+                {transformWarnings.length > 3 && ` (+${transformWarnings.length - 3} more)`}
               </span>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => onUpdateSettings({ ignored_qa_keys: [...ignoredQaKeys, 'transform_warnings'] })}
-                className="text-slate-500 hover:underline shrink-0"
               >
                 Ignore
-              </button>
+              </Button>
             </div>
           )}
 
           {qaWarningCount === 0 && (
             <div className="stage-empty-state">
-              <CheckCircle2 size={18} className="text-emerald-600 mx-auto mb-1" />
-              All model quality checks pass.
+              <CheckCircle2 size={18} className="text-emerald-600 mx-auto mb-1" aria-hidden="true" />
+              All model checks passed.
             </div>
           )}
           {ignoredQaKeys.length > 0 && (
             <button
               type="button"
               onClick={() => onUpdateSettings({ ignored_qa_keys: [] })}
-              className="text-[11px] font-semibold text-[#3F7CCB] hover:underline"
+              className="text-[11px] font-semibold text-[var(--color-accent-hover)] hover:underline cursor-pointer"
             >
-              Restore {ignoredQaKeys.length} ignored check(s)
+              Restore {pluralize(ignoredQaKeys.length, 'ignored check')}
             </button>
           )}
         </div>
@@ -411,11 +451,11 @@ export const SetupStagePanel: React.FC<SetupStagePanelProps> = ({
         title="Subassemblies"
         summary={
           result.subassemblies.length > 0
-            ? `${result.subassemblies.length} detected subassembly group(s)`
-            : 'No subassemblies detected'
+            ? pluralize(result.subassemblies.length, 'group')
+            : 'None detected'
         }
         statusLabel={`${result.subassemblies.length}`}
-        statusTone="default"
+        statusTone="neutral"
         isOpen={setupPanelTab === 'subassemblies'}
         onToggle={() => toggleSection('subassemblies')}
       >
@@ -436,35 +476,39 @@ export const SetupStagePanel: React.FC<SetupStagePanelProps> = ({
       </SetupChecklistSection>
 
       <SetupChecklistSection
-        title="Parts, Roles & BOM"
-        summary={`${roleOverridesCount} role overrides · ${result.top_level_bom.length} BOM items`}
-        statusLabel={roleOverridesCount > 0 ? 'Reviewed' : 'Automatic'}
-        statusTone="default"
+        title="Parts & roles"
+        summary={`${pluralize(roleOverridesCount, 'edited role')} · ${pluralize(result.top_level_bom.length, 'item')}`}
+        statusLabel={roleOverridesCount > 0 ? 'Edited' : 'Auto'}
+        statusTone={roleOverridesCount > 0 ? 'info' : 'neutral'}
         isOpen={setupPanelTab === 'parts'}
         onToggle={() => toggleSection('parts')}
       >
         <div className="space-y-2.5">
-          <button type="button" onClick={onOpenBomMetaModal} className="stage-primary-action">
-            Review parts &amp; roles
-          </button>
-          <p className="text-[11px] leading-relaxed text-slate-500">
-            Role changes and part metadata save with this project and flow into sequencing and BOM export.
+          <Button variant="primary" size="sm" onClick={onOpenBomMetaModal}>
+            Edit parts &amp; roles
+          </Button>
+          <p className="text-[11px] leading-relaxed text-[var(--color-text-subtle)]">
+            Part roles and details save with this project and appear in your exported instructions.
           </p>
           <button
             type="button"
             onClick={() => onOpenSettings('document')}
-            className="text-xs font-semibold text-[#2563a6] hover:underline"
+            className="text-xs font-semibold text-[var(--color-accent-hover)] hover:underline cursor-pointer"
           >
-            More project settings
+            Project settings
           </button>
         </div>
       </SetupChecklistSection>
 
       <SetupChecklistSection
-        title="Joints & Relationships"
-        summary={`${confirmedJointsCount} of ${setupJoints.length} confirmed`}
-        statusLabel={unconfirmedJointsCount > 0 ? 'Needs review' : 'Ready'}
-        statusTone={unconfirmedJointsCount > 0 ? 'attention' : 'complete'}
+        title="Joints & connections"
+        summary={
+          setupJoints.length === 0
+            ? 'None detected'
+            : `${confirmedJointsCount} of ${setupJoints.length} confirmed`
+        }
+        statusLabel={jointStatusLabel}
+        statusTone={jointStatusTone}
         isOpen={setupPanelTab === 'joints'}
         onToggle={() => toggleSection('joints')}
       >
@@ -478,53 +522,56 @@ export const SetupStagePanel: React.FC<SetupStagePanelProps> = ({
                       {joint.part_no} → {joint.host_part_no}
                     </strong>
                     <span>
-                      {joint.kind} · {joint.count} item{joint.count === 1 ? '' : 's'}
+                      {formatJointKind(joint.kind)} · {pluralize(joint.count, 'item')}
                     </span>
                   </div>
                   {joint.confirmed ? (
-                    <span className="stage-status-chip complete">Confirmed</span>
+                    <Badge tone="success">Confirmed</Badge>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => onConfirmJointGroup(joint.group_key, true)}
-                      className="stage-secondary-action"
-                    >
-                      Confirm
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Badge tone="warning">Suggested</Badge>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => onConfirmJointGroup(joint.group_key, true)}
+                      >
+                        Confirm
+                      </Button>
+                    </div>
                   )}
                 </div>
               ))}
             </div>
           ) : (
-            <div className="stage-empty-state">No joint relationships have been detected for this assembly.</div>
+            <div className="stage-empty-state">No connections detected for this model.</div>
           )}
-          <button type="button" onClick={onOpenReviewStage} className="stage-secondary-action">
-            Open review checks
-          </button>
+          <Button variant="secondary" size="sm" onClick={onOpenReviewStage}>
+            Open verify checks
+          </Button>
         </div>
       </SetupChecklistSection>
 
       {otherProjectsCount > 0 && (
         <SetupChecklistSection
-          title="Revision Carry-Over"
-          summary={`${otherProjectsCount} other project(s) available to compare`}
+          title="Compare versions"
+          summary={`${pluralize(otherProjectsCount, 'other project')} available`}
           statusLabel="Available"
-          statusTone="default"
+          statusTone="neutral"
           isOpen={setupPanelTab === 'revision'}
           onToggle={() => toggleSection('revision')}
         >
           <div className="space-y-2.5">
-            <p className="text-[11px] leading-relaxed text-slate-600">
-              Compare this assembly with a previous revision and carry over sequence steps and BOM item numbers.
+            <p className="text-[11px] leading-relaxed text-[var(--color-text-muted)]">
+              Copy steps and part numbers from an older version of this project.
             </p>
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="sm"
+              leftIcon={<GitCompare size={14} aria-hidden="true" />}
               onClick={onOpenRevDiffModal}
-              className="stage-primary-action gap-1.5"
             >
-              <GitCompare size={14} />
-              Compare &amp; carry over
-            </button>
+              Compare versions
+            </Button>
           </div>
         </SetupChecklistSection>
       )}

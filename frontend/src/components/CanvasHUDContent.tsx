@@ -139,9 +139,9 @@ export function HudTopLeft({
               <button
                 type="button"
                 onClick={pick3dControls.onUnhideAll}
-                className="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-[10px] font-semibold"
+                className="px-1.5 py-0.5 rounded border border-[var(--color-border-strong)] bg-[var(--color-surface)] text-[10px] font-semibold cursor-pointer"
               >
-                Show All
+                Show all (U)
               </button>
             </div>
             {pick3dControls.selectionLevel === 'identical' && (
@@ -184,12 +184,12 @@ export function HudTopLeft({
 
       {!recordMode && !buildPlaybackMode && activeSub && (
         <HUDSlot elevated={false}>
-          <div className="bg-white/95 border border-[#0B2A4A] rounded-lg px-3 py-2 shadow-sm text-xs max-w-sm">
-            <div className="font-bold text-[#0B2A4A]">
-              Sub-assembly {activeSub.part_no} (Build {activeSub.qty_per_top_level})
+          <div className="bg-white/95 border border-[var(--color-brand)] rounded-lg px-3 py-2 shadow-sm text-xs max-w-sm">
+            <div className="font-bold text-[var(--color-brand)]">
+              Subassembly {activeSub.part_no} (Qty {activeSub.qty_per_top_level})
             </div>
-            <div className="text-slate-600 mt-0.5">
-              Base part (light blue): <strong>{activeSub.base_part_no}</strong> • Remaining parts (blue)
+            <div className="text-[var(--color-text-muted)] mt-0.5">
+              Base part: <strong>{activeSub.base_part_no}</strong>
             </div>
           </div>
         </HUDSlot>
@@ -204,9 +204,9 @@ export function HudTopLeft({
             <button
               type="button"
               onClick={onShowAll}
-              className="px-1.5 py-0.5 rounded bg-white text-[#0B2A4A] font-semibold hover:bg-slate-100 text-[11px]"
+              className="px-1.5 py-0.5 rounded bg-white text-[var(--color-brand)] font-semibold hover:bg-slate-100 text-[11px] cursor-pointer"
             >
-              Show All (U)
+              Show all (U)
             </button>
           </div>
         </HUDSlot>

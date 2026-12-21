@@ -71,6 +71,8 @@ class ValidateSequenceRequest(BaseModel):
     settings: Optional[ProjectSettings] = None
     run_spec: Optional[RunSpec] = None
     is_manual_edit: bool = False
+    variant_id: Optional[str] = None
+    simulation_job_id: Optional[str] = None
 
 
 class CheckPathRequest(BaseModel):

@@ -8,21 +8,28 @@ export interface DropdownMenuProps {
   menuClassName?: string;
   containerClassName?: string;
   align?: 'left' | 'right';
+  direction?: 'down' | 'up';
   children: (helpers: { close: () => void }) => React.ReactNode;
+}
+
+export interface DropdownMenuItemProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  icon?: React.ReactNode;
+  danger?: boolean;
 }
 
 /**
  * Controlled dropdown menu with click-outside dismissal, Escape key handling,
- * and proper `aria-expanded` / `role="menu"` semantics.
+ * theme-consistent styling, and proper `aria-expanded` / `role="menu"` semantics.
  */
 export const DropdownMenu: React.FC<DropdownMenuProps> = ({
   trigger,
-  triggerClassName = 'px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700',
+  triggerClassName = 'ui-btn ui-btn-secondary ui-btn-sm',
   triggerTitle,
   triggerAriaLabel,
-  menuClassName = 'mt-1.5 min-w-[200px] bg-white rounded-lg border border-slate-200 shadow-lg py-1 z-40',
+  menuClassName = '',
   containerClassName = 'relative',
   align = 'right',
+  direction = 'down',
   children,
 }) => {
   const [open, setOpen] = useState(false);
@@ -50,11 +57,17 @@ export const DropdownMenu: React.FC<DropdownMenuProps> = ({
 
   const close = () => setOpen(false);
 
+  const alignClass = align === 'left' ? 'left-0' : 'right-0';
+  const dirClass = direction === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1.5';
+
   return (
     <div ref={rootRef} className={containerClassName}>
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={triggerAriaLabel}
@@ -66,7 +79,8 @@ export const DropdownMenu: React.FC<DropdownMenuProps> = ({
       {open && (
         <div
           role="menu"
-          className={`absolute ${align === 'left' ? 'left-0' : 'right-0'} ${menuClassName}`}
+          className={`ui-dropdown-menu absolute ${alignClass} ${dirClass} ${menuClassName}`.trim()}
+          onClick={(e) => e.stopPropagation()}
         >
           {children({ close })}
         </div>
@@ -74,3 +88,25 @@ export const DropdownMenu: React.FC<DropdownMenuProps> = ({
     </div>
   );
 };
+
+/**
+ * Shared dropdown menu item styled with global theme tokens.
+ */
+export const DropdownMenuItem: React.FC<DropdownMenuItemProps> = ({
+  icon,
+  danger = false,
+  className = '',
+  type = 'button',
+  children,
+  ...rest
+}) => (
+  <button
+    type={type}
+    role="menuitem"
+    className={`ui-dropdown-item ${danger ? 'is-danger' : ''} ${className}`.trim()}
+    {...rest}
+  >
+    {icon && <span className="shrink-0" aria-hidden="true">{icon}</span>}
+    <span>{children}</span>
+  </button>
+);

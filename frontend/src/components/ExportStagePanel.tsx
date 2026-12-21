@@ -1,6 +1,7 @@
 import React from 'react';
 import { Box, Eye, FileSpreadsheet, FileText, Globe, Image, Package } from 'lucide-react';
 import type { ExportReadinessReport } from '../types';
+import { Badge, Button } from './ui';
 
 export interface ExportStagePanelProps {
   showSheetPreview: boolean;
@@ -26,135 +27,136 @@ export const ExportStagePanel: React.FC<ExportStagePanelProps> = ({
   onRetryReadiness,
 }) => (
   <div className="stage-panel-content flex-1 overflow-auto space-y-3">
-    <section className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/70">
+    <section className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-subtle)]">
       <div className="min-w-0">
-        <h3 className="text-[12px] font-bold text-[#0B2A4A]">Live 2D sheet preview</h3>
-        <p className="text-[11px] text-slate-500 truncate">Inspect sheet callouts beside 3D</p>
+        <h3 className="text-[12px] font-bold text-[var(--color-brand)]">Live page preview</h3>
+        <p className="text-[11px] text-[var(--color-text-subtle)] truncate">Preview sheets beside 3D view</p>
       </div>
-      <button
-        type="button"
-        onClick={onToggleSheetPreview}
+      <Button
+        variant="secondary"
+        size="sm"
+        leftIcon={<Eye size={13} aria-hidden="true" />}
         aria-pressed={showSheetPreview}
-        className="stage-secondary-action gap-1.5 shrink-0"
+        onClick={onToggleSheetPreview}
       >
-        <Eye size={13} />
         {showSheetPreview ? 'Hide' : 'Preview'}
-      </button>
+      </Button>
     </section>
 
     <section className="stage-output-card">
       <div className="w-full flex items-start justify-between gap-2">
         <div>
           <h3 className="flex items-center gap-1.5">
-            <FileText size={14} className="text-[#3F7CCB]" />
+            <FileText size={14} className="text-[var(--color-accent)]" aria-hidden="true" />
             Instruction PDF
           </h3>
-          <p>Printable step-by-step SOP sheets with callouts and BOM.</p>
+          <p>Printable step-by-step instructions with callouts and parts list.</p>
         </div>
-        <span
-          className={`stage-status-chip shrink-0 ${
+        <Badge
+          tone={
             stageExportReadiness?.ready
-              ? 'complete'
+              ? 'success'
               : stageExportReadiness?.can_export === false
-              ? 'attention'
-              : ''
-          }`}
+              ? 'warning'
+              : 'neutral'
+          }
+          className="shrink-0"
         >
           {stageExportReadinessLoading
-            ? 'Checking…'
+            ? 'Checking...'
             : stageExportReadiness?.ready
             ? 'Ready'
             : stageExportReadiness?.can_export === false
             ? 'Blocked'
             : 'Check'}
-        </span>
+        </Badge>
       </div>
-      <button type="button" onClick={() => onOpenExportModal('static')} className="stage-primary-action w-full">
-        Configure &amp; Export PDF
-      </button>
+      <Button variant="primary" className="w-full" onClick={() => onOpenExportModal('static')}>
+        Export PDF
+      </Button>
     </section>
 
     <div>
-      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5 px-0.5">
+      <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-subtle)] mb-1.5 px-0.5">
         Other formats
       </div>
       <div className="export-quick-grid">
         <div className="export-quick-tile">
           <div>
-            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0B2A4A]">
-              <Box size={13} className="text-slate-500 shrink-0" />
-              3D SOP PDF
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--color-brand)]">
+              <Box size={13} className="text-[var(--color-text-subtle)] shrink-0" aria-hidden="true" />
+              3D PDF
             </div>
-            <p className="text-[10px] text-slate-500 mt-0.5">Acrobat U3D model</p>
+            <p className="text-[10px] text-[var(--color-text-subtle)] mt-0.5">Interactive model</p>
           </div>
-          <button type="button" onClick={() => onOpenExportModal('3d')} className="stage-secondary-action w-full">
-            Configure 3D
-          </button>
+          <Button variant="secondary" size="sm" className="w-full" onClick={() => onOpenExportModal('3d')}>
+            Export 3D
+          </Button>
         </div>
 
         <div className="export-quick-tile">
           <div>
-            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0B2A4A]">
-              <FileSpreadsheet size={13} className="text-slate-500 shrink-0" />
-              Bill of Materials
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--color-brand)]">
+              <FileSpreadsheet size={13} className="text-[var(--color-text-subtle)] shrink-0" aria-hidden="true" />
+              Parts list
             </div>
-            <p className="text-[10px] text-slate-500 mt-0.5">Excel workbook</p>
+            <p className="text-[10px] text-[var(--color-text-subtle)] mt-0.5">Excel workbook</p>
           </div>
-          <button type="button" onClick={() => onDownloadExport('bom')} className="stage-secondary-action w-full">
-            BOM (.xlsx)
-          </button>
+          <Button variant="secondary" size="sm" className="w-full" onClick={() => onDownloadExport('bom')}>
+            Excel (.xlsx)
+          </Button>
         </div>
 
         <div className="export-quick-tile">
           <div>
-            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0B2A4A]">
-              <Image size={13} className="text-slate-500 shrink-0" />
-              PNG Sheets
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--color-brand)]">
+              <Image size={13} className="text-[var(--color-text-subtle)] shrink-0" aria-hidden="true" />
+              Page images
             </div>
-            <p className="text-[10px] text-slate-500 mt-0.5">Rendered pages</p>
+            <p className="text-[10px] text-[var(--color-text-subtle)] mt-0.5">PNG archive</p>
           </div>
-          <button type="button" onClick={() => onDownloadExport('pngs')} className="stage-secondary-action w-full">
-            PNGs (.zip)
-          </button>
+          <Button variant="secondary" size="sm" className="w-full" onClick={() => onDownloadExport('pngs')}>
+            Images (.zip)
+          </Button>
         </div>
 
         <div className="export-quick-tile">
           <div>
-            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0B2A4A]">
-              <Globe size={13} className="text-slate-500 shrink-0" />
-              Web 3D Viewer
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--color-brand)]">
+              <Globe size={13} className="text-[var(--color-text-subtle)] shrink-0" aria-hidden="true" />
+              Web 3D view
             </div>
-            <p className="text-[10px] text-slate-500 mt-0.5">Standalone HTML</p>
+            <p className="text-[10px] text-[var(--color-text-subtle)] mt-0.5">Standalone HTML</p>
           </div>
-          <button type="button" onClick={() => onDownloadExport('interactive-html')} className="stage-secondary-action w-full">
+          <Button variant="secondary" size="sm" className="w-full" onClick={() => onDownloadExport('interactive-html')}>
             3D HTML
-          </button>
+          </Button>
         </div>
 
         <div className="export-quick-tile">
           <div>
-            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0B2A4A]">
-              <Image size={13} className="text-slate-500 shrink-0" />
-              3D Snapshot
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--color-brand)]">
+              <Image size={13} className="text-[var(--color-text-subtle)] shrink-0" aria-hidden="true" />
+              3D snapshot
             </div>
-            <p className="text-[10px] text-slate-500 mt-0.5">Current viewport</p>
+            <p className="text-[10px] text-[var(--color-text-subtle)] mt-0.5">Current view</p>
           </div>
-          <button type="button" onClick={onExport3dPng} className="stage-secondary-action w-full">
-            3D PNG
-          </button>
+          <Button variant="secondary" size="sm" className="w-full" onClick={onExport3dPng}>
+            Save PNG
+          </Button>
         </div>
 
         <div className="export-quick-tile">
           <div>
-            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0B2A4A]">
-              <Package size={13} className="text-slate-500 shrink-0" />
-              Project Archive
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--color-brand)]">
+              <Package size={13} className="text-[var(--color-text-subtle)] shrink-0" aria-hidden="true" />
+              Project backup
             </div>
-            <p className="text-[10px] text-slate-500 mt-0.5">Portable bundle</p>
+            <p className="text-[10px] text-[var(--color-text-subtle)] mt-0.5">Portable archive</p>
           </div>
-          <button type="button" onClick={() => onDownloadExport('bundle')} className="stage-secondary-action w-full">
+          <Button variant="secondary" size="sm" className="w-full" onClick={() => onDownloadExport('bundle')}>
             .stepasm
-          </button>
+          </Button>
         </div>
       </div>
     </div>
@@ -163,13 +165,13 @@ export const ExportStagePanel: React.FC<ExportStagePanelProps> = ({
       <div className="stage-empty-state" role="alert">
         <strong>Could not check export readiness.</strong>
         <span>{stageExportReadinessError}</span>
-        <button type="button" onClick={onRetryReadiness} className="stage-secondary-action mt-2">
-          Retry readiness check
-        </button>
+        <Button variant="secondary" size="sm" onClick={onRetryReadiness} className="mt-2">
+          Retry check
+        </Button>
       </div>
     ) : stageExportReadinessLoading ? (
       <div className="stage-empty-state" role="status">
-        Checking export readiness for this build…
+        Checking export readiness...
       </div>
     ) : stageExportReadiness ? (
       <div
@@ -190,22 +192,21 @@ export const ExportStagePanel: React.FC<ExportStagePanelProps> = ({
               : 'Review before export'}
           </strong>
           <span>
-            {stageExportReadiness.sequenced_leaf_count}/{stageExportReadiness.active_leaf_count} parts sequenced
+            {stageExportReadiness.sequenced_leaf_count}/{stageExportReadiness.active_leaf_count} parts
           </span>
         </div>
         {(stageExportReadiness.blockers ?? []).map((blocker, index) => (
           <p key={`blocker-${index}`}>Blocker: {blocker}</p>
         ))}
         {stageExportReadiness.unsequenced_leaf_ids.length > 0 && (
-          <p>{stageExportReadiness.unsequenced_leaf_ids.length} unsequenced part(s).</p>
+          <p>{stageExportReadiness.unsequenced_leaf_ids.length} part(s) not in a step.</p>
         )}
         {stageExportReadiness.collision_warning_steps.length > 0 && (
           <p>{stageExportReadiness.collision_warning_steps.length} step(s) have clearance warnings.</p>
         )}
         {stageExportReadiness.unchecked_steps.length > 0 && (
-          <p>{stageExportReadiness.unchecked_steps.length} step(s) need fresh validation.</p>
+          <p>{stageExportReadiness.unchecked_steps.length} step(s) need fresh checks.</p>
         )}
-        <p>Warnings and acknowledgements are handled in PDF options before export.</p>
       </div>
     ) : null}
   </div>

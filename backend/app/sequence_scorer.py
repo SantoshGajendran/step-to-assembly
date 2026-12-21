@@ -14,6 +14,7 @@ from .core.io_utils import atomic_write_text
 _LOGGER = logging.getLogger(__name__)
 _WEIGHTS_LOCK = threading.RLock()
 _WEIGHTS_CACHE: dict[tuple[Path, str], tuple[float, dict]] = {}
+_WEIGHTS_DICT_CACHE: dict[tuple[Path, str], tuple[float, dict[str, float]]] = {}
 
 SCHEMA_VERSION = 1
 DEFAULT_WEIGHTS = {
@@ -73,6 +74,34 @@ def save_weights(cache_dir: Path, data: dict, profile: Optional[str] = None) -> 
         resolved = path.resolve()
         for key in [k for k in _WEIGHTS_CACHE if k[0] == resolved]:
             _WEIGHTS_CACHE.pop(key, None)
+        for key in [k for k in _WEIGHTS_DICT_CACHE if k[0] == resolved]:
+            _WEIGHTS_DICT_CACHE.pop(key, None)
+
+
+def get_weights_snapshot(cache_dir: Optional[Path], profile: str = "generic") -> dict[str, float]:
+    """Return a cached weights dict with zero per-call JSON cloning overhead."""
+    if cache_dir is None:
+        return _DEFAULT_WEIGHTS_DICT
+    path = Path(cache_dir) / "learned_weights.json"
+    with _WEIGHTS_LOCK:
+        if not path.exists():
+            return _DEFAULT_WEIGHTS_DICT
+        try:
+            mtime = path.stat().st_mtime
+            cache_key = (path.resolve(), profile)
+            cached = _WEIGHTS_DICT_CACHE.get(cache_key)
+            if cached is not None and cached[0] == mtime:
+                return cached[1]
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("schema_version") != SCHEMA_VERSION:
+                return _DEFAULT_WEIGHTS_DICT
+            weights = dict(DEFAULT_WEIGHTS["weights"])
+            weights.update(data.get("profiles", {}).get(profile, data.get("weights", {})))
+            _WEIGHTS_DICT_CACHE[cache_key] = (mtime, weights)
+            return weights
+        except Exception as exc:
+            _LOGGER.warning("Failed to load learned weights snapshot from %s: %s", path, exc)
+            return _DEFAULT_WEIGHTS_DICT
 
 
 def reset_weights(cache_dir: Path) -> dict:
@@ -82,12 +111,23 @@ def reset_weights(cache_dir: Path) -> dict:
         return data
 
 
-def score_candidate(features: dict[str, float], profile: str = "generic", cache_dir: Optional[Path] = None) -> float:
-    weights = load_weights(cache_dir, profile)["weights"] if cache_dir is not None else _DEFAULT_WEIGHTS_DICT
-    keys = sorted(set(features) | set(weights))
-    f = np.asarray([float(features.get(k, 0.0)) for k in keys], dtype=np.float64)
-    w = np.asarray([float(weights.get(k, 0.0)) for k in keys], dtype=np.float64)
-    return float(np.dot(w, f))
+def score_candidate(
+    features: dict[str, float],
+    profile: str = "generic",
+    cache_dir: Optional[Path] = None,
+    weights_override: Optional[dict[str, float]] = None,
+) -> float:
+    weights = (
+        weights_override
+        if weights_override is not None
+        else (get_weights_snapshot(cache_dir, profile) if cache_dir is not None else _DEFAULT_WEIGHTS_DICT)
+    )
+    total = 0.0
+    for k, w in weights.items():
+        v = features.get(k)
+        if v:
+            total += float(w) * float(v)
+    return total
 
 
 def update_pairwise(

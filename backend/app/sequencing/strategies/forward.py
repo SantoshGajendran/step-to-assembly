@@ -34,7 +34,7 @@ from ...models import (
 )
 from ...step_parser import PARSER_VERSION
 from ...u3d_writer import decimate_mesh_to
-from ...sequence_scorer import score_candidate
+from ...sequence_scorer import get_weights_snapshot, score_candidate
 
 from ..classifiers import (
     _classify_all_units,
@@ -109,6 +109,7 @@ def _solve_forward_strategy(
     mounting_tree: Optional[MountingTree] = None,
     shared_cache: Optional[dict] = None,
     time_budget_s: Optional[float] = None,
+    scorer_cache_dir: Optional[Path] = None,
 ) -> list[dict]:
     """Forward base-to-top greedy assembly solver parameterized by pluggable `SequenceStrategy` soft costs."""
     (
@@ -154,6 +155,7 @@ def _solve_forward_strategy(
         if (not category_profile or category_profile == "generic")
         else category_profile
     )
+    scorer_weights = get_weights_snapshot(scorer_cache_dir, eff_profile)
     phases = _classify_category_phases(units, tiers, eff_profile, role_overrides=role_overrides, patterns=eff_patterns)
     holders, holds = _build_support_dag(geom, adj, tiers, anchor_idx, tolerance_mm)
     pattern_constraints = _patterns_to_constraints(units, eff_patterns, tiers, anchor_idx)
@@ -355,18 +357,25 @@ def _solve_forward_strategy(
         top_down = 0.5 * (1.0 - float(np.dot(r_hint, geom.up_vec)))
         # 4. Freedom / exposure
         exp_term = float(_exposures[u])
+        fbias = float(_fastener_bias(u, active, placed_set))
+        same_grp = (
+            1.0
+            if (prev_u is not None and sub_group_by_u.get(prev_u) is not None and sub_group_by_u.get(prev_u) == sub_group_by_u.get(u))
+            else 0.0
+        )
+        tier_delta = abs(float(tiers[u] - tiers[prev_u])) / 5.0 if prev_u is not None else 0.0
         features = {
             "reorient": reorient,
             "travel": travel,
             "top_down": top_down,
             "unheld": unheld,
             "exposure": exp_term,
-            "fastener_bias": 0.0,
-            "same_pattern_group": 0.0,
+            "fastener_bias": fbias,
+            "same_pattern_group": same_grp,
             "tool_clearance_margin": 0.0,
-            "role_tier_delta": 0.0,
+            "role_tier_delta": tier_delta,
         }
-        return score_candidate(features)
+        return score_candidate(features, weights_override=scorer_weights)
 
     def _soft_cost(
         u: int,

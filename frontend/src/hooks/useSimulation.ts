@@ -21,6 +21,7 @@ export function useSimulation(
   const [simBadge, setSimBadge] = useState<SimulationBadge | null>(null);
   const [showSimPanel, setShowSimPanel] = useState(false);
   const simTokenRef = useRef(0);
+  const pollAbortRef = useRef<AbortController | null>(null);
   const activeSimulationJobRef = useRef<string | null>(null);
   const simulatedFileHashRef = useRef<string | null>(null);
   const lastPhysicsSigRef = useRef<string>('');
@@ -121,6 +122,9 @@ export function useSimulation(
 
   const handleRunSimulation = async () => {
     if (!result || activeSteps.length === 0) return;
+    pollAbortRef.current?.abort();
+    const pollCtrl = new AbortController();
+    pollAbortRef.current = pollCtrl;
     const token = ++simTokenRef.current;
     setSimReport(null);
     setSimBadge(null);
@@ -157,7 +161,7 @@ export function useSimulation(
         await new Promise((r) => setTimeout(r, 450));
         if (simTokenRef.current !== token) return;
         try {
-          const pollRes = await fetch(`/api/jobs/${job.job_id}`);
+          const pollRes = await fetch(`/api/jobs/${job.job_id}`, { signal: pollCtrl.signal });
           if (!pollRes.ok) {
             throw new Error(`Simulation status check failed (HTTP ${pollRes.status})`);
           }
@@ -165,6 +169,7 @@ export function useSimulation(
           pollFailures = 0;
           setSimJob(job);
         } catch (pollErr) {
+          if (pollCtrl.signal.aborted || simTokenRef.current !== token) return;
           pollFailures += 1;
           if (pollFailures >= 3) {
             throw pollErr instanceof Error ? pollErr : new Error('Simulation polling failed');
@@ -185,14 +190,26 @@ export function useSimulation(
       }
       if (job.status === 'done') {
         simulatedFileHashRef.current = result.file_hash;
-        const repRes = await fetch(`/api/jobs/${job.job_id}/simulate-report`);
+        const repRes = await fetch(`/api/jobs/${job.job_id}/simulate-report`, {
+          signal: pollCtrl.signal,
+        });
         let loadedRep: SimulationReport | null = null;
         if (repRes.ok) {
           loadedRep = await repRes.json();
           setSimReport(loadedRep);
+        } else {
+          setSimJob({
+            ...job,
+            status: 'error',
+            stage: 'Report unavailable',
+            error: `Could not load simulation report (HTTP ${repRes.status}).`,
+          });
+          return;
         }
         const badgeQuery = activeVariantId ? `?variant_id=${encodeURIComponent(activeVariantId)}` : '';
-        const badgeRes = await fetch(`/api/project/${result.file_hash}/simulation-badge${badgeQuery}`);
+        const badgeRes = await fetch(`/api/project/${result.file_hash}/simulation-badge${badgeQuery}`, {
+          signal: pollCtrl.signal,
+        });
         if (badgeRes.ok) {
           const bData: SimulationBadge = await badgeRes.json();
           let resolvedBadge = bData;

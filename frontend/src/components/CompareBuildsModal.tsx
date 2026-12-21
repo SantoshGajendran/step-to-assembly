@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Crosshair, GitCompare } from 'lucide-react';
+import { Crosshair, GitCompare, Loader2 } from 'lucide-react';
 import { compareBuildVariants, isAbortError } from '../api';
 import type { BuildVariant, VariantCompareResponse } from '../types';
-import { ModalShell } from './ui/ModalShell';
+import { Badge, Button, ModalShell, Select } from './ui';
+import type { BadgeTone } from './ui';
 
 export const CompareBuildsModal: React.FC<{
   fileHash: string;
@@ -29,8 +30,14 @@ export const CompareBuildsModal: React.FC<{
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const sameBuild = Boolean(vidA && vidB && vidA === vidB);
+
   useEffect(() => {
-    if (!vidA || !vidB) return;
+    if (!vidA || !vidB || sameBuild) {
+      setData(null);
+      setLoading(false);
+      return;
+    }
     const ctrl = new AbortController();
     setLoading(true);
     setError(null);
@@ -40,223 +47,228 @@ export const CompareBuildsModal: React.FC<{
       })
       .catch((err) => {
         if (!ctrl.signal.aborted && !isAbortError(err)) {
-          setError(err instanceof Error ? err.message : 'Could not compare variants.');
+          setError(err instanceof Error ? err.message : 'Could not compare builds.');
         }
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [fileHash, vidA, vidB]);
+  }, [fileHash, vidA, vidB, sameBuild]);
 
-  const badgeTone = (status?: string) => {
-    if (status === 'passed' || status === 'passed_with_unchecked') {
-      return 'bg-emerald-50 border-emerald-300 text-emerald-800';
-    }
-    if (status === 'stale') return 'bg-amber-50 border-amber-300 text-amber-800';
-    if (status === 'failed') return 'bg-red-50 border-red-300 text-red-800';
-    return 'bg-slate-100 border-slate-300 text-slate-700';
+  const badgeTone = (status?: string): BadgeTone => {
+    if (status === 'passed' || status === 'passed_with_unchecked') return 'success';
+    if (status === 'stale') return 'warning';
+    if (status === 'failed') return 'danger';
+    return 'neutral';
   };
 
   return (
     <ModalShell
-      title="Compare Build Variants"
-      icon={<GitCompare size={16} className="text-[#0B2A4A]" />}
+      title="Compare builds"
+      icon={<GitCompare size={16} className="text-[var(--color-brand)]" aria-hidden="true" />}
       onClose={onClose}
       closeLabel="Close compare builds modal"
       maxWidthClass="max-w-3xl"
       bodyClassName="p-4 space-y-3 overflow-y-auto flex-1 text-xs"
     >
+      <div className="grid grid-cols-2 gap-3">
+        <label className="space-y-1">
+          <span className="font-semibold text-[var(--color-text-muted)] block">Build A</span>
+          <Select
+            value={vidA}
+            onChange={(e) => setVidA(e.target.value)}
+            aria-label="Select Build A"
+            className="w-full font-semibold text-[var(--color-brand)]"
+          >
+            {variants.map((v) => (
+              <option key={v.variant_id} value={v.variant_id}>
+                {v.name} ({v.steps.length} steps)
+              </option>
+            ))}
+          </Select>
+        </label>
+        <label className="space-y-1">
+          <span className="font-semibold text-[var(--color-text-muted)] block">Build B</span>
+          <Select
+            value={vidB}
+            onChange={(e) => setVidB(e.target.value)}
+            aria-label="Select Build B"
+            className="w-full font-semibold text-[var(--color-brand)]"
+          >
+            {variants.map((v) => (
+              <option key={v.variant_id} value={v.variant_id}>
+                {v.name} ({v.steps.length} steps)
+              </option>
+            ))}
+          </Select>
+        </label>
+      </div>
+
+      {sameBuild && (
+        <div className="p-2.5 rounded-lg border border-[var(--color-warning-border)] bg-[var(--color-warning-soft)] text-[var(--color-warning-text)] font-medium">
+          Choose two different builds to see what changed.
+        </div>
+      )}
+
+      {loading && (
+        <div className="py-6 flex items-center justify-center gap-2 text-[var(--color-text-subtle)]">
+          <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+          <span>Comparing builds...</span>
+        </div>
+      )}
+
+      {error && (
+        <div className="p-2.5 rounded-lg bg-[var(--color-danger-soft)] border border-[var(--color-danger-border)] text-[var(--color-danger)] font-semibold">
+          {error}
+        </div>
+      )}
+
+      {data && !loading && (
+        <>
           <div className="grid grid-cols-2 gap-3">
-            <label className="space-y-1">
-              <span className="font-semibold text-slate-700 block">Build A</span>
-              <select
-                value={vidA}
-                onChange={(e) => setVidA(e.target.value)}
-                aria-label="Select Build A"
-                className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white font-semibold text-[#0B2A4A]"
+            {[data.variant_a, data.variant_b].map((meta) => (
+              <div
+                key={meta.variant_id}
+                className={`p-3 rounded-lg border space-y-1.5 ${
+                  meta.variant_id === activeVariantId
+                    ? 'border-[var(--color-brand)] bg-[var(--color-accent-soft)]'
+                    : 'border-[var(--color-border)] bg-[var(--color-surface-subtle)]'
+                }`}
               >
-                {variants.map((v) => (
-                  <option key={v.variant_id} value={v.variant_id}>
-                    {v.name} ({v.steps.length} steps)
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="space-y-1">
-              <span className="font-semibold text-slate-700 block">Build B</span>
-              <select
-                value={vidB}
-                onChange={(e) => setVidB(e.target.value)}
-                aria-label="Select Build B"
-                className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white font-semibold text-[#0B2A4A]"
-              >
-                {variants.map((v) => (
-                  <option key={v.variant_id} value={v.variant_id}>
-                    {v.name} ({v.steps.length} steps)
-                  </option>
-                ))}
-              </select>
-            </label>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-[var(--color-brand)] truncate">{meta.name}</span>
+                  {meta.variant_id !== activeVariantId ? (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        onActivateVariant(meta.variant_id);
+                        onClose();
+                      }}
+                    >
+                      Use build
+                    </Button>
+                  ) : (
+                    <Badge tone="success">Active</Badge>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1 text-[11px] text-[var(--color-text-muted)]">
+                  <div>Order: <strong>{meta.strategy_used}</strong></div>
+                  <div>Check: <strong>{meta.strategy_conformance}</strong></div>
+                  <div>Steps: <strong>{meta.step_count}</strong></div>
+                  <div>Parts: <strong>{meta.covered_leaves}</strong></div>
+                  <div>Issues: <strong>{meta.unresolved_count}</strong></div>
+                  <div>
+                    <Badge tone={badgeTone(meta.sim_badge?.status)}>
+                      {meta.sim_badge?.label || 'Not run'}
+                    </Badge>
+                  </div>
+                </div>
+              </div>
+            ))}
           </div>
 
-          {loading && <div className="text-slate-500 py-4 text-center">Comparing variants...</div>}
-          {error && (
-            <div className="p-2.5 rounded bg-red-50 border border-red-200 text-red-800 font-semibold">
-              {error}
+          <div className="p-2.5 rounded-lg bg-[var(--color-warning-soft)] border border-[var(--color-warning-border)] flex flex-wrap items-center justify-between gap-3 text-[11px] font-semibold text-[var(--color-brand)]">
+            <span>
+              Order changes: {data.kendall_tau_distance} ({(data.kendall_tau_normalized * 100).toFixed(1)}%)
+            </span>
+            <span>
+              Step difference: {data.step_count_delta >= 0 ? `+${data.step_count_delta}` : data.step_count_delta}
+            </span>
+            <span>Moved parts: {data.moved_parts.length}</span>
+            <span>Direction changes: {data.direction_diffs.length}</span>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="font-semibold text-[var(--color-brand)]">
+              Moved parts ({data.moved_parts.length})
+            </div>
+            {data.moved_parts.length === 0 ? (
+              <div className="text-[var(--color-text-subtle)] text-[11px]">
+                No parts changed step position between these builds.
+              </div>
+            ) : (
+              <div className="max-h-44 overflow-auto border border-[var(--color-border)] rounded-lg">
+                <table className="w-full text-[11px]">
+                  <thead className="bg-[var(--color-surface-subtle)] text-[var(--color-text-muted)]">
+                    <tr>
+                      <th className="px-2 py-1.5 text-left">Part</th>
+                      <th className="px-2 py-1.5 text-left">Build A</th>
+                      <th className="px-2 py-1.5 text-left">Build B</th>
+                      <th className="px-2 py-1.5 text-right">3D</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.moved_parts.map((mp) => (
+                      <tr key={mp.unit_id} className="border-t border-[var(--color-border)] hover:bg-[var(--color-surface-subtle)]">
+                        <td className="px-2 py-1.5 font-medium text-[var(--color-brand)]">{mp.part_no}</td>
+                        <td className="px-2 py-1.5">{mp.from_step !== null ? `Step ${mp.from_step}` : '—'}</td>
+                        <td className="px-2 py-1.5">{mp.to_step !== null ? `Step ${mp.to_step}` : '—'}</td>
+                        <td className="px-2 py-1.5 text-right">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            leftIcon={<Crosshair size={11} aria-hidden="true" />}
+                            onClick={() => {
+                              onLocatePart(mp.unit_id);
+                              onClose();
+                            }}
+                          >
+                            Locate
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {data.direction_diffs.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="font-semibold text-[var(--color-brand)]">
+                Direction changes ({data.direction_diffs.length})
+              </div>
+              <div className="max-h-36 overflow-auto border border-[var(--color-border)] rounded-lg">
+                <table className="w-full text-[11px]">
+                  <thead className="bg-[var(--color-surface-subtle)] text-[var(--color-text-muted)]">
+                    <tr>
+                      <th className="px-2 py-1.5 text-left">Part</th>
+                      <th className="px-2 py-1.5 text-left">Build A</th>
+                      <th className="px-2 py-1.5 text-left">Build B</th>
+                      <th className="px-2 py-1.5 text-right">3D</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.direction_diffs.map((dd) => (
+                      <tr key={dd.unit_id} className="border-t border-[var(--color-border)] hover:bg-[var(--color-surface-subtle)]">
+                        <td className="px-2 py-1.5 font-medium text-[var(--color-brand)]">{dd.part_no}</td>
+                        <td className="px-2 py-1.5 font-mono">[{dd.dir_a.join(', ')}]</td>
+                        <td className="px-2 py-1.5 font-mono">[{dd.dir_b.join(', ')}]</td>
+                        <td className="px-2 py-1.5 text-right">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            leftIcon={<Crosshair size={11} aria-hidden="true" />}
+                            onClick={() => {
+                              onLocatePart(dd.unit_id);
+                              onClose();
+                            }}
+                          >
+                            Locate
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
-
-          {data && !loading && (
-            <>
-              <div className="grid grid-cols-2 gap-3">
-                {[data.variant_a, data.variant_b].map((meta) => (
-                  <div
-                    key={meta.variant_id}
-                    className={`p-3 rounded-lg border space-y-1.5 ${
-                      meta.variant_id === activeVariantId
-                        ? 'border-[#0B2A4A] bg-blue-50/40'
-                        : 'border-slate-200 bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-[#0B2A4A] truncate">{meta.name}</span>
-                      {meta.variant_id !== activeVariantId ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onActivateVariant(meta.variant_id);
-                            onClose();
-                          }}
-                          className="px-2 py-0.5 rounded bg-[#0B2A4A] text-white text-[11px] font-semibold"
-                        >
-                          Switch to
-                        </button>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-semibold">
-                          Active
-                        </span>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1 text-[11px] text-slate-700">
-                      <div>Strategy: <strong>{meta.strategy_used}</strong></div>
-                      <div>Conformance: <strong>{meta.strategy_conformance}</strong></div>
-                      <div>Steps: <strong>{meta.step_count}</strong></div>
-                      <div>Leaves: <strong>{meta.covered_leaves}</strong></div>
-                      <div>Unresolved: <strong>{meta.unresolved_count}</strong></div>
-                      <div>
-                        <span
-                          className={`inline-block px-1.5 py-0.5 rounded border text-[11px] font-semibold ${badgeTone(
-                            meta.sim_badge?.status
-                          )}`}
-                        >
-                          {meta.sim_badge?.label || 'Not simulated'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="p-2.5 rounded-lg bg-[#FBF3D5] border border-[#0B2A4A]/20 flex flex-wrap items-center justify-between gap-3 text-[11px] font-semibold text-[#0B2A4A]">
-                <span>
-                  Order Diff (Kendall-tau): {data.kendall_tau_distance} / {data.kendall_tau_pairs} inversions (
-                  {(data.kendall_tau_normalized * 100).toFixed(1)}%)
-                </span>
-                <span>
-                  Step Delta (B - A): {data.step_count_delta >= 0 ? `+${data.step_count_delta}` : data.step_count_delta}
-                </span>
-                <span>Moved Parts: {data.moved_parts.length}</span>
-                <span>Direction Diffs: {data.direction_diffs.length}</span>
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="font-semibold text-[#0B2A4A]">
-                  Moved / Added / Removed Parts ({data.moved_parts.length})
-                </div>
-                {data.moved_parts.length === 0 ? (
-                  <div className="text-slate-500 text-[11px]">No parts changed step position between these builds.</div>
-                ) : (
-                  <div className="max-h-44 overflow-auto border border-slate-200 rounded">
-                    <table className="w-full text-[11px]">
-                      <thead className="bg-slate-100 text-slate-700">
-                        <tr>
-                          <th className="p-1.5 text-left">Part No</th>
-                          <th className="p-1.5 text-left">Build A Step</th>
-                          <th className="p-1.5 text-left">Build B Step</th>
-                          <th className="p-1.5 text-right">3D</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {data.moved_parts.map((mp) => (
-                          <tr key={mp.unit_id} className="border-t border-slate-100 hover:bg-slate-50">
-                            <td className="p-1.5 font-medium text-[#0B2A4A]">{mp.part_no}</td>
-                            <td className="p-1.5">{mp.from_step !== null ? `Step ${mp.from_step}` : '—'}</td>
-                            <td className="p-1.5">{mp.to_step !== null ? `Step ${mp.to_step}` : '—'}</td>
-                            <td className="p-1.5 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onLocatePart(mp.unit_id);
-                                  onClose();
-                                }}
-                                className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] font-semibold inline-flex items-center gap-1"
-                              >
-                                <Crosshair size={11} />
-                                Locate
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-
-              {data.direction_diffs.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="font-semibold text-[#0B2A4A]">
-                    Removal Direction Differences ({data.direction_diffs.length})
-                  </div>
-                  <div className="max-h-36 overflow-auto border border-slate-200 rounded">
-                    <table className="w-full text-[11px]">
-                      <thead className="bg-slate-100 text-slate-700">
-                        <tr>
-                          <th className="p-1.5 text-left">Part No</th>
-                          <th className="p-1.5 text-left">Dir A</th>
-                          <th className="p-1.5 text-left">Dir B</th>
-                          <th className="p-1.5 text-right">3D</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {data.direction_diffs.map((dd) => (
-                          <tr key={dd.unit_id} className="border-t border-slate-100 hover:bg-slate-50">
-                            <td className="p-1.5 font-medium text-[#0B2A4A]">{dd.part_no}</td>
-                            <td className="p-1.5 font-mono">[{dd.dir_a.join(', ')}]</td>
-                            <td className="p-1.5 font-mono">[{dd.dir_b.join(', ')}]</td>
-                            <td className="p-1.5 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onLocatePart(dd.unit_id);
-                                  onClose();
-                                }}
-                                className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-blue-50 text-[#0B2A4A] font-semibold inline-flex items-center gap-1"
-                              >
-                                <Crosshair size={11} />
-                                Locate
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
+        </>
+      )}
     </ModalShell>
   );
 };

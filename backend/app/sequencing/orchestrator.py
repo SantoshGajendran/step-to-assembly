@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import itertools
 import json
+import logging
 import math
 import os
 import re
@@ -39,6 +40,8 @@ from ..step_parser import PARSER_VERSION
 from ..u3d_writer import decimate_mesh_to
 from ..sequence_scorer import score_candidate
 
+_LOGGER = logging.getLogger(__name__)
+
 
 def _facade_override(name: str, default):
     for mod_name in ("app.sequence_engine", "backend.app.sequence_engine"):
@@ -71,7 +74,8 @@ def generate_assembly_sequence(
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[dict]:
     """Compute physically valid base-to-top assembly sequence from geometry, contact graph & settings."""
-    units = tree.children
+    suppressed = set(settings.suppressed_leaf_ids) if settings is not None else set()
+    units = [u for u in tree.children if not (suppressed and {l.id for l in _collect_leaves(u)}.issubset(suppressed))]
     if not units:
         return []
     eff_tol = float(settings.tolerance_mm) if settings is not None else float(contact_tol_mm)
@@ -373,8 +377,8 @@ def generate_auto_recorded_sequence(
                 patterns=detected_patterns,
                 tolerance_mm=eff_tol,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.warning("Failed to extract hierarchical subassembly plans: %s", exc)
 
     def _run_one_strategy(
         strat_id: str,
@@ -407,6 +411,7 @@ def generate_auto_recorded_sequence(
                 settings=settings,
                 progress_cb=prog_cb,
                 cancel_check=eff_cancel,
+                scorer_cache_dir=cache_dir,
             )
         if strat_id == "outside_in":
             return _solve_disassembly_sequence(
@@ -478,13 +483,24 @@ def generate_auto_recorded_sequence(
             mounting_tree=mounting_tree,
             shared_cache=(local_cache if local_cache is not None else shared_strat_cache),
             time_budget_s=time_budget_s,
+            scorer_cache_dir=cache_dir,
         )
 
     strategy_scores: list[dict] = []
-    candidate_strategies: list[str] = [
-        s for s in ("outside_in", "bottom_up", "exposure_peel", "line_sweep", "inside_out", "subassembly_first", "axial_stack")
-        if ENABLED_STRATEGIES.get(s, True)
+    race_ids = [
+        "outside_in",
+        "bottom_up",
+        "exposure_peel",
+        "line_sweep",
+        "inside_out",
+        "subassembly_first",
+        "axial_stack",
+        "mounting_tree_dfs",
+        "mounting_tree_bfs",
     ]
+    if len(active_subset) <= 36:
+        race_ids.append("beam")
+    candidate_strategies: list[str] = [s for s in race_ids if ENABLED_STRATEGIES.get(s, True)]
     eval_settings = (settings.model_copy(update={"sequence_strategy": eff_strategy, "category_profile": eff_profile, "fastener_order": eff_fastener_order}) if settings is not None else None)
     raw_sequence_steps: list[dict] = []
 
@@ -661,8 +677,31 @@ def generate_auto_recorded_sequence(
             if incomplete_race or completed_count < len(candidate_strategies)
             else f"Best overall ({completed_count}/{len(candidate_strategies)})"
         )
-        # Finalize winning candidate with simulation-guided auto-repair (when meshes exist and budget allows) + Rung 5/6
+        # Finalize winning candidate with a single fast finalist simulation (prefix-cached for Verify)
+        # Only enable repair-loop re-simulation if the finalist actually has red findings.
         win_objs = [AssemblyStep(**s_d) for s_d in best_out["steps"]]
+        finalist_sim_report = None
+        if mode == "full" and glb_files:
+            try:
+                from ..simulator import simulate_sequence
+                if progress_cb:
+                    progress_cb(91.0, "Simulating winning sequence")
+                sim_settings = (eval_settings or ProjectSettings()).model_copy(update={"up_axis": eff_up})
+                finalist_sim_report = simulate_sequence(
+                    tree,
+                    cache_dir,
+                    file_hash,
+                    glb_files,
+                    win_objs,
+                    settings=sim_settings,
+                    state_source="live_request",
+                    cancel_check=cancel_check,
+                )
+            except Exception as exc:
+                if cancel_check and cancel_check():
+                    raise
+                _LOGGER.warning("Finalist simulation skipped due to error: %s", exc)
+                finalist_sim_report = None
         if progress_cb:
             progress_cb(94.0, "Validating & repairing sequence")
         diag_fn = _facade_override("diagnose_and_fix_sequence", diagnose_and_fix_sequence)
@@ -671,10 +710,12 @@ def generate_auto_recorded_sequence(
             "up_axis": eff_up,
             "include_two_segment": True,
             "cancel_check": cancel_check,
-            "simulation_report": None,
+            "simulation_report": finalist_sim_report,
         }
         if "skip_simulation" in inspect.signature(diag_fn).parameters:
-            diag_kwargs["skip_simulation"] = True
+            diag_kwargs["skip_simulation"] = not bool(
+                finalist_sim_report is not None and getattr(finalist_sim_report, "red_count", 0) > 0
+            )
         best_out = diag_fn(
             tree,
             cache_dir,

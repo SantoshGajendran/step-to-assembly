@@ -17,15 +17,15 @@ export const GlobalLoadingIndicator: React.FC<GlobalLoadingIndicatorProps> = ({ 
   if (tasks.length === 0) return null;
 
   return (
-    <div className="fixed inset-x-0 bottom-5 z-[60] flex justify-center px-4 pointer-events-none">
+    <div className="fixed inset-x-0 bottom-20 z-[60] flex justify-center px-4 pointer-events-none">
       <div
         data-testid="bottom-loading-toast"
         role="status"
         aria-live="polite"
-        className="w-full max-w-[min(34rem,calc(100vw-2rem))] rounded-xl border border-slate-200 bg-white/95 p-3 shadow-2xl backdrop-blur-md pointer-events-auto"
+        className="w-full max-w-[min(34rem,calc(100vw-2rem))] rounded-xl border border-[var(--color-border)] bg-white/95 p-3 shadow-2xl backdrop-blur-md pointer-events-auto"
       >
-        <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-[#0B2A4A]">
-          <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-sky-100 border-t-[#3F7CCB]" />
+        <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-[var(--color-brand)]">
+          <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-sky-100 border-t-[var(--color-accent)]" />
           <span>{tasks.length === 1 ? 'Working' : `${tasks.length} tasks in progress`}</span>
         </div>
         <div className="max-h-40 space-y-3 overflow-y-auto">

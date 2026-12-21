@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { SEQUENCE_STRATEGIES } from '../../constants/strategies';
+import { Select } from '../ui';
 import type {
   AssemblyStep,
   JointSpec,
@@ -281,13 +282,14 @@ export const StepListEditor: React.FC<StepListEditorProps> = ({
             {onRerunSelectedSteps && unlockedSelectedStepNums.length > 0 && (
               <div className="space-y-1 pt-0.5 border-t border-slate-200/80">
                 {onChangeStrategy && (
-                  <div className="flex items-center gap-1 text-[11px]">
-                    <span className="text-slate-600 font-semibold shrink-0">Range strategy:</span>
-                    <select
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <span className="text-[var(--color-text-muted)] font-semibold shrink-0">Order:</span>
+                    <Select
+                      selectSize="sm"
                       value={strategy}
                       onChange={(e) => onChangeStrategy(e.target.value as SequenceStrategyChoice)}
-                      aria-label="Step range strategy"
-                      className="flex-1 px-1 py-0.5 rounded border border-slate-300 bg-white text-[11px] font-semibold text-[#0B2A4A]"
+                      aria-label="Step range order"
+                      className="flex-1 font-semibold text-[var(--color-brand)]"
                     >
                       {SEQUENCE_STRATEGIES.filter((s) => !s.isAdvanced).map((s) => (
                         <option key={s.value} value={s.value}>
@@ -303,7 +305,7 @@ export const StepListEditor: React.FC<StepListEditorProps> = ({
                           ))}
                         </optgroup>
                       )}
-                    </select>
+                    </Select>
                   </div>
                 )}
                 <div className="flex items-center justify-between gap-1.5">

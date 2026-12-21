@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRightLeft, CheckCircle2, GitCompare, PlusCircle, Sparkles } from 'lucide-react';
+import { ArrowRightLeft, CheckCircle2, GitCompare, Loader2, PlusCircle, Sparkles } from 'lucide-react';
 import type { ImportResult, ProjectSummary, SequenceMatchReport } from '../types';
-import { ModalShell } from './ui/ModalShell';
+import { pluralize } from '../utils/format';
+import { Button, ModalShell, Select } from './ui';
 
 interface RevisionDiffData {
   report: SequenceMatchReport;
@@ -40,7 +41,7 @@ export const RevisionDiffModal: React.FC<{
 
   useEffect(() => {
     onLoadingChange?.(
-      loadingDiff ? 'Comparing assembly revisions' : applying ? 'Applying revision carryover' : null
+      loadingDiff ? 'Comparing project versions' : applying ? 'Copying steps to current project' : null
     );
     return () => onLoadingChange?.(null);
   }, [applying, loadingDiff, onLoadingChange]);
@@ -62,7 +63,7 @@ export const RevisionDiffModal: React.FC<{
       .then(async (r) => {
         if (!r.ok) {
           const d = await r.json().catch(() => ({}));
-          throw new Error(d.detail || `Preview failed (HTTP ${r.status}).`);
+          throw new Error(d.detail || `Comparison failed (HTTP ${r.status}).`);
         }
         return r.json();
       })
@@ -70,7 +71,7 @@ export const RevisionDiffModal: React.FC<{
         if (!cancelled) setDiff(data);
       })
       .catch((err) => {
-        if (!cancelled) setErrorMsg(err instanceof Error ? err.message : 'Could not compute revision diff.');
+        if (!cancelled) setErrorMsg(err instanceof Error ? err.message : 'Could not compare versions.');
       })
       .finally(() => {
         if (!cancelled) setLoadingDiff(false);
@@ -92,7 +93,7 @@ export const RevisionDiffModal: React.FC<{
       });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        throw new Error(d.detail || `Revision carryover failed (HTTP ${res.status}).`);
+        throw new Error(d.detail || `Copy failed (HTTP ${res.status}).`);
       }
       const data = await res.json();
       const matchedCount = data.report?.matched_count ?? 0;
@@ -100,11 +101,11 @@ export const RevisionDiffModal: React.FC<{
       onApplied(data.result, {
         autoPlaceNew,
         summary: autoPlaceNew
-          ? `Carried over ${matchedCount} parts & queued Auto-Record for ${newCount} new parts`
-          : `Carried over ${matchedCount} parts from ${diff?.source_assembly_name || 'previous rev'}`,
+          ? `Copied ${pluralize(matchedCount, 'part')} & queued ${pluralize(newCount, 'new part')}`
+          : `Copied ${pluralize(matchedCount, 'part')} from ${diff?.source_assembly_name || 'previous version'}`,
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Revision carryover failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'Copy failed.');
     } finally {
       setApplying(false);
     }
@@ -112,143 +113,152 @@ export const RevisionDiffModal: React.FC<{
 
   return (
     <ModalShell
-      title="Revision Carry-Over & Diff"
-      icon={<GitCompare size={16} className="text-[#3F7CCB]" />}
+      title="Compare versions"
+      icon={<GitCompare size={16} className="text-[var(--color-accent)]" aria-hidden="true" />}
       onClose={onClose}
-      closeLabel="Close revision diff dialog"
+      closeLabel="Close compare versions dialog"
       maxWidthClass="max-w-xl"
       bodyClassName="p-4 sm:p-5 overflow-y-auto flex-1 text-xs space-y-3.5"
       testId="revision-diff-modal"
       footer={
         <>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 text-xs"
-          >
+          <Button variant="secondary" onClick={onClose}>
             Cancel
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            variant="secondary"
             disabled={!sourceHash || applying || loadingDiff}
+            loading={applying}
+            leftIcon={<CheckCircle2 size={13} aria-hidden="true" />}
             onClick={() => void applyCarryover(false)}
-            className="px-3 py-1.5 rounded border border-[#0B2A4A] bg-white hover:bg-slate-50 text-[#0B2A4A] font-semibold flex items-center gap-1.5 disabled:opacity-45 text-xs"
           >
-            <CheckCircle2 size={13} />
-            Apply Carryover
-          </button>
+            Copy steps
+          </Button>
           {diff && diff.report.new_parts.length > 0 && (
-            <button
-              type="button"
+            <Button
+              variant="primary"
               disabled={!sourceHash || applying || loadingDiff}
+              loading={applying}
+              leftIcon={<Sparkles size={13} aria-hidden="true" />}
               onClick={() => void applyCarryover(true)}
-              className="px-3 py-1.5 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white font-semibold flex items-center gap-1.5 disabled:opacity-45 text-xs"
             >
-              <Sparkles size={13} />
-              Apply &amp; Auto-Place New Parts
-            </button>
+              Copy &amp; add new parts
+            </Button>
           )}
         </>
       }
     >
-
-        <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 flex items-center justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="text-[10px] font-bold uppercase text-slate-500 mb-1">
-              Copy sequence &amp; item numbers from (Rev A)
-            </div>
-            <select
-              value={sourceHash}
-              onChange={(e) => setSourceHash(e.target.value)}
-              aria-label="Source revision project"
-              className="w-full border border-slate-300 rounded px-2 py-1.5 bg-white font-semibold text-[#0B2A4A]"
-            >
-              {candidates.length === 0 && (
-                <option value="">No other cached projects available</option>
-              )}
-              {candidates.map((rp) => (
-                <option key={rp.file_hash} value={rp.file_hash}>
-                  {rp.assembly_name} ({rp.recorded_step_count > 0 ? `${rp.recorded_step_count} rec` : `${rp.step_count} auto`} steps)
-                </option>
-              ))}
-            </select>
+      <div className="bg-[var(--color-surface-subtle)] border border-[var(--color-border)] rounded-lg p-3 flex items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-[10px] font-bold uppercase text-[var(--color-text-subtle)] mb-1">
+            Previous version
           </div>
-          <ArrowRightLeft size={16} className="text-slate-400 shrink-0 mt-4" />
-          <div className="min-w-0 flex-1">
-            <div className="text-[10px] font-bold uppercase text-slate-500 mb-1">
-              Target Assembly (Rev B)
-            </div>
-            <div className="px-2.5 py-1.5 rounded bg-white border border-slate-200 font-bold text-[#0B2A4A] truncate">
-              {targetAssemblyName}
-            </div>
+          <Select
+            value={sourceHash}
+            onChange={(e) => setSourceHash(e.target.value)}
+            aria-label="Previous version project"
+            className="w-full font-semibold text-[var(--color-brand)]"
+          >
+            {candidates.length === 0 && (
+              <option value="">No other saved projects available</option>
+            )}
+            {candidates.map((rp) => (
+              <option key={rp.file_hash} value={rp.file_hash}>
+                {rp.assembly_name} (
+                {rp.recorded_step_count > 0
+                  ? `${pluralize(rp.recorded_step_count, 'saved step')}`
+                  : `${pluralize(rp.step_count, 'auto step')}`}
+                )
+              </option>
+            ))}
+          </Select>
+        </div>
+        <ArrowRightLeft size={16} className="text-[var(--color-text-subtle)] shrink-0 mt-4" aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <div className="text-[10px] font-bold uppercase text-[var(--color-text-subtle)] mb-1">
+            Current project
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-[var(--color-surface)] border border-[var(--color-border)] font-bold text-[var(--color-brand)] truncate">
+            {targetAssemblyName}
           </div>
         </div>
+      </div>
 
-        {errorMsg && (
-          <div className="p-2.5 rounded border border-red-300 bg-red-50 text-red-900 font-semibold">
-            {errorMsg}
-          </div>
-        )}
+      {errorMsg && (
+        <div className="p-2.5 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-soft)] text-[var(--color-danger)] font-semibold">
+          {errorMsg}
+        </div>
+      )}
 
-        {diff && !loadingDiff && (
-          <div className="space-y-3">
-            <div className="grid grid-cols-3 gap-2">
-              <div className="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/70">
-                <div className="text-[10px] font-semibold text-emerald-800">Matched Parts</div>
-                <div className="text-lg font-bold text-emerald-950">{diff.report.matched_count}</div>
-                <div className="text-[10px] text-emerald-700">
-                  {diff.matched_step_count}/{diff.source_step_count} steps kept
-                </div>
-              </div>
-              <div className="p-2.5 rounded-lg border border-amber-200 bg-amber-50/70">
-                <div className="text-[10px] font-semibold text-amber-800">Missing in Rev B</div>
-                <div className="text-lg font-bold text-amber-950">{diff.report.missing_parts.length}</div>
-                <div className="text-[10px] text-amber-700">Pruned cleanly</div>
-              </div>
-              <div className="p-2.5 rounded-lg border border-blue-200 bg-blue-50/70">
-                <div className="text-[10px] font-semibold text-blue-800">New in Rev B</div>
-                <div className="text-lg font-bold text-blue-950">{diff.report.new_parts.length}</div>
-                <div className="text-[10px] text-blue-700">
-                  {diff.carried_item_count} item # preserved
-                </div>
+      {loadingDiff && (
+        <div className="py-8 flex items-center justify-center gap-2 text-[var(--color-text-subtle)]">
+          <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+          <span>Comparing projects...</span>
+        </div>
+      )}
+
+      {diff && !loadingDiff && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-3 gap-2">
+            <div className="p-2.5 rounded-lg border border-[var(--color-success-border)] bg-[var(--color-success-soft)]">
+              <div className="text-[10px] font-semibold text-[var(--color-success-text)]">Matched</div>
+              <div className="text-lg font-bold text-[var(--color-brand)]">{diff.report.matched_count}</div>
+              <div className="text-[10px] text-[var(--color-success-text)]">
+                {diff.matched_step_count}/{diff.source_step_count} steps kept
               </div>
             </div>
-
-            {diff.report.new_parts.length > 0 && (
-              <div className="border border-blue-200 rounded-lg p-2 bg-blue-50/40">
-                <div className="font-semibold text-[#0B2A4A] mb-1 flex items-center gap-1">
-                  <PlusCircle size={12} className="text-[#3F7CCB]" />
-                  New Parts ({diff.report.new_parts.length})
-                </div>
-                <div className="max-h-24 overflow-auto text-[11px] text-slate-700 space-y-0.5">
-                  {diff.report.new_parts.slice(0, 20).map((np, i) => (
-                    <div key={`new-${i}`} className="truncate">• {np}</div>
-                  ))}
-                  {diff.report.new_parts.length > 20 && (
-                    <div className="text-slate-500">…and {diff.report.new_parts.length - 20} more</div>
-                  )}
-                </div>
+            <div className="p-2.5 rounded-lg border border-[var(--color-warning-border)] bg-[var(--color-warning-soft)]">
+              <div className="text-[10px] font-semibold text-[var(--color-warning-text)]">Removed</div>
+              <div className="text-lg font-bold text-[var(--color-brand)]">{diff.report.missing_parts.length}</div>
+              <div className="text-[10px] text-[var(--color-warning-text)]">Will be skipped</div>
+            </div>
+            <div className="p-2.5 rounded-lg border border-[var(--color-info-border)] bg-[var(--color-info-soft)]">
+              <div className="text-[10px] font-semibold text-[var(--color-accent-hover)]">Added</div>
+              <div className="text-lg font-bold text-[var(--color-brand)]">{diff.report.new_parts.length}</div>
+              <div className="text-[10px] text-[var(--color-accent-hover)]">
+                {diff.carried_item_count} numbers kept
               </div>
-            )}
-
-            {diff.report.missing_parts.length > 0 && (
-              <div className="border border-amber-200 rounded-lg p-2 bg-amber-50/40">
-                <div className="font-semibold text-amber-950 mb-1">
-                  Removed Since Rev A ({diff.report.missing_parts.length})
-                </div>
-                <div className="max-h-24 overflow-auto text-[11px] text-amber-900 space-y-0.5">
-                  {diff.report.missing_parts.slice(0, 20).map((mp, i) => (
-                    <div key={`miss-${i}`} className="truncate">• {mp}</div>
-                  ))}
-                  {diff.report.missing_parts.length > 20 && (
-                    <div className="text-amber-700">…and {diff.report.missing_parts.length - 20} more</div>
-                  )}
-                </div>
-              </div>
-            )}
+            </div>
           </div>
-        )}
 
+          {diff.report.new_parts.length > 0 && (
+            <div className="border border-[var(--color-info-border)] rounded-lg p-2.5 bg-[var(--color-info-soft)]">
+              <div className="font-semibold text-[var(--color-brand)] mb-1 flex items-center gap-1">
+                <PlusCircle size={12} className="text-[var(--color-accent)]" aria-hidden="true" />
+                Added parts ({diff.report.new_parts.length})
+              </div>
+              <div className="max-h-24 overflow-auto text-[11px] text-[var(--color-text-muted)] space-y-0.5">
+                {diff.report.new_parts.slice(0, 20).map((np, i) => (
+                  <div key={`new-${i}`} className="truncate">{np}</div>
+                ))}
+                {diff.report.new_parts.length > 20 && (
+                  <div className="text-[var(--color-text-subtle)]">
+                    +{diff.report.new_parts.length - 20} more
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {diff.report.missing_parts.length > 0 && (
+            <div className="border border-[var(--color-warning-border)] rounded-lg p-2.5 bg-[var(--color-warning-soft)]">
+              <div className="font-semibold text-[var(--color-brand)] mb-1">
+                Removed parts ({diff.report.missing_parts.length})
+              </div>
+              <div className="max-h-24 overflow-auto text-[11px] text-[var(--color-warning-text)] space-y-0.5">
+                {diff.report.missing_parts.slice(0, 20).map((mp, i) => (
+                  <div key={`miss-${i}`} className="truncate">{mp}</div>
+                ))}
+                {diff.report.missing_parts.length > 20 && (
+                  <div className="text-[var(--color-text-subtle)]">
+                    +{diff.report.missing_parts.length - 20} more
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </ModalShell>
   );
 };

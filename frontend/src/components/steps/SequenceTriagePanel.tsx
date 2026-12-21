@@ -199,85 +199,83 @@ export const SequenceTriagePanel: React.FC<SequenceTriagePanelProps> = ({
             return (
               <div
                 key={`${d.issue_id || d.unit_id}-${idx}`}
-                className="bg-white rounded border border-slate-200/90 p-1.5 space-y-1"
+                className="bg-white rounded-md border border-[var(--color-border)] p-2 space-y-1.5"
               >
-                <div className="flex items-center justify-between gap-1">
-                  <div className="flex items-center gap-1 min-w-0">
-                    <span className={`px-1 py-0.2 rounded text-[10px] font-bold uppercase border shrink-0 ${sevClass}`}>
-                      {kindLabel}
+                <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase border shrink-0 ${sevClass}`}>
+                    {kindLabel}
+                  </span>
+                  {d.confidence && (
+                    <span className="text-[10px] font-semibold uppercase text-[var(--color-text-subtle)] shrink-0">
+                      {d.confidence}
                     </span>
-                    {d.confidence && (
-                      <span className="text-[10px] font-semibold uppercase text-slate-500 shrink-0">
-                        {d.confidence}
-                      </span>
-                    )}
-                    <span className="font-bold text-[#0B2A4A] truncate">
-                      S{d.step_number} {d.part_no}
+                  )}
+                  <span className="font-bold text-[var(--color-brand)] break-all" title={`S${d.step_number} ${d.part_no}`}>
+                    S{d.step_number} {d.part_no}
+                  </span>
+                  {d.instance_count > 1 && (
+                    <span className="px-1 rounded bg-[var(--color-surface-muted)] text-[var(--color-text-muted)] text-[10px] font-semibold shrink-0">
+                      ×{d.instance_count}
                     </span>
-                    {d.instance_count > 1 && (
-                      <span className="px-1 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold shrink-0">
-                        ×{d.instance_count}
-                      </span>
-                    )}
-                    {d.knock_on_count > 0 && (
-                      <span
-                        className="px-1 rounded bg-purple-100 text-purple-800 text-[10px] font-semibold shrink-0"
-                        title="Downstream issues referencing this part"
-                      >
-                        +{d.knock_on_count} knock-on
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {onJumpToDiagnostic && (
-                      <button
-                        type="button"
-                        onClick={() => onJumpToDiagnostic(d.step_number, d.part_no, d.blocked_by_ids)}
-                        className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 text-[#0B2A4A] text-[11px] font-semibold flex items-center gap-0.5"
-                        title="Focus part and blocker(s) in 3D viewport"
-                      >
-                        <Eye size={11} />
-                        3D
-                      </button>
-                    )}
-                    {d.can_accept_manual && onAcceptManual && (
-                      <button
-                        type="button"
-                        onClick={() => onAcceptManual(d.step_number, d.unit_id, d.manual_reason)}
-                        className="px-1.5 py-0.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-semibold"
-                        title="Accept angled/2-segment manual installation and document in SOP notes"
-                      >
-                        Accept Manual
-                      </button>
-                    )}
-                    {onSaveLearnedRule && d.blocked_by && d.blocked_by.length > 0 && d.kind !== 'support' && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          d.kind === 'joint'
-                            ? onSaveLearnedRule(d.blocked_by[0], d.part_no)
-                            : onSaveLearnedRule(d.part_no, d.blocked_by[0])
-                        }
-                        className="px-1.5 py-0.5 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#0B2A4A] text-[11px] font-semibold"
-                        title={
-                          d.kind === 'joint'
-                            ? `Always install ${d.blocked_by[0]} before ${d.part_no} on future Auto-Records`
-                            : `Always install ${d.part_no} before ${d.blocked_by[0]} on future Auto-Records`
-                        }
-                      >
-                        Save rule
-                      </button>
-                    )}
-                  </div>
+                  )}
+                  {d.knock_on_count > 0 && (
+                    <span
+                      className="px-1 rounded bg-purple-100 text-purple-800 text-[10px] font-semibold shrink-0"
+                      title="Downstream issues referencing this part"
+                    >
+                      +{d.knock_on_count} more
+                    </span>
+                  )}
                 </div>
                 {d.blocked_by && d.blocked_by.length > 0 && (
-                  <div className="text-[11px] text-red-700 font-medium">
+                  <div className="text-[11px] text-[var(--color-danger)] font-medium leading-snug">
                     Blocked by: {d.blocked_by.join(', ')}
                   </div>
                 )}
                 {d.suggestion && (
-                  <div className="text-[11px] text-slate-600 leading-tight">{d.suggestion}</div>
+                  <div className="text-[11px] text-[var(--color-text-muted)] leading-snug">{d.suggestion}</div>
                 )}
+                <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                  {onJumpToDiagnostic && (
+                    <button
+                      type="button"
+                      onClick={() => onJumpToDiagnostic(d.step_number, d.part_no, d.blocked_by_ids)}
+                      className="px-2 py-0.5 rounded border border-[var(--color-border-strong)] bg-[var(--color-surface-subtle)] hover:bg-[var(--color-accent-soft)] text-[var(--color-brand)] text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                      title="Focus part and blocker(s) in 3D view"
+                    >
+                      <Eye size={11} />
+                      Show 3D
+                    </button>
+                  )}
+                  {d.can_accept_manual && onAcceptManual && (
+                    <button
+                      type="button"
+                      onClick={() => onAcceptManual(d.step_number, d.unit_id, d.manual_reason)}
+                      className="px-2 py-0.5 rounded border border-[var(--color-success-border)] bg-[var(--color-success-soft)] hover:bg-emerald-100 text-[var(--color-success-text)] text-[11px] font-semibold cursor-pointer"
+                      title="Accept manual angled installation and record in notes"
+                    >
+                      Accept manual
+                    </button>
+                  )}
+                  {onSaveLearnedRule && d.blocked_by && d.blocked_by.length > 0 && d.kind !== 'support' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        d.kind === 'joint'
+                          ? onSaveLearnedRule(d.blocked_by[0], d.part_no)
+                          : onSaveLearnedRule(d.part_no, d.blocked_by[0])
+                      }
+                      className="px-2 py-0.5 rounded border border-[var(--color-info-border)] bg-[var(--color-info-soft)] hover:bg-blue-100 text-[var(--color-brand)] text-[11px] font-semibold cursor-pointer"
+                      title={
+                        d.kind === 'joint'
+                          ? `Always install ${d.blocked_by[0]} before ${d.part_no}`
+                          : `Always install ${d.part_no} before ${d.blocked_by[0]}`
+                      }
+                    >
+                      Save rule
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}

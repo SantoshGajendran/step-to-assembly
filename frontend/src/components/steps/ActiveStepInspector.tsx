@@ -3,6 +3,7 @@ import { AlertTriangle, Camera, ChevronDown, ChevronUp, Lock, Wrench } from 'luc
 import type { AssemblyStep, StepCamera, StepPart, UnitChoice } from '../../types';
 import { formatDim } from '../../utils/units';
 import { PartIcon } from '../PartIcon';
+import { Badge, Button, Input } from '../ui';
 import { EXPLODE_AXES } from './constants';
 
 export interface ActiveStepInspectorProps {
@@ -154,10 +155,10 @@ export const ActiveStepInspector: React.FC<ActiveStepInspectorProps> = ({
         <button
           type="button"
           onClick={() => setMinimized((m) => !m)}
-          className="flex items-center gap-1 font-bold text-[11px] text-[#0B2A4A] hover:text-[#3F7CCB]"
+          className="flex items-center gap-1 font-bold text-[11px] text-[var(--color-brand)] hover:text-[var(--color-accent)] cursor-pointer"
         >
           {minimized ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-          Step {step.step_number} Inspector
+          Step {step.step_number} details
         </button>
         <div className="flex items-center gap-1">
           {onCaptureCamera && (
@@ -173,36 +174,33 @@ export const ActiveStepInspector: React.FC<ActiveStepInspectorProps> = ({
                   if (cam) onUpdateStep({ ...step, camera: cam });
                 }
               }}
-              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold flex items-center gap-0.5 border disabled:opacity-50 disabled:cursor-not-allowed ${
+              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold flex items-center gap-0.5 border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 step.camera
-                  ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
-                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                  ? 'bg-[var(--color-success-soft)] border-[var(--color-success-border)] text-[var(--color-success-text)]'
+                  : 'bg-[var(--color-surface)] border-[var(--color-border-strong)] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-muted)]'
               }`}
               title={
                 isLocked
-                  ? 'Unlock step to edit camera'
+                  ? 'Unlock step to edit view'
                   : step.camera
-                    ? 'Clear saved custom sheet camera'
-                    : 'Save current 3D view as sheet camera'
+                    ? 'Remove saved view'
+                    : 'Save current 3D view'
               }
             >
               <Camera size={10} />
-              {step.camera ? 'Cam ✓' : 'Cam'}
+              {step.camera ? 'Saved' : 'Save view'}
             </button>
           )}
           {isLocked && (
-            <span
-              className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300 flex items-center gap-0.5 uppercase"
-              title="Step is locked; unlock to edit"
-            >
+            <Badge tone="warning" title="Step is locked; unlock to edit">
               <Lock size={9} />
               Locked
-            </span>
+            </Badge>
           )}
           {step.source && (
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600 uppercase">
+            <Badge tone="neutral" className="uppercase text-[10px]">
               {step.source}
-            </span>
+            </Badge>
           )}
         </div>
       </div>
@@ -230,11 +228,11 @@ export const ActiveStepInspector: React.FC<ActiveStepInspectorProps> = ({
             <button
               type="button"
               onClick={() => setShowShopMeta((v) => !v)}
-              className="w-full flex items-center justify-between text-[10px] font-semibold text-[#0B2A4A]"
+              className="w-full flex items-center justify-between text-[10px] font-semibold text-[var(--color-brand)] cursor-pointer"
             >
               <span className="flex items-center gap-1">
                 <Wrench size={10} />
-                SOP Details (Tools / Torque / Safety)
+                Tools &amp; safety
               </span>
               <span>{showShopMeta ? 'Hide' : 'Edit'}</span>
             </button>
@@ -301,8 +299,8 @@ export const ActiveStepInspector: React.FC<ActiveStepInspectorProps> = ({
             )}
           </div>
 
-          <div className="font-bold text-[10px] uppercase text-slate-600 mb-1">
-            Parts &amp; Explode Vectors ({step.parts.length})
+          <div className="font-bold text-[10px] uppercase text-[var(--color-text-subtle)] mb-1">
+            Parts ({step.parts.length})
           </div>
           {selectedParts.length > 0 && !isLocked && (
             <div className="mb-1.5 p-1.5 rounded border border-blue-200 bg-blue-50/70 space-y-1">
@@ -524,13 +522,13 @@ export const ActiveStepInspector: React.FC<ActiveStepInspectorProps> = ({
                             type="button"
                             disabled={isLocked}
                             onClick={() => onSelectGizmoUnit(isGizmoActive ? null : p.unit_id)}
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border disabled:opacity-50 disabled:cursor-not-allowed ${
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                               isGizmoActive
                                 ? 'bg-[#E4572E] text-white border-[#E4572E]'
-                                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                                : 'bg-[var(--color-surface)] border-[var(--color-border-strong)] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-muted)]'
                             }`}
                           >
-                            {isGizmoActive ? '3D Gizmo On' : 'Drag 3D Arrow'}
+                            {isGizmoActive ? 'Arrow on' : 'Move in 3D'}
                           </button>
                         )}
                       </div>
@@ -612,19 +610,20 @@ export const ActiveStepInspector: React.FC<ActiveStepInspectorProps> = ({
                         )}
                       </div>
                       <div className="flex items-center gap-1">
-                        <input
-                          type="text"
+                        <Input
                           disabled={isLocked}
                           value={customVecVal}
                           onChange={(e) =>
                             setCustomVecByUnit((prev) => ({ ...prev, [p.unit_id]: e.target.value }))
                           }
-                          placeholder="dx,dy,dz"
-                          aria-label={`Custom direction vector for ${p.part_no}`}
-                          className="flex-1 px-1.5 py-0.5 text-[10px] border border-slate-300 rounded bg-white disabled:bg-slate-100"
+                          placeholder="Custom X, Y, Z"
+                          aria-label={`Custom direction for ${p.part_no}`}
+                          containerClassName="flex-1"
+                          className="min-h-7 py-0 text-[10px]"
                         />
-                        <button
-                          type="button"
+                        <Button
+                          variant="primary"
+                          size="sm"
                           disabled={isLocked}
                           onClick={() => {
                             const parts = customVecVal.split(',').map((v) => parseFloat(v.trim()));
@@ -642,10 +641,9 @@ export const ActiveStepInspector: React.FC<ActiveStepInspectorProps> = ({
                               }
                             }
                           }}
-                          className="px-1.5 py-0.5 rounded bg-[#0B2A4A] text-white text-[10px] font-semibold disabled:opacity-50"
                         >
-                          Apply Vector
-                        </button>
+                          Apply
+                        </Button>
                       </div>
                     </div>
                   )}

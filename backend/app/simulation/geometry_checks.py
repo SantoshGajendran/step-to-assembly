@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Literal, Optional
 
 import numpy as np
+from ..cad.fast_kernels import fast_segments_intersect_triangles as _fk_segments_intersect_triangles
 from scipy.spatial import cKDTree
 import trimesh
 
@@ -18,6 +19,9 @@ def _segments_intersect_triangles_vec(
     """Vectorized Moller-Trumbore segment-vs-triangle batch test (returns True on any hit)."""
     if len(seg_starts) == 0 or len(tris) == 0:
         return False
+    jit_hit = _fk_segments_intersect_triangles(seg_starts, seg_ends, tris, eps=eps)
+    if jit_hit is not None:
+        return jit_hit
     if len(seg_starts) * len(tris) > 250_000 and len(seg_starts) > 64:
         chunk = 64
         for start_i in range(0, len(seg_starts), chunk):

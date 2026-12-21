@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check } from 'lucide-react';
 import type { UpAxisChoice } from '../../types';
+import { Button, Select } from '../ui';
 
 export interface BaseSuggestion {
   unit_id: string | null;
@@ -9,6 +10,13 @@ export interface BaseSuggestion {
   instance_path?: string;
   volume_mm3?: number;
 }
+
+const UP_AXIS_OPTIONS: ReadonlyArray<{ value: UpAxisChoice; label: string }> = [
+  { value: '+Y', label: '+Y Up' },
+  { value: '+Z', label: '+Z Up' },
+  { value: '-Y', label: '-Y Up' },
+  { value: '-Z', label: '-Z Up' },
+];
 
 export const BaseAxisBanner: React.FC<{
   anchorConfirmed: boolean;
@@ -25,39 +33,66 @@ export const BaseAxisBanner: React.FC<{
   onConfirmBaseAndAxis,
   onConfirmBase,
 }) => {
+  const [selectedAxis, setSelectedAxis] = useState<UpAxisChoice>(upAxisSuggested || upAxis);
+
+  useEffect(() => {
+    setSelectedAxis(upAxisSuggested || upAxis);
+  }, [upAxis, upAxisSuggested]);
+
   if (anchorConfirmed || !baseSuggestion?.unit_id) return null;
+
   return (
-    <div className="px-2.5 py-1.5 bg-[#FBF3D5] border-b border-[#0B2A4A]/30 flex items-center justify-between gap-2">
-      <div className="min-w-0">
-        <div className="font-bold text-[#0B2A4A] truncate">Confirm base &amp; up axis</div>
-        <div className="text-[11px] text-slate-700 truncate">
-          {baseSuggestion.part_no} · {upAxisSuggested || upAxis}
+    <div className="p-2.5 rounded-lg bg-[var(--color-warning-soft)] border border-[var(--color-warning-border)] space-y-2">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="text-[12px] font-bold text-[var(--color-brand)] truncate">
+            Confirm base &amp; up direction
+          </div>
+          <div className="text-[11px] text-[var(--color-warning-text)] truncate mt-0.5">
+            Suggested base: <strong>{baseSuggestion.part_no}</strong>
+          </div>
         </div>
-      </div>
-      <div className="flex items-center gap-1 shrink-0">
-        {upAxisSuggested && <span className="sr-only">Suggested up: {upAxisSuggested}</span>}
         {onConfirmBaseAndAxis ? (
-          <button
-            type="button"
+          <Button
+            variant="primary"
+            size="sm"
             data-testid="confirm-base-btn"
-            onClick={() => onConfirmBaseAndAxis(upAxisSuggested || upAxis)}
-            className="px-2 py-1 rounded bg-[#0B2A4A] text-white font-semibold text-[11px] flex items-center gap-1 hover:bg-[#133b66]"
+            leftIcon={<Check size={12} aria-hidden="true" />}
+            onClick={() => onConfirmBaseAndAxis(selectedAxis)}
           >
-            <Check size={12} />
             Confirm
-          </button>
+          </Button>
         ) : (
-          <button
-            type="button"
+          <Button
+            variant="primary"
+            size="sm"
             data-testid="confirm-base-btn"
+            leftIcon={<Check size={12} aria-hidden="true" />}
             onClick={onConfirmBase}
-            className="px-2 py-1 rounded bg-[#0B2A4A] text-white font-semibold text-[11px] flex items-center gap-1"
           >
-            <Check size={12} />
             Confirm
-          </button>
+          </Button>
         )}
       </div>
+
+      {onConfirmBaseAndAxis && (
+        <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-text-muted)]">
+          <span>Up direction</span>
+          <Select
+            selectSize="sm"
+            aria-label="Up direction"
+            value={selectedAxis}
+            onChange={(e) => setSelectedAxis(e.target.value as UpAxisChoice)}
+            className="w-24"
+          >
+            {UP_AXIS_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </Select>
+        </label>
+      )}
     </div>
   );
 };

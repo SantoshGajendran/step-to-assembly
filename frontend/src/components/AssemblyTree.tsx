@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Search } from 'lucide-react';
 import type { AssemblyNode } from '../types';
 import { collectLeafIds, containsNodeId } from '../utils/tree';
 import { PartIcon } from './PartIcon';
+import { Input } from './ui';
 
 function matchesSearch(node: AssemblyNode, q: string): boolean {
   if (!q) return true;
@@ -76,10 +77,17 @@ const TreeNode: React.FC<{
 
   const badgeCls =
     node.node_type === 'assembly'
-      ? 'bg-[#0B2A4A] text-white'
+      ? 'bg-[var(--color-brand)] text-white'
       : node.node_type === 'subassembly'
-      ? 'bg-[#8FA9D0] text-[#0B2A4A]'
-      : 'bg-slate-200 text-slate-700';
+      ? 'bg-[var(--color-accent-soft)] text-[var(--color-brand)] border border-[var(--color-accent-border)]'
+      : 'bg-[var(--color-surface-muted)] text-[var(--color-text-muted)]';
+
+  const normalizedPart = (node.part_no || '').toLowerCase();
+  const normalizedStep = (node.step_name || '').toLowerCase().replace(/\.step$|\.stp$|\.stepasm$/, '');
+  const showStepName =
+    Boolean(node.step_name) &&
+    normalizedStep !== normalizedPart &&
+    !normalizedStep.includes(normalizedPart);
 
   return (
     <div>
@@ -95,12 +103,12 @@ const TreeNode: React.FC<{
             if (node.node_type === 'part') onSelect(node.id);
           }
         }}
-        className={`flex items-center gap-1.5 px-2 py-1 rounded cursor-pointer text-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3F7CCB] ${
+        className={`flex items-center gap-1.5 px-2 py-1 rounded cursor-pointer text-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
           isSelected
             ? 'bg-orange-100 ring-1 ring-orange-400 text-orange-950'
             : isHovered
             ? 'bg-orange-50 ring-1 ring-orange-300'
-            : 'hover:bg-slate-100'
+            : 'hover:bg-[var(--color-surface-muted)]'
         }`}
         style={{ paddingLeft: `${depth * 14 + 6}px` }}
         onMouseEnter={() => node.node_type === 'part' && onHover(node.id)}
@@ -111,7 +119,7 @@ const TreeNode: React.FC<{
         }}
       >
         {hasChildren ? (
-          <span className="text-slate-400 shrink-0">
+          <span className="text-[var(--color-text-subtle)] shrink-0">
             {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </span>
         ) : (
@@ -132,9 +140,13 @@ const TreeNode: React.FC<{
             {node.node_type === 'assembly' ? 'ASM' : 'SUB'}
           </span>
         )}
-        <span className="font-semibold text-slate-900 truncate flex-1">{node.part_no || '(unnamed)'}</span>
-        {node.step_name !== node.part_no && (
-          <span className="text-[11px] text-slate-400 truncate max-w-[110px]">{node.step_name}</span>
+        <span className="font-semibold text-[var(--color-brand)] truncate flex-1" title={node.step_name || node.part_no}>
+          {node.part_no || '(unnamed)'}
+        </span>
+        {showStepName && (
+          <span className="text-[10px] text-[var(--color-text-subtle)] truncate max-w-[96px]">
+            {node.step_name}
+          </span>
         )}
         {onAddNode && hasUnsequenced && (
           <button
@@ -143,8 +155,8 @@ const TreeNode: React.FC<{
               e.stopPropagation();
               onAddNode(node);
             }}
-            className="px-1.5 py-0.5 rounded bg-[#3F7CCB] hover:bg-[#356bb3] text-white text-[10px] font-semibold shrink-0"
-            title="Add unsequenced part(s) to the active step"
+            className="px-1.5 py-0.5 rounded bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white text-[10px] font-semibold shrink-0 cursor-pointer"
+            title="Add to active step"
           >
             +Add
           </button>
@@ -202,17 +214,17 @@ export const AssemblyTree: React.FC<{
 
   return (
     <div className="flex flex-col h-full">
-      <div className="p-2 border-b border-slate-200">
-        <div className="relative">
-          <Search size={14} className="absolute left-2.5 top-2 text-slate-400" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search part no. or STEP name..."
-            className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#3F7CCB]"
-          />
-        </div>
+      <div className="p-2 border-b border-[var(--color-border)]">
+        <Input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          onClear={() => setSearch('')}
+          clearLabel="Clear search"
+          aria-label="Search parts"
+          placeholder="Search parts..."
+          leftIcon={<Search size={13} />}
+          containerClassName="w-full"
+        />
       </div>
       <div className="flex-1 overflow-auto p-1.5">
         <TreeNode

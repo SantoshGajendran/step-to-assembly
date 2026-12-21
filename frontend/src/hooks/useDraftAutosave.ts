@@ -45,7 +45,9 @@ export function useDraftAutosave({
         undo_stack: undoStack.slice(-30).map((s) => ({ ...s })),
         redo_stack: redoStack.slice(-30).map((s) => ({ ...s })),
       };
-      void saveProjectDraft(targetHash, draftBody).catch(() => {});
+      void saveProjectDraft(targetHash, draftBody).catch((err) => {
+        console.warn('Draft autosave failed:', err);
+      });
     }, 2500);
     return () => window.clearTimeout(timer);
   }, [
