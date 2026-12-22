@@ -500,7 +500,7 @@ def match_recorded_sequence(
                             "part_no": node.part_no or p.part_no,
                             "step_name": node.step_name or p.step_name,
                             "instance_path": node.instance_path,
-                            "volume_mm3": float(node.volume_mm3 or getattr(sp, "volume_mm3", 0.0) or 0.0),
+                            "volume_mm3": float(node.volume_mm3 or getattr(p, "volume_mm3", 0.0) or 0.0),
                         }
                     )
                 )
