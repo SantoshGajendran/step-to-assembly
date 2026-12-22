@@ -215,13 +215,116 @@ export const ActiveStepInspector: React.FC<ActiveStepInspectorProps> = ({
             aria-label="Step title"
             className="w-full px-2 py-1 text-xs font-bold text-[#0B2A4A] border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB] disabled:bg-slate-100 disabled:text-slate-500"
           />
+          <div className="flex items-center justify-between gap-1 mb-1">
+            <span className="text-[10px] font-semibold text-[var(--color-text-muted)]">
+              Work instruction
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={isLocked || step.parts.length === 0}
+              onClick={() => {
+                if (isLocked || step.parts.length === 0) return;
+                const humanDir = (v: number[]) => {
+                  if (!v || v.length !== 3) return '';
+                  const ax = [0, 1, 2].reduce((best, i) => (Math.abs(v[i]) > Math.abs(v[best]) ? i : best), 0);
+                  if (Math.abs(v[ax]) < 0.7) {
+                    return `angled (${v.map((n) => (n >= 0 ? `+${n.toFixed(2)}` : n.toFixed(2))).join(', ')})`;
+                  }
+                  const key = `${ax}:${v[ax] >= 0 ? 1 : -1}`;
+                  const map: Record<string, string> = {
+                    '0:1': 'from the right (+X)',
+                    '0:-1': 'from the left (-X)',
+                    '1:1': 'from the top (+Y)',
+                    '1:-1': 'from the bottom (-Y)',
+                    '2:1': 'from the front (+Z)',
+                    '2:-1': 'from the rear (-Z)',
+                  };
+                  return map[key] ?? '';
+                };
+                const opKind = step.operation || 'place';
+                const verb =
+                  opKind === 'fasten'
+                    ? 'Fasten'
+                    : opKind === 'torque'
+                    ? 'Torque'
+                    : opKind === 'close'
+                    ? 'Close & latch'
+                    : 'Place';
+                const seatPhrase =
+                  opKind === 'fasten' || opKind === 'torque'
+                    ? 'tight without cross-threading.'
+                    : 'until flush.';
+                const counts = new Map<
+                  string,
+                  { partNo: string; dir: string; dist: number; role: string; isSub: boolean; qty: number; manual: boolean }
+                >();
+                for (const p of step.parts) {
+                  const dir = humanDir(p.remove_dir);
+                  const role = (p.role || '').trim();
+                  const dist = Math.round(p.explode_dist || 0);
+                  const k = `${p.part_no}|${dir}|${role}`;
+                  const cur = counts.get(k);
+                  if (cur) {
+                    cur.qty += 1;
+                    cur.manual = cur.manual || Boolean(p.manual_insertion);
+                  } else {
+                    counts.set(k, {
+                      partNo: p.part_no,
+                      dir,
+                      dist,
+                      role,
+                      isSub: p.node_type === 'subassembly',
+                      qty: 1,
+                      manual: Boolean(p.manual_insertion),
+                    });
+                  }
+                }
+                const lines: string[] = [];
+                let i = 1;
+                for (const item of counts.values()) {
+                  const q = item.qty > 1 ? `${item.qty}× ` : '';
+                  const typeLbl = item.isSub ? ' sub-assembly' : '';
+                  const roleLbl = item.role ? ` (${item.role})` : '';
+                  const moveTxt =
+                    item.dir && item.dist > 0
+                      ? ` ${item.dir}, slide in ${item.dist} mm ${seatPhrase}`
+                      : item.dir
+                      ? ` ${item.dir}, seat ${seatPhrase}`
+                      : `, seat ${seatPhrase}`;
+                  const manualNote = item.manual ? ' [Manual fit]' : '';
+                  lines.push(`${i}. ${verb} ${q}${item.partNo}${typeLbl}${roleLbl}${moveTxt}${manualNote}`);
+                  i += 1;
+                }
+                if (step.requires_loose_fit) {
+                  lines.push('Keep fasteners loose until alignment is confirmed.');
+                }
+                if (step.gate_check) {
+                  lines.push(`Check: ${step.gate_check}. Verify flush fit with no visible gap.`);
+                } else {
+                  lines.push('Check: Verify all parts are seated flush with no visible gap.');
+                }
+                if (step.safety_warning) {
+                  lines.push(`SAFETY: ${step.safety_warning}`);
+                }
+                if (step.parts.some((p) => p.collision_free === false && !p.manual_insertion)) {
+                  lines.push('WARNING: Clearance interlock flagged — verify path in 3D before assembly.');
+                }
+                onUpdateStep({ ...step, source: 'manual', notes: lines.join('\n') });
+              }}
+              className="!h-auto !px-1.5 !py-0.5 !text-[10px]"
+              title="Auto-draft numbered operator instructions from this step's parts, directions, tools, and checks"
+            >
+              Auto-write
+            </Button>
+          </div>
           <textarea
-            rows={2}
+            rows={7}
             value={step.notes}
             disabled={isLocked}
             onChange={(e) => onUpdateStep({ ...step, source: 'manual', notes: e.target.value })}
             aria-label="Step notes"
-            className="w-full px-2 py-1 text-[11px] text-slate-700 border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB] disabled:bg-slate-100 disabled:text-slate-500"
+            className="w-full px-2 py-1 text-[11px] text-slate-700 border border-slate-200 rounded-md mb-1.5 focus:outline-none focus:border-[#3F7CCB] disabled:bg-slate-100 disabled:text-slate-500 leading-snug"
           />
 
           <div className="mb-2 border border-slate-200 rounded-md bg-slate-50/70 px-2 py-1">

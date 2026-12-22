@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Eye } from 'lucide-react';
+import { Button, Select } from '../ui';
 import type { JointSpec, SequenceConstraint, SequenceDiagnosticIssue } from '../../types';
 
 export interface SequenceTriagePanelProps {
@@ -15,6 +16,12 @@ export interface SequenceTriagePanelProps {
   onAutoFixSequence?: () => void;
   onAcceptManual?: (stepNumber: number, unitId: string, reason?: string | null) => void;
   onJumpToDiagnostic?: (stepNumber: number, partNo?: string, blockedByIds?: string[]) => void;
+  onIgnoreDiagnostic?: (issueKey: string) => void;
+  onMoveDiagnosticPart?: (fromStepNumber: number, unitId: string, targetStepNumber: number | 'new_after') => void;
+  onSetDiagnosticPartDir?: (stepNumber: number, unitId: string, dir: [number, number, number]) => void;
+  availableStepNumbers?: number[];
+  ignoredIssueKeys?: string[];
+  onRestoreIgnoredIssue?: (issueKey: string) => void;
   onDismissWarnings?: () => void;
   joints?: JointSpec[];
   onConfirmJointGroup?: (groupKey: string, confirmed: boolean) => void;
@@ -39,6 +46,12 @@ export const SequenceTriagePanel: React.FC<SequenceTriagePanelProps> = ({
   onAutoFixSequence,
   onAcceptManual,
   onJumpToDiagnostic,
+  onIgnoreDiagnostic,
+  onMoveDiagnosticPart,
+  onSetDiagnosticPartDir,
+  availableStepNumbers = [],
+  ignoredIssueKeys = [],
+  onRestoreIgnoredIssue,
   onDismissWarnings,
   joints = [],
   onConfirmJointGroup,
@@ -50,6 +63,7 @@ export const SequenceTriagePanel: React.FC<SequenceTriagePanelProps> = ({
   advancedMode = false,
 }) => {
   const [showAllDiags, setShowAllDiags] = useState(false);
+  const [showIgnored, setShowIgnored] = useState(false);
   const [showRungs, setShowRungs] = useState(false);
   const [showJoints, setShowJoints] = useState(false);
   const [showBlocking, setShowBlocking] = useState(false);
@@ -80,7 +94,18 @@ export const SequenceTriagePanel: React.FC<SequenceTriagePanelProps> = ({
   }, [joints]);
   const confirmedJointsCount = joints.filter((j) => j.confirmed).length;
 
-  const unresolved = diagnostics.filter((d) => d.severity !== 'info');
+  const ignoredSet = useMemo(() => new Set(ignoredIssueKeys), [ignoredIssueKeys]);
+  const issueKeyOf = (d: SequenceDiagnosticIssue) =>
+    `issue:${d.issue_id || `${d.kind}:${d.step_number}:${d.unit_id || d.part_no}`}`;
+  const activeDiagnostics = useMemo(
+    () => diagnostics.filter((d) => !ignoredSet.has(issueKeyOf(d))),
+    [diagnostics, ignoredSet]
+  );
+  const ignoredDiagnostics = useMemo(
+    () => diagnostics.filter((d) => ignoredSet.has(issueKeyOf(d))),
+    [diagnostics, ignoredSet]
+  );
+  const unresolved = activeDiagnostics.filter((d) => d.severity !== 'info');
   const hasContent =
     Boolean(validationNote) ||
     actionWarnings.length > 0 ||
@@ -95,7 +120,15 @@ export const SequenceTriagePanel: React.FC<SequenceTriagePanelProps> = ({
   if (!hasContent) return null;
 
   const isClean = unresolved.length === 0 && actionWarnings.length === 0;
-  const visibleDiags = showAllDiags ? diagnostics : diagnostics.slice(0, 6);
+  const visibleDiags = showAllDiags ? activeDiagnostics : activeDiagnostics.slice(0, 6);
+  const dirButtons: { label: string; dir: [number, number, number] }[] = [
+    { label: '+X', dir: [1, 0, 0] },
+    { label: '-X', dir: [-1, 0, 0] },
+    { label: '+Y', dir: [0, 1, 0] },
+    { label: '-Y', dir: [0, -1, 0] },
+    { label: '+Z', dir: [0, 0, 1] },
+    { label: '-Z', dir: [0, 0, -1] },
+  ];
   const hasAdvancedData =
     rungSummary.length > 0 ||
     learnedRules.length > 0 ||
@@ -199,9 +232,21 @@ export const SequenceTriagePanel: React.FC<SequenceTriagePanelProps> = ({
             return (
               <div
                 key={`${d.issue_id || d.unit_id}-${idx}`}
-                className="bg-white rounded-md border border-[var(--color-border)] p-2 space-y-1.5"
+                className="bg-white rounded-md border border-[var(--color-border)] hover:border-[var(--color-accent)] p-2 space-y-1.5 transition-colors"
               >
-                <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                <div
+                  role={onJumpToDiagnostic ? 'button' : undefined}
+                  tabIndex={onJumpToDiagnostic ? 0 : undefined}
+                  onClick={() => onJumpToDiagnostic?.(d.step_number, d.part_no, d.blocked_by_ids)}
+                  onKeyDown={(e) => {
+                    if ((e.key === 'Enter' || e.key === ' ') && onJumpToDiagnostic) {
+                      e.preventDefault();
+                      onJumpToDiagnostic(d.step_number, d.part_no, d.blocked_by_ids);
+                    }
+                  }}
+                  className={`flex items-center gap-1.5 flex-wrap min-w-0 ${onJumpToDiagnostic ? 'cursor-pointer' : ''}`}
+                  title={onJumpToDiagnostic ? 'Click to preview part and blocker(s) in 3D' : undefined}
+                >
                   <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase border shrink-0 ${sevClass}`}>
                     {kindLabel}
                   </span>
@@ -275,18 +320,115 @@ export const SequenceTriagePanel: React.FC<SequenceTriagePanelProps> = ({
                       Save rule
                     </button>
                   )}
+                  {onIgnoreDiagnostic && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => onIgnoreDiagnostic(issueKeyOf(d))}
+                      className="!h-auto !px-2 !py-0.5 !text-[11px]"
+                      title="Ignore this warning (can be restored below)"
+                    >
+                      Ignore
+                    </Button>
+                  )}
                 </div>
+                {(onSetDiagnosticPartDir || onMoveDiagnosticPart) && d.unit_id && (
+                  <div className="flex items-center justify-between gap-1.5 flex-wrap pt-1 border-t border-[var(--color-border)]">
+                    {onSetDiagnosticPartDir && (
+                      <div className="flex items-center gap-0.5" title="Change insertion direction and check live in 3D">
+                        {dirButtons.map((btn) => (
+                          <Button
+                            key={btn.label}
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              onJumpToDiagnostic?.(d.step_number, d.part_no, d.blocked_by_ids);
+                              onSetDiagnosticPartDir(d.step_number, d.unit_id, btn.dir);
+                            }}
+                            className="!h-auto !px-1.5 !py-0.5 !text-[10px]"
+                          >
+                            {btn.label}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+                    {onMoveDiagnosticPart && availableStepNumbers.length > 0 && (
+                      <Select
+                        selectSize="sm"
+                        aria-label={`Move ${d.part_no} to step`}
+                        value=""
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (!val) return;
+                          onMoveDiagnosticPart(
+                            d.step_number,
+                            d.unit_id,
+                            val === 'new_after' ? 'new_after' : Number(val)
+                          );
+                        }}
+                        className="min-w-[120px] !text-[10px]"
+                        title="Move this part to another step or split into a new step"
+                      >
+                        <option value="">Move to step...</option>
+                        <option value="new_after">+ New step after S{d.step_number}</option>
+                        {availableStepNumbers
+                          .filter((sn) => sn !== d.step_number)
+                          .map((sn) => (
+                            <option key={sn} value={sn}>
+                              Move to S{sn}
+                            </option>
+                          ))}
+                      </Select>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}
-          {diagnostics.length > 6 && (
+          {activeDiagnostics.length > 6 && (
             <button
               type="button"
               onClick={() => setShowAllDiags((v) => !v)}
               className="w-full py-0.5 text-[11px] font-semibold text-[#3F7CCB] hover:underline"
             >
-              {showAllDiags ? 'Show fewer issues' : `Show all ${diagnostics.length} issues`}
+              {showAllDiags ? 'Show fewer issues' : `Show all ${activeDiagnostics.length} issues`}
             </button>
+          )}
+          {ignoredDiagnostics.length > 0 && (
+            <div className="pt-1 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setShowIgnored((v) => !v)}
+                className="text-[11px] font-semibold text-slate-600 hover:underline flex items-center gap-1"
+              >
+                {showIgnored ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                {ignoredDiagnostics.length} ignored warning{ignoredDiagnostics.length === 1 ? '' : 's'}
+              </button>
+              {showIgnored && (
+                <div className="mt-1 space-y-1">
+                  {ignoredDiagnostics.map((d, idx) => (
+                    <div
+                      key={`ign-${d.issue_id || d.unit_id}-${idx}`}
+                      className="flex items-center justify-between gap-2 text-[10px] bg-slate-50 rounded px-2 py-1 border border-slate-200"
+                    >
+                      <span className="truncate">
+                        S{d.step_number} {d.part_no} ({d.kind})
+                      </span>
+                      {onRestoreIgnoredIssue && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => onRestoreIgnoredIssue(issueKeyOf(d))}
+                          className="!h-auto !px-1.5 !py-0.5 !text-[10px] shrink-0"
+                        >
+                          Restore
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}

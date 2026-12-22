@@ -116,6 +116,7 @@ export function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [prevMode, setPrevMode] = useState<'grey' | 'transparent'>('grey');
   const [explodeFactor, setExplodeFactor] = useState(1.0);
+  const [pickExplodeFactor, setPickExplodeFactor] = useState(0);
   const [pendingUpAxisFrom, setPendingUpAxisFrom] = useState<UpAxisChoice | null>(null);
   const [projectFilter, setProjectFilter] = useState('');
   const [showSettings, setShowSettings] = useState(false);
@@ -1881,6 +1882,97 @@ export function App() {
     setSaveMsg(`Accepted manual insertion for ${acceptedPartNo || 'part'} (documented in SOP notes)`);
   };
 
+  const handleIgnoreDiagnostic = (issueKey: string) => {
+    if (!result || !issueKey) return;
+    const prev = result.settings.ignored_qa_keys ?? [];
+    if (prev.includes(issueKey)) return;
+    updateSettings({ ignored_qa_keys: [...prev, issueKey] });
+    setSaveMsg('Warning ignored (can be restored under Ignored warnings)');
+  };
+
+  const handleRestoreIgnoredIssue = (issueKey: string) => {
+    if (!result || !issueKey) return;
+    const prev = result.settings.ignored_qa_keys ?? [];
+    updateSettings({ ignored_qa_keys: prev.filter((k) => k !== issueKey) });
+  };
+
+  const handleSetDiagnosticPartDir = (
+    stepNumber: number,
+    unitId: string,
+    dir: [number, number, number]
+  ) => {
+    if (!result) return;
+    const stepIdx = activeSteps.findIndex((s) => s.step_number === stepNumber);
+    if (stepIdx < 0) return;
+    const nextSteps = activeSteps.map((st, idx) => {
+      if (idx !== stepIdx) return st;
+      return {
+        ...st,
+        source: 'manual' as const,
+        parts: st.parts.map((p) =>
+          p.unit_id === unitId
+            ? { ...p, remove_dir: dir, explode_override: true, collision_checked: false, collision_free: false }
+            : p
+        ),
+      };
+    });
+    updateActiveSteps(nextSteps);
+    setSelectedGizmoUnitId(unitId);
+    runLivePathCheck(result.file_hash, nextSteps, stepIdx, unitId, dir);
+    setSaveMsg(`Updated direction for ${unitId} in S${stepNumber} (checking path in 3D)`);
+  };
+
+  const handleMoveDiagnosticPart = (
+    fromStepNumber: number,
+    unitId: string,
+    targetStepNumber: number | 'new_after'
+  ) => {
+    if (!result) return;
+    const srcIdx = activeSteps.findIndex((s) => s.step_number === fromStepNumber);
+    if (srcIdx < 0) return;
+    const srcStep = activeSteps[srcIdx];
+    const partToMove = srcStep.parts.find((p) => p.unit_id === unitId);
+    if (!partToMove) return;
+
+    let working = activeSteps.map((st, idx) =>
+      idx === srcIdx ? { ...st, source: 'manual' as const, parts: st.parts.filter((p) => p.unit_id !== unitId) } : st
+    );
+    let nextActiveIdx = srcIdx;
+    if (targetStepNumber === 'new_after') {
+      const insertAt = Math.min(working.length, srcIdx + 1);
+      const newStep: AssemblyStep = {
+        ...srcStep,
+        step_number: insertAt + 1,
+        title: `Step ${insertAt + 1} - Split from S${fromStepNumber}`,
+        parts: [partToMove],
+        source: 'manual',
+        locked: false,
+      };
+      working = [...working.slice(0, insertAt), newStep, ...working.slice(insertAt)];
+      nextActiveIdx = insertAt;
+    } else {
+      const dstIdx = working.findIndex((s) => s.step_number === targetStepNumber);
+      if (dstIdx < 0) return;
+      working = working.map((st, idx) =>
+        idx === dstIdx ? { ...st, source: 'manual' as const, parts: [...st.parts, partToMove] } : st
+      );
+      nextActiveIdx = dstIdx;
+    }
+    const cleaned = working
+      .filter((st) => st.parts.length > 0 || st.locked)
+      .map((st, idx) => ({ ...st, step_number: idx + 1 }));
+    updateActiveSteps(cleaned);
+    setActiveStepIdx(Math.min(Math.max(0, nextActiveIdx), Math.max(0, cleaned.length - 1)));
+    setHighlightedLeafIds(new Set(partToMove.leaf_ids));
+    setSelectedId(partToMove.leaf_ids[0] ?? null);
+    setFitSelectedSeq((s) => s + 1);
+    setSaveMsg(
+      targetStepNumber === 'new_after'
+        ? `Split ${partToMove.part_no} into a new step after S${fromStepNumber}`
+        : `Moved ${partToMove.part_no} from S${fromStepNumber} to S${targetStepNumber}`
+    );
+  };
+
   const handleConfirmJointGroup = (groupKey: string, confirmed: boolean) => {
     if (!result) return;
     const baseJoints = detectedJoints.length > 0 ? detectedJoints : result.settings.joints ?? [];
@@ -3225,6 +3317,12 @@ export function App() {
                             void handleAutoRecord(mode, granularity, undefined, undefined, strat)
                           }
                           onGroupFastener={handleGroupFastener}
+                          onPreviewCluster={(leafIds) => {
+                            if (!leafIds.length) return;
+                            setHighlightedLeafIds(new Set(leafIds));
+                            setSelectedId(leafIds[0]);
+                            setFitSelectedSeq((s) => s + 1);
+                          }}
                           onWatchPlayback={() => {
                             setRecordMode(false);
                             setBuildPlaybackMode(true);
@@ -3320,6 +3418,12 @@ export function App() {
                           }}
                           onAcceptManual={handleAcceptManualInsertion}
                           onJumpToDiagnostic={jumpToWarningTarget}
+                          onIgnoreDiagnostic={handleIgnoreDiagnostic}
+                          onRestoreIgnoredIssue={handleRestoreIgnoredIssue}
+                          ignoredIssueKeys={result.settings.ignored_qa_keys ?? []}
+                          onMoveDiagnosticPart={handleMoveDiagnosticPart}
+                          onSetDiagnosticPartDir={handleSetDiagnosticPartDir}
+                          availableStepNumbers={activeSteps.map((s) => s.step_number)}
                           onDismissWarnings={() => {
                             setAutoRecordWarnings([]);
                             setRungSummary([]);
@@ -3415,6 +3519,7 @@ export function App() {
                 previousLeafIds={previousLeafIds}
                 prevMode={prevMode}
                 explodeFactor={explodeFactor}
+                pickExplodeFactor={pickExplodeFactor}
                 hoveredId={hoveredId}
                 selectedId={selectedId}
                 hiddenLeafIds={hiddenLeafIds}
@@ -3530,6 +3635,8 @@ export function App() {
                       showGhosts,
                       xrayMode,
                       hasSelection: Boolean(selectedId || selectedSeqUnitId),
+                      pickExplodeFactor,
+                      onChangePickExplode: setPickExplodeFactor,
                       onChangeSelectionLevel: setSelectionLevel,
                       onToggleMatchGeometry: () => setMatchIdenticalByGeometry((v) => !v),
                       onToggleGhosts: () => setShowGhosts((v) => !v),

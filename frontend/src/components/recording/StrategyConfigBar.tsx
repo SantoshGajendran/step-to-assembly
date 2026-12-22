@@ -44,6 +44,7 @@ export const StrategyConfigBar: React.FC<{
   onAutoRecord: (mode: 'full' | 'remaining', granularity: AutoRecordGranularity, strategyOverride?: SequenceStrategyChoice) => void;
   onStopUseBestAutoRecord?: () => void;
   onGroupFastener: (partNo: string) => void;
+  onPreviewCluster?: (leafIds: string[]) => void;
   onWatchPlayback: () => void;
 }> = ({
   advancedMode,
@@ -72,6 +73,7 @@ export const StrategyConfigBar: React.FC<{
   onAutoRecord,
   onStopUseBestAutoRecord,
   onGroupFastener,
+  onPreviewCluster,
   onWatchPlayback,
 }) => (
   <div className="rounded-lg bg-[var(--color-surface)] border border-[var(--color-border)] p-2 space-y-2">
@@ -143,7 +145,11 @@ export const StrategyConfigBar: React.FC<{
       </button>
     </div>
 
-    <HardwareClusterCard clusters={fastenerSuggestions} onGroupFastener={onGroupFastener} />
+    <HardwareClusterCard
+      clusters={fastenerSuggestions}
+      onGroupFastener={onGroupFastener}
+      onPreviewCluster={onPreviewCluster}
+    />
 
     {showAutoSetup && (
       <div className="pt-2 border-t border-[var(--color-border)] space-y-2">

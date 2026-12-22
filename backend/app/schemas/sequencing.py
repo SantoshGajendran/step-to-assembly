@@ -184,6 +184,7 @@ class RecordedSequence(BaseModel):
     base_instance_path: Optional[str] = None
     updated_at: Optional[str] = None
     raw_steps: list[AssemblyStep] = Field(default_factory=list)
+    raw_steps_ref: Optional[str] = None
     provenance: Optional[SequenceProvenance] = None
 
 

@@ -471,6 +471,78 @@ def _materialize_steps_from_order(
         elif not step_dict.get("station") and bearing_units and any(i in bearing_units for i in step_indices):
             step_dict["station"] = "Press-fit station"
 
+        # Generate concise, scannable, operator-ready work instructions from verified step data
+        # (no filler boilerplate, no duplicate verbs, no fabricated torque values).
+        def _human_dir(vec: list[float]) -> str:
+            if not vec or len(vec) != 3:
+                return ""
+            ax_i = max(range(3), key=lambda k: abs(vec[k]))
+            if abs(vec[ax_i]) < 0.7:
+                return f"angled ({vec[0]:+.2f}, {vec[1]:+.2f}, {vec[2]:+.2f})"
+            labels = {
+                (0, 1): "from the right (+X)",
+                (0, -1): "from the left (-X)",
+                (1, 1): "from the top (+Y)",
+                (1, -1): "from the bottom (-Y)",
+                (2, 1): "from the front (+Z)",
+                (2, -1): "from the rear (-Z)",
+            }
+            return labels.get((ax_i, 1 if vec[ax_i] >= 0 else -1), "")
+
+        op_kind = str(step_dict.get("operation") or "place")
+        action_verb = {
+            "fasten": "Fasten",
+            "torque": "Torque",
+            "close": "Close & latch",
+        }.get(op_kind, "Place")
+        seat_phrase = (
+            "tight without cross-threading."
+            if op_kind in ("fasten", "torque")
+            else "until flush."
+        )
+
+        # Preserve order of first appearance grouped by (part_no, direction, role)
+        grouped_actions: dict[tuple[str, str, str], dict] = {}
+        for sp_d in step_parts:
+            pno = str(sp_d["part_no"])
+            d_txt = _human_dir(sp_d.get("remove_dir") or [])
+            role_txt = str(sp_d.get("role") or "").strip()
+            key = (pno, d_txt, role_txt)
+            if key in grouped_actions:
+                grouped_actions[key]["qty"] += 1
+            else:
+                grouped_actions[key] = {
+                    "part_no": pno,
+                    "dir": d_txt,
+                    "role": role_txt,
+                    "dist": round(float(sp_d.get("explode_dist") or 0.0)),
+                    "is_sub": sp_d.get("node_type") == "subassembly",
+                    "qty": 1,
+                }
+
+        lines: list[str] = []
+        for idx_a, it in enumerate(grouped_actions.values(), start=1):
+            qty_txt = f"{it['qty']}x " if it["qty"] > 1 else ""
+            sub_txt = " sub-assembly" if it["is_sub"] else ""
+            role_txt = f" ({it['role']})" if it["role"] else ""
+            if it["dir"] and it["dist"] > 0:
+                move_txt = f" {it['dir']}, slide in {it['dist']} mm {seat_phrase}"
+            elif it["dir"]:
+                move_txt = f" {it['dir']}, seat {seat_phrase}"
+            else:
+                move_txt = f", seat {seat_phrase}"
+            lines.append(f"{idx_a}. {action_verb} {qty_txt}{it['part_no']}{sub_txt}{role_txt}{move_txt}")
+
+        if matched_bc is not None:
+            lines.append("Sequence: Tighten bolt circle in alternating star pattern (snug pass, then final).")
+        if step_dict.get("gate_check"):
+            lines.append(f"Check: {step_dict['gate_check']}. Verify flush fit with no visible gap.")
+        else:
+            lines.append("Check: Verify all parts are seated flush with no visible gap.")
+        if any_blocked:
+            lines.append("WARNING: Clearance interlock detected — verify path in 3D before assembly.")
+        step_dict["notes"] = "\n".join(lines)
+
         steps.append(step_dict)
     return steps
 

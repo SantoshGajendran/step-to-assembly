@@ -1,28 +1,48 @@
 import React from 'react';
+import { Eye } from 'lucide-react';
+import { Button } from '../ui';
 
 export const HardwareClusterCard: React.FC<{
   clusters: Array<{ part_no: string; mesh_id: string; count: number; leaf_ids: string[] }>;
   onGroupFastener: (partNo: string) => void;
-}> = ({ clusters, onGroupFastener }) => {
+  onPreviewCluster?: (leafIds: string[]) => void;
+}> = ({ clusters, onGroupFastener, onPreviewCluster }) => {
   if (clusters.length === 0) return null;
   return (
     <div className="space-y-1">
-      {clusters.slice(0, 2).map((cluster) => (
+      {clusters.slice(0, 4).map((cluster) => (
         <div
           key={`${cluster.part_no}-${cluster.mesh_id}`}
-          className="flex items-center justify-between gap-2 px-2 py-1 rounded-md border border-amber-200 bg-amber-50/80 text-[10.5px]"
+          className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-md border border-[var(--color-warning-border)] bg-[var(--color-warning-soft)] text-[10.5px]"
         >
-          <span className="text-amber-950 font-medium truncate" title={`${cluster.count} × ${cluster.part_no} spread across steps`}>
+          <span
+            className={`text-[var(--color-warning-text)] font-medium truncate flex-1 ${onPreviewCluster ? 'cursor-pointer hover:underline' : ''}`}
+            title={`${cluster.count} × ${cluster.part_no} spread across steps (click to highlight in 3D)`}
+            onClick={() => onPreviewCluster?.(cluster.leaf_ids)}
+          >
             {cluster.count}× {cluster.part_no} ungrouped
           </span>
-          <button
-            type="button"
+          {onPreviewCluster && (
+            <Button
+              variant="secondary"
+              size="sm"
+              leftIcon={<Eye size={10} />}
+              onClick={() => onPreviewCluster(cluster.leaf_ids)}
+              className="!h-auto !px-1.5 !py-0.5 !text-[10px] shrink-0"
+              title="Highlight these identical parts in 3D before grouping"
+            >
+              Show
+            </Button>
+          )}
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => onGroupFastener(cluster.part_no)}
-            className="px-2 py-0.5 rounded bg-white border border-amber-300 hover:bg-amber-100 font-bold text-[#0B2A4A] shrink-0"
-            title="Move identical loose fasteners into one sequence step"
+            className="!h-auto !px-2 !py-0.5 !text-[10px] font-bold shrink-0"
+            title="Move identical loose parts into one sequence step"
           >
             Group
-          </button>
+          </Button>
         </div>
       ))}
     </div>

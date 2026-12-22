@@ -385,7 +385,114 @@ def _build_numba_kernels():
         if n_segs == 0 or n_tris == 0:
             return False
 
-        # Precompute triangle AABBs once
+        # Compute global overlap AABB first to reject non-overlapping geometry in O(n)
+        gs_lo0, gs_lo1, gs_lo2 = 1e300, 1e300, 1e300
+        gs_hi0, gs_hi1, gs_hi2 = -1e300, -1e300, -1e300
+        for s_i in range(n_segs):
+            ox, oy, oz = seg_starts[s_i, 0], seg_starts[s_i, 1], seg_starts[s_i, 2]
+            ex, ey, ez = seg_ends[s_i, 0], seg_ends[s_i, 1], seg_ends[s_i, 2]
+            x0 = ox if ox < ex else ex
+            x1 = ox if ox > ex else ex
+            y0 = oy if oy < ey else ey
+            y1 = oy if oy > ey else ey
+            z0 = oz if oz < ez else ez
+            z1 = oz if oz > ez else ez
+            if x0 < gs_lo0:
+                gs_lo0 = x0
+            if x1 > gs_hi0:
+                gs_hi0 = x1
+            if y0 < gs_lo1:
+                gs_lo1 = y0
+            if y1 > gs_hi1:
+                gs_hi1 = y1
+            if z0 < gs_lo2:
+                gs_lo2 = z0
+            if z1 > gs_hi2:
+                gs_hi2 = z1
+        gs_lo0 -= eps
+        gs_lo1 -= eps
+        gs_lo2 -= eps
+        gs_hi0 += eps
+        gs_hi1 += eps
+        gs_hi2 += eps
+
+        gt_lo0, gt_lo1, gt_lo2 = 1e300, 1e300, 1e300
+        gt_hi0, gt_hi1, gt_hi2 = -1e300, -1e300, -1e300
+        for t_i in range(n_tris):
+            for v_i in range(3):
+                vx, vy, vz = tris[t_i, v_i, 0], tris[t_i, v_i, 1], tris[t_i, v_i, 2]
+                if vx < gt_lo0:
+                    gt_lo0 = vx
+                if vx > gt_hi0:
+                    gt_hi0 = vx
+                if vy < gt_lo1:
+                    gt_lo1 = vy
+                if vy > gt_hi1:
+                    gt_hi1 = vy
+                if vz < gt_lo2:
+                    gt_lo2 = vz
+                if vz > gt_hi2:
+                    gt_hi2 = vz
+        gt_lo0 -= eps
+        gt_lo1 -= eps
+        gt_lo2 -= eps
+        gt_hi0 += eps
+        gt_hi1 += eps
+        gt_hi2 += eps
+
+        ov_lo0 = gs_lo0 if gs_lo0 > gt_lo0 else gt_lo0
+        ov_hi0 = gs_hi0 if gs_hi0 < gt_hi0 else gt_hi0
+        if ov_hi0 < ov_lo0:
+            return False
+        ov_lo1 = gs_lo1 if gs_lo1 > gt_lo1 else gt_lo1
+        ov_hi1 = gs_hi1 if gs_hi1 < gt_hi1 else gt_hi1
+        if ov_hi1 < ov_lo1:
+            return False
+        ov_lo2 = gs_lo2 if gs_lo2 > gt_lo2 else gt_lo2
+        ov_hi2 = gs_hi2 if gs_hi2 < gt_hi2 else gt_hi2
+        if ov_hi2 < ov_lo2:
+            return False
+
+        # Collect only segments touching the mutual overlap AABB and sort by sx_lo for sweep-and-prune
+        keep_seg = np.empty(n_segs, dtype=np.int64)
+        keep_sx_lo = np.empty(n_segs, dtype=np.float64)
+        m_segs = 0
+        for s_i in range(n_segs):
+            ox, oy, oz = seg_starts[s_i, 0], seg_starts[s_i, 1], seg_starts[s_i, 2]
+            ex, ey, ez = seg_ends[s_i, 0], seg_ends[s_i, 1], seg_ends[s_i, 2]
+            sx_lo = ox if ox < ex else ex
+            sx_hi = ox if ox > ex else ex
+            if sx_hi < ov_lo0 or sx_lo > ov_hi0:
+                continue
+            sy_lo = oy if oy < ey else ey
+            sy_hi = oy if oy > ey else ey
+            if sy_hi < ov_lo1 or sy_lo > ov_hi1:
+                continue
+            sz_lo = oz if oz < ez else ez
+            sz_hi = oz if oz > ez else ez
+            if sz_hi < ov_lo2 or sz_lo > ov_hi2:
+                continue
+            keep_seg[m_segs] = s_i
+            keep_sx_lo[m_segs] = sx_lo
+            m_segs += 1
+        if m_segs == 0:
+            return False
+
+        order = np.argsort(keep_sx_lo[:m_segs])
+        s_idx_sorted = keep_seg[order]
+        s_lo_sorted = keep_sx_lo[order]
+        s_max_hi = -1e300
+        s_hi_sorted = np.empty(m_segs, dtype=np.float64)
+        for k in range(m_segs):
+            si = s_idx_sorted[k]
+            ox = seg_starts[si, 0]
+            ex = seg_ends[si, 0]
+            hi = ox if ox > ex else ex
+            s_hi_sorted[k] = hi
+            if hi > s_max_hi:
+                s_max_hi = hi
+
+        # Sweep-and-prune over sorted segments (breaks early when sx_lo > tx_hi)
         for t_i in range(n_tris):
             x0, y0, z0 = tris[t_i, 0, 0], tris[t_i, 0, 1], tris[t_i, 0, 2]
             x1, y1, z1 = tris[t_i, 1, 0], tris[t_i, 1, 1], tris[t_i, 1, 2]
@@ -396,35 +503,42 @@ def _build_numba_kernels():
             tx_hi = x0 if x0 > x1 else x1
             if x2 > tx_hi:
                 tx_hi = x2
+            tx_lo -= eps
+            tx_hi += eps
+            if tx_hi < ov_lo0 or tx_lo > ov_hi0 or tx_lo > s_max_hi:
+                continue
             ty_lo = y0 if y0 < y1 else y1
             if y2 < ty_lo:
                 ty_lo = y2
             ty_hi = y0 if y0 > y1 else y1
             if y2 > ty_hi:
                 ty_hi = y2
+            ty_lo -= eps
+            ty_hi += eps
+            if ty_hi < ov_lo1 or ty_lo > ov_hi1:
+                continue
             tz_lo = z0 if z0 < z1 else z1
             if z2 < tz_lo:
                 tz_lo = z2
             tz_hi = z0 if z0 > z1 else z1
             if z2 > tz_hi:
                 tz_hi = z2
-            tx_lo -= eps
-            tx_hi += eps
-            ty_lo -= eps
-            ty_hi += eps
             tz_lo -= eps
             tz_hi += eps
+            if tz_hi < ov_lo2 or tz_lo > ov_hi2:
+                continue
 
             e1x, e1y, e1z = x1 - x0, y1 - y0, z1 - z0
             e2x, e2y, e2z = x2 - x0, y2 - y0, z2 - z0
 
-            for s_i in range(n_segs):
+            for k in range(m_segs):
+                if s_lo_sorted[k] > tx_hi:
+                    break
+                if s_hi_sorted[k] < tx_lo:
+                    continue
+                s_i = s_idx_sorted[k]
                 ox, oy, oz = seg_starts[s_i, 0], seg_starts[s_i, 1], seg_starts[s_i, 2]
                 ex, ey, ez = seg_ends[s_i, 0], seg_ends[s_i, 1], seg_ends[s_i, 2]
-                sx_lo = ox if ox < ex else ex
-                sx_hi = ox if ox > ex else ex
-                if sx_hi < tx_lo or sx_lo > tx_hi:
-                    continue
                 sy_lo = oy if oy < ey else ey
                 sy_hi = oy if oy > ey else ey
                 if sy_hi < ty_lo or sy_lo > ty_hi:
@@ -440,7 +554,6 @@ def _build_numba_kernels():
                     continue
                 dx, dy, dz = dvx / seg_len, dvy / seg_len, dvz / seg_len
 
-                # h = cross(d, e2)
                 hx = dy * e2z - dz * e2y
                 hy = dz * e2x - dx * e2z
                 hz = dx * e2y - dy * e2x
@@ -452,7 +565,6 @@ def _build_numba_kernels():
                 u = f * (sx * hx + sy * hy + sz * hz)
                 if u <= 1e-4 or u >= 1.0 - 1e-4:
                     continue
-                # q = cross(s, e1)
                 qx = sy * e1z - sz * e1y
                 qy = sz * e1x - sx * e1z
                 qz = sx * e1y - sy * e1x

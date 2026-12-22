@@ -253,27 +253,63 @@ def _coplanar_sliding_overlap(
     na = np.cross(ta_sub[:, 1] - ta_sub[:, 0], ta_sub[:, 2] - ta_sub[:, 0])
     na_l = np.linalg.norm(na, axis=1, keepdims=True)
     na = na / np.maximum(1e-12, na_l)
+    # Pre-filter faces nearly parallel to motion direction BEFORE building na @ nb.T
+    slide_a = np.abs(na @ seg_dir) <= 0.25
+    if not np.any(slide_a):
+        return False
+    na = na[slide_a]
+    ta_sub = ta_sub[slide_a]
+    ta_sub_min = ta_min[mask_a][slide_a]
+    ta_sub_max = ta_max[mask_a][slide_a]
+
     nb = np.cross(tb_sub[:, 1] - tb_sub[:, 0], tb_sub[:, 2] - tb_sub[:, 0])
     nb_l = np.linalg.norm(nb, axis=1, keepdims=True)
     nb = nb / np.maximum(1e-12, nb_l)
-
-    dots = np.abs(na @ nb.T)
-    ia, ib = np.nonzero(dots > 0.995)
-    if len(ia) == 0:
+    # Conservative upper bound: if |na·nb| > 0.995 and |na·d| <= 0.25, then
+    # |nb·d| <= 0.25 + sqrt(2*(1-0.995)) = 0.35 < 0.36, so zero valid pairs can be dropped.
+    slide_b = np.abs(nb @ seg_dir) <= 0.36
+    if not np.any(slide_b):
         return False
-    for a_i, b_i in zip(ia, ib):
-        n_vec = na[a_i]
-        if abs(float(np.dot(n_vec, seg_dir))) > 0.25:
+    nb = nb[slide_b]
+    tb_sub = tb_sub[slide_b]
+    tb_sub_min = tb_min[mask_b][slide_b]
+    tb_sub_max = tb_max[mask_b][slide_b]
+
+    # Chunk na @ nb.T if large to avoid huge allocations / OOM on high-poly CAD faces
+    chunk_a = 256
+    for s_a in range(0, len(na), chunk_a):
+        e_a = min(len(na), s_a + chunk_a)
+        dots = np.abs(na[s_a:e_a] @ nb.T)
+        ia_loc, ib = np.nonzero(dots > 0.995)
+        if len(ia_loc) == 0:
             continue
-        plane_d = abs(float(np.dot(ta_sub[a_i, 0] - tb_sub[b_i, 0], n_vec)))
-        if plane_d <= gap_tol:
-            drop_ax = int(np.argmax(np.abs(n_vec)))
-            keep_ax = [k for k in (0, 1, 2) if k != drop_ax]
-            a2_min, a2_max = ta_sub[a_i][:, keep_ax].min(axis=0), ta_sub[a_i][:, keep_ax].max(axis=0)
-            b2_min, b2_max = tb_sub[b_i][:, keep_ax].min(axis=0), tb_sub[b_i][:, keep_ax].max(axis=0)
-            ov = np.minimum(a2_max, b2_max) - np.maximum(a2_min, b2_min)
-            if np.all(ov > 0.2):
-                return True
+        ia = ia_loc + s_a
+        n_vecs = na[ia]
+        # Vectorized plane separation check
+        plane_d = np.abs(np.einsum("ij,ij->i", ta_sub[ia, 0] - tb_sub[ib, 0], n_vecs))
+        close_mask = plane_d <= gap_tol
+        if not np.any(close_mask):
+            continue
+        ia = ia[close_mask]
+        ib = ib[close_mask]
+        n_vecs = n_vecs[close_mask]
+        drop_ax = np.argmax(np.abs(n_vecs), axis=1)
+        ov_all = np.minimum(ta_sub_max[ia], tb_sub_max[ib]) - np.maximum(ta_sub_min[ia], tb_sub_min[ib])
+        # All 3 axes except `drop_ax` must overlap by > 0.2 mm
+        for k_ax in (0, 1, 2):
+            need = drop_ax != k_ax
+            if np.any(need):
+                ov_ok = ov_all[:, k_ax] > 0.2
+                valid = (~need) | ov_ok
+                if not np.any(valid):
+                    ia = ia[:0]
+                    break
+                ia = ia[valid]
+                ib = ib[valid]
+                drop_ax = drop_ax[valid]
+                ov_all = ov_all[valid]
+        if len(ia) > 0:
+            return True
     return False
 
 

@@ -162,3 +162,164 @@ def test_hierarchical_checks_rigid_body_path_and_falls_back(monkeypatch):
     assert accepted == [[0, 1]]
     assert fallback == [[2, 3], [4]]
 
+
+def _coplanar_sliding_overlap_ref(
+    tris_a: np.ndarray,
+    bounds_a: tuple[np.ndarray, np.ndarray],
+    tris_b: np.ndarray,
+    bounds_b: tuple[np.ndarray, np.ndarray],
+    offset_a,
+    seg_dir: np.ndarray,
+    gap_tol: float = 0.05,
+) -> bool:
+    """Exact original reference implementation of _coplanar_sliding_overlap."""
+    bmin_a = bounds_a[0] + offset_a if offset_a is not None else bounds_a[0]
+    bmax_a = bounds_a[1] + offset_a if offset_a is not None else bounds_a[1]
+    bmin_b, bmax_b = bounds_b
+    if np.any(bmax_a < bmin_b - gap_tol) or np.any(bmax_b < bmin_a - gap_tol):
+        return False
+    ta = tris_a + offset_a if offset_a is not None else tris_a
+    ta_min, ta_max = ta.min(axis=1), ta.max(axis=1)
+    mask_a = np.all((ta_max >= bmin_b - gap_tol) & (ta_min <= bmax_b + gap_tol), axis=1)
+    tb_min, tb_max = tris_b.min(axis=1), tris_b.max(axis=1)
+    mask_b = np.all((tb_max >= bmin_a - gap_tol) & (tb_min <= bmax_a + gap_tol), axis=1)
+    ta_sub, tb_sub = ta[mask_a], tris_b[mask_b]
+    if len(ta_sub) == 0 or len(tb_sub) == 0:
+        return False
+
+    na = np.cross(ta_sub[:, 1] - ta_sub[:, 0], ta_sub[:, 2] - ta_sub[:, 0])
+    na_l = np.linalg.norm(na, axis=1, keepdims=True)
+    na = na / np.maximum(1e-12, na_l)
+    nb = np.cross(tb_sub[:, 1] - tb_sub[:, 0], tb_sub[:, 2] - tb_sub[:, 0])
+    nb_l = np.linalg.norm(nb, axis=1, keepdims=True)
+    nb = nb / np.maximum(1e-12, nb_l)
+
+    dots = np.abs(na @ nb.T)
+    ia, ib = np.nonzero(dots > 0.995)
+    if len(ia) == 0:
+        return False
+    for a_i, b_i in zip(ia, ib):
+        n_vec = na[a_i]
+        if abs(float(np.dot(n_vec, seg_dir))) > 0.25:
+            continue
+        plane_d = abs(float(np.dot(ta_sub[a_i, 0] - tb_sub[b_i, 0], n_vec)))
+        if plane_d <= gap_tol:
+            drop_ax = int(np.argmax(np.abs(n_vec)))
+            keep_ax = [k for k in (0, 1, 2) if k != drop_ax]
+            a2_min, a2_max = ta_sub[a_i][:, keep_ax].min(axis=0), ta_sub[a_i][:, keep_ax].max(axis=0)
+            b2_min, b2_max = tb_sub[b_i][:, keep_ax].min(axis=0), tb_sub[b_i][:, keep_ax].max(axis=0)
+            ov = np.minimum(a2_max, b2_max) - np.maximum(a2_min, b2_min)
+            if np.all(ov > 0.2):
+                return True
+    return False
+
+
+def _segments_intersect_triangles_bruteforce(
+    seg_starts: np.ndarray,
+    seg_ends: np.ndarray,
+    tris: np.ndarray,
+    eps: float = 1e-6,
+) -> bool:
+    """Reference brute-force Moller-Trumbore segment-vs-triangle intersection."""
+    for s_i in range(len(seg_starts)):
+        orig = seg_starts[s_i]
+        dvec = seg_ends[s_i] - orig
+        seg_len = float(np.linalg.norm(dvec))
+        if seg_len <= 1e-9:
+            continue
+        d = dvec / seg_len
+        for t_i in range(len(tris)):
+            v0, v1, v2 = tris[t_i, 0], tris[t_i, 1], tris[t_i, 2]
+            e1 = v1 - v0
+            e2 = v2 - v0
+            h = np.cross(d, e2)
+            a = float(np.dot(e1, h))
+            if abs(a) <= 1e-9:
+                continue
+            f = 1.0 / a
+            s = orig - v0
+            u = f * float(np.dot(s, h))
+            if u <= 1e-4 or u >= 1.0 - 1e-4:
+                continue
+            q = np.cross(s, e1)
+            v = f * float(np.dot(d, q))
+            if v <= 1e-4 or u + v >= 1.0 - 1e-4:
+                continue
+            t = f * float(np.dot(e2, q))
+            end_eps = min(1e-3, 0.05 * seg_len)
+            if end_eps < t < seg_len - end_eps:
+                return True
+    return False
+
+
+def test_differential_coplanar_sliding_overlap_random_and_chunk_boundary():
+    from backend.app.simulation.geometry_checks import _coplanar_sliding_overlap
+
+    rng = np.random.default_rng(2026)
+    for case_i in range(80):
+        # Include chunk-boundary case (> 256 triangles in A)
+        na = 300 if case_i == 0 else int(rng.integers(4, 30))
+        nb = 260 if case_i == 0 else int(rng.integers(4, 30))
+        ta = rng.uniform(-10.0, 10.0, size=(na, 3, 3))
+        tb = rng.uniform(-10.0, 10.0, size=(nb, 3, 3))
+        if case_i % 3 == 0:
+            # Force nearly coplanar faces in XY plane
+            ta[: na // 2, :, 2] = 0.0
+            tb[: nb // 2, :, 2] = float(rng.uniform(-0.08, 0.08))
+        ba = (ta.min(axis=(0, 1)), ta.max(axis=(0, 1)))
+        bb = (tb.min(axis=(0, 1)), tb.max(axis=(0, 1)))
+        seg_dir = rng.normal(size=3)
+        seg_dir /= np.linalg.norm(seg_dir)
+        offset = rng.uniform(-1.0, 1.0, size=3) if case_i % 2 == 0 else None
+        ref = _coplanar_sliding_overlap_ref(ta, ba, tb, bb, offset, seg_dir, gap_tol=0.05)
+        new = _coplanar_sliding_overlap(ta, ba, tb, bb, offset, seg_dir, gap_tol=0.05)
+        assert new == ref, f"Mismatch on case {case_i}: ref={ref} new={new}"
+
+
+def test_differential_coplanar_nb_near_threshold_normal():
+    """Verify conservative slide_b=0.36 bound preserves pairs where |na·d|<=0.25 and |nb·d|>0.25."""
+    from backend.app.simulation.geometry_checks import _coplanar_sliding_overlap
+
+    # na has |na·d| = 0.24 <= 0.25; nb tilted slightly (dot(na,nb) > 0.995) so |nb·d| ≈ 0.30 > 0.25
+    d = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    na = np.array([np.sqrt(1 - 0.24**2), 0.0, 0.24], dtype=np.float64)
+    nb = np.array([np.sqrt(1 - 0.31**2), 0.0, 0.31], dtype=np.float64)
+    assert abs(float(np.dot(na, nb))) > 0.995
+
+    def _tri_with_normal(n: np.ndarray, origin: np.ndarray) -> np.ndarray:
+        u = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        v = np.cross(n, u)
+        v /= np.linalg.norm(v)
+        return np.array([[origin, origin + 2.0 * u, origin + 2.0 * v]], dtype=np.float64)
+
+    ta = _tri_with_normal(na, np.array([0.0, 0.0, 0.0]))
+    tb = _tri_with_normal(nb, np.array([0.0, 0.0, 0.0]))
+    ba = (ta.min(axis=(0, 1)), ta.max(axis=(0, 1)))
+    bb = (tb.min(axis=(0, 1)), tb.max(axis=(0, 1)))
+    assert _coplanar_sliding_overlap(ta, ba, tb, bb, None, d, gap_tol=0.05) == _coplanar_sliding_overlap_ref(
+        ta, ba, tb, bb, None, d, gap_tol=0.05
+    )
+
+
+def test_differential_segments_sweep_and_prune_vs_bruteforce():
+    rng = np.random.default_rng(99)
+    for case_i in range(120):
+        n_tris = int(rng.integers(1, 25))
+        n_segs = int(rng.integers(1, 25))
+        tris = rng.uniform(-10.0, 10.0, size=(n_tris, 3, 3))
+        s0 = rng.uniform(-12.0, 12.0, size=(n_segs, 3))
+        s1 = rng.uniform(-12.0, 12.0, size=(n_segs, 3))
+        ref = _segments_intersect_triangles_bruteforce(s0, s1, tris, eps=1e-6)
+        jit = fast_segments_intersect_triangles(s0, s1, tris, eps=1e-6)
+        if jit is not None:
+            assert jit == ref, f"Mismatch on case {case_i}: ref={ref} jit={jit}"
+
+
+def test_recorded_sequence_raw_steps_ref_roundtrip():
+    from backend.app.schemas.sequencing import RecordedSequence
+
+    rec = RecordedSequence(raw_steps_ref="raw_steps/abc123.json")
+    reloaded = RecordedSequence.model_validate_json(rec.model_dump_json())
+    assert reloaded.raw_steps_ref == "raw_steps/abc123.json"
+
+

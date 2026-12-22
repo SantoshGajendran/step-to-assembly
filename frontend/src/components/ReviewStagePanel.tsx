@@ -36,6 +36,12 @@ export interface ReviewStagePanelProps {
   onAutoFixSequence: () => void;
   onAcceptManual: (stepNumber: number, unitId: string, reason?: string | null) => void;
   onJumpToDiagnostic: (stepNumber: number, partNo?: string, blockedByIds?: string[]) => void;
+  onIgnoreDiagnostic?: (issueKey: string) => void;
+  onMoveDiagnosticPart?: (fromStepNumber: number, unitId: string, targetStepNumber: number | 'new_after') => void;
+  onSetDiagnosticPartDir?: (stepNumber: number, unitId: string, dir: [number, number, number]) => void;
+  availableStepNumbers?: number[];
+  ignoredIssueKeys?: string[];
+  onRestoreIgnoredIssue?: (issueKey: string) => void;
   onDismissWarnings: () => void;
   onConfirmJointGroup: (groupKey: string, confirmed: boolean) => void;
   onSaveLearnedRule: (earlierPart: string, laterPart: string) => void;
@@ -70,6 +76,12 @@ export const ReviewStagePanel: React.FC<ReviewStagePanelProps> = ({
   onAutoFixSequence,
   onAcceptManual,
   onJumpToDiagnostic,
+  onIgnoreDiagnostic,
+  onMoveDiagnosticPart,
+  onSetDiagnosticPartDir,
+  availableStepNumbers = [],
+  ignoredIssueKeys = [],
+  onRestoreIgnoredIssue,
   onDismissWarnings,
   onConfirmJointGroup,
   onSaveLearnedRule,
@@ -185,6 +197,12 @@ export const ReviewStagePanel: React.FC<ReviewStagePanelProps> = ({
           onAutoFixSequence={onAutoFixSequence}
           onAcceptManual={onAcceptManual}
           onJumpToDiagnostic={onJumpToDiagnostic}
+          onIgnoreDiagnostic={onIgnoreDiagnostic}
+          onMoveDiagnosticPart={onMoveDiagnosticPart}
+          onSetDiagnosticPartDir={onSetDiagnosticPartDir}
+          availableStepNumbers={availableStepNumbers}
+          ignoredIssueKeys={ignoredIssueKeys}
+          onRestoreIgnoredIssue={onRestoreIgnoredIssue}
           onDismissWarnings={onDismissWarnings}
           joints={joints}
           onConfirmJointGroup={onConfirmJointGroup}

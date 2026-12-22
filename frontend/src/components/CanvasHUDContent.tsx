@@ -1,6 +1,7 @@
 import React from 'react';
 import { Eye, EyeOff, Layers } from 'lucide-react';
 import { HUDSlot } from './CanvasHUD';
+import { Button } from './ui';
 import type { AssemblyStep, SelectionLevel, SubassemblySpec } from '../types';
 
 interface Pick3dControlsState {
@@ -10,6 +11,8 @@ interface Pick3dControlsState {
   showGhosts: boolean;
   xrayMode: boolean;
   hasSelection: boolean;
+  pickExplodeFactor: number;
+  onChangePickExplode: (val: number) => void;
   onChangeSelectionLevel: (lvl: SelectionLevel) => void;
   onToggleMatchGeometry: () => void;
   onToggleGhosts: () => void;
@@ -143,6 +146,35 @@ export function HudTopLeft({
               >
                 Show all (U)
               </button>
+            </div>
+            <div className="flex items-center gap-2 pt-0.5 border-t border-orange-100">
+              <span className="text-[10px] font-semibold text-slate-700 shrink-0" title="Radially explode every part so hidden internal parts can be clicked">
+                Explode all
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={2}
+                step={0.05}
+                value={pick3dControls.pickExplodeFactor}
+                onChange={(e) => pick3dControls.onChangePickExplode(parseFloat(e.target.value))}
+                aria-label="Explode all parts for picking"
+                className="flex-1 h-1.5 accent-orange-500 cursor-pointer"
+              />
+              <span className="text-[10px] font-mono text-slate-600 w-8 text-right shrink-0">
+                {Math.round(pick3dControls.pickExplodeFactor * 100)}%
+              </span>
+              {pick3dControls.pickExplodeFactor > 0 && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => pick3dControls.onChangePickExplode(0)}
+                  className="!h-auto !px-1.5 !py-0.5 !text-[10px] shrink-0"
+                  title="Reset parts back to assembled position"
+                >
+                  Reset
+                </Button>
+              )}
             </div>
             {pick3dControls.selectionLevel === 'identical' && (
               <label className="flex items-center gap-1.5 text-[10px] text-slate-600">

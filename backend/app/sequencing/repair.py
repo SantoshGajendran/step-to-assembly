@@ -627,6 +627,8 @@ def diagnose_and_fix_sequence(
     fixed_directions += h1
 
     # Rung 2: Hard-constraint repair (true gravity holders, load-bearing reachability, user precedence)
+    rung2_moved_units: set[int] = set()
+    rung2_bounces = 0
     for _pass in range(2):
         step_of_unit = _step_index_map(work_steps)
         moved_this_pass = False
@@ -667,20 +669,30 @@ def diagnose_and_fix_sequence(
                 min_dep_step = min((step_of_unit[d] for d in holds[ui] if d in step_of_unit), default=len(work_steps))
                 lower_bound = max(s_i + 1, latest_holder_step + 1) if missing else (s_i + 1)
 
-                target_slot = next(
-                    (
-                        k
-                        for k in range(lower_bound, min(len(work_steps), min_dep_step + 1))
-                        if not work_steps[k].locked
-                    ),
-                    None,
-                )
+                # Pick the earliest unlocked slot in [lower_bound, min_dep_step] where `ui` actually
+                # gains support or anchoring (never blindly kick floating parts forward 1 step at a time).
+                target_slot = None
+                cum_pool = placed | (step_indices - {ui})
+                for k in range(s_i + 1, min(len(work_steps), min_dep_step + 1)):
+                    k_uids = {u2 for sp2 in work_steps[k].parts for u2 in [_u_idx_for_part(sp2)] if u2 is not None}
+                    cum_pool = cum_pool | k_uids
+                    if k < lower_bound or work_steps[k].locked:
+                        continue
+                    if not (holders[ui] - cum_pool):
+                        if geom.units[ui].is_grounded or ui in _compute_anchored_units(cum_pool | {ui}, holders, holds, geom, adj):
+                            target_slot = k
+                            break
                 if target_slot is not None and target_slot != s_i:
                     part_obj = st.parts.pop(p_i)
                     work_steps[target_slot].parts.append(part_obj)
+                    step_indices.discard(ui)
                     step_of_unit[ui] = target_slot
-                    reordered_parts += 1
-                    rung2_moved += 1
+                    anchored_avail = _compute_anchored_units(placed | step_indices, holders, holds, geom, adj)
+                    rung2_bounces += 1
+                    if ui not in rung2_moved_units:
+                        rung2_moved_units.add(ui)
+                        reordered_parts += 1
+                        rung2_moved += 1
                     moved_this_pass = True
                 elif missing and any(
                     h in step_of_unit and work_steps[step_of_unit[h]].locked and step_of_unit[h] > s_i
@@ -1109,14 +1121,32 @@ def diagnose_and_fix_sequence(
 
         st.parts = new_order
         if split_out and len(new_order) > 0:
-            # Insert a dedicated consecutive step instead of piling conflicts into the next step
-            first_ui = _u_idx_for_part(split_out[0])
-            work_steps.insert(
-                s_i + 1,
-                _make_extra_step(split_out, tiers[first_ui] if first_ui is not None else TIER_INNER),
-            )
-            # Skip over the freshly split-out step once only if it was pure overflow; let the loop
-            # still inspect it on the next iteration so chained same-step conflicts resolve cleanly.
+            # Verify no remaining part in `new_order` loses anchoring when `split_out` moves to `s_i + 1`.
+            # Restore only the specific part(s) whose removal orphans a sibling instead of discarding all splits.
+            new_uids = {u_x for x in new_order if (u_x := _u_idx_for_part(x)) is not None}
+            anc_before_split = _compute_anchored_units(placed_r4 | step_indices, holders, holds, geom, adj)
+            anc_after_split = _compute_anchored_units(placed_r4 | new_uids, holders, holds, geom, adj)
+            orphaned_in_stay = (new_uids & anc_before_split) - anc_after_split
+            if orphaned_in_stay:
+                keep_back: list[StepPart] = []
+                truly_split: list[StepPart] = []
+                for sx in split_out:
+                    su = _u_idx_for_part(sx)
+                    test_uids = new_uids | ({su} if su is not None else set())
+                    if su is not None and (orphaned_in_stay & _compute_anchored_units(placed_r4 | test_uids, holders, holds, geom, adj)):
+                        keep_back.append(sx)
+                        new_uids.add(su)
+                        rung4_skips.append(f"{sx.part_no}: kept in Step {s_i + 1} to preserve sibling anchoring")
+                    else:
+                        truly_split.append(sx)
+                st.parts = new_order + keep_back
+                split_out = truly_split
+            if split_out:
+                first_ui = _u_idx_for_part(split_out[0])
+                work_steps.insert(
+                    s_i + 1,
+                    _make_extra_step(split_out, tiers[first_ui] if first_ui is not None else TIER_INNER),
+                )
         elif split_out:
             st.parts = new_order + split_out
         if changed_step:

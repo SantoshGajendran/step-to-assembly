@@ -642,6 +642,7 @@ def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
                     "recorded_sequence": RecordedSequence(
                         steps=steps_objs,
                         raw_steps=raw_steps_objs,
+                        raw_steps_ref=out.get("raw_steps_ref"),
                         provenance=provenance,
                         updated_at=now_iso,
                     ),
@@ -666,6 +667,7 @@ def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
                 "best_evaluated_label": out.get("best_evaluated_label"),
                 "strategy_scores": out.get("strategy_scores", []),
                 "raw_steps": out.get("raw_steps", []),
+                "raw_steps_ref": out.get("raw_steps_ref"),
                 "raw_sequence_fingerprint": out.get("raw_sequence_fingerprint", ""),
                 "final_sequence_fingerprint": out.get("final_sequence_fingerprint", ""),
                 "strategy_conformance": out.get("strategy_conformance", "legacy_unknown"),

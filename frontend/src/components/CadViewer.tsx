@@ -46,6 +46,7 @@ export const CadViewer: React.FC<{
   previousLeafIds: Set<string>;
   prevMode: 'grey' | 'transparent';
   explodeFactor: number;
+  pickExplodeFactor?: number;
   hoveredId: string | null;
   selectedId: string | null;
   hiddenLeafIds?: Set<string>;
@@ -102,6 +103,7 @@ export const CadViewer: React.FC<{
   previousLeafIds,
   prevMode,
   explodeFactor,
+  pickExplodeFactor = 0,
   hoveredId,
   selectedId,
   hiddenLeafIds,
@@ -416,6 +418,25 @@ export const CadViewer: React.FC<{
 
     if (recordState?.enabled) {
       const outItems: InstanceRenderItem[] = [];
+      let asmCx = 0;
+      let asmCy = 0;
+      let asmCz = 0;
+      if (pickExplodeFactor > 0.001 && allLeaves.length > 0) {
+        for (const lf of allLeaves) {
+          if (lf.bbox) {
+            asmCx += 0.5 * (lf.bbox.min[0] + lf.bbox.max[0]);
+            asmCy += 0.5 * (lf.bbox.min[1] + lf.bbox.max[1]);
+            asmCz += 0.5 * (lf.bbox.min[2] + lf.bbox.max[2]);
+          } else if (lf.transform.length === 16) {
+            asmCx += lf.transform[3];
+            asmCy += lf.transform[7];
+            asmCz += lf.transform[11];
+          }
+        }
+        asmCx /= allLeaves.length;
+        asmCy /= allLeaves.length;
+        asmCz /= allLeaves.length;
+      }
       for (const node of allLeaves) {
         if (recordState.hiddenLeafIds.has(node.id)) continue;
         if (recordState.isolatedLeafIds && !recordState.isolatedLeafIds.has(node.id)) continue;
@@ -427,6 +448,27 @@ export const CadViewer: React.FC<{
         if (!isLocate && !isJust && !isSeq && !isReachable && !recordState.showGhosts) continue;
 
         const m = new THREE.Matrix4().fromArray(node.transform).transpose();
+        if (pickExplodeFactor > 0.001) {
+          let lx = asmCx;
+          let ly = asmCy;
+          let lz = asmCz;
+          if (node.bbox) {
+            lx = 0.5 * (node.bbox.min[0] + node.bbox.max[0]);
+            ly = 0.5 * (node.bbox.min[1] + node.bbox.max[1]);
+            lz = 0.5 * (node.bbox.min[2] + node.bbox.max[2]);
+          } else if (node.transform.length === 16) {
+            lx = node.transform[3];
+            ly = node.transform[7];
+            lz = node.transform[11];
+          }
+          m.premultiply(
+            new THREE.Matrix4().makeTranslation(
+              (lx - asmCx) * pickExplodeFactor,
+              (ly - asmCy) * pickExplodeFactor,
+              (lz - asmCz) * pickExplodeFactor
+            )
+          );
+        }
         const color = isLocate ? COLOR_LOCATE : isJust ? COLOR_NEW : isSeq ? COLOR_PREV : isReachable ? '#10B981' : COLOR_GHOST;
         const opacity =
           isLocate || isJust || isSeq
@@ -516,7 +558,7 @@ export const CadViewer: React.FC<{
       arrows: arrowList,
       activeLabels: labelList,
     };
-  }, [tree, activeSubassembly, activeStep, previousLeafIds, prevMode, explodeFactor, recordState, playbackState, reachableLeafIds]);
+  }, [tree, activeSubassembly, activeStep, previousLeafIds, prevMode, explodeFactor, pickExplodeFactor, recordState, playbackState, reachableLeafIds]);
 
   const effectiveHidden = recordState?.enabled ? recordState.hiddenLeafIds : hiddenLeafIds;
   const effectiveIsolated = recordState?.enabled ? recordState.isolatedLeafIds : isolatedLeafIds;

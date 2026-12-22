@@ -710,11 +710,12 @@ def generate_auto_recorded_sequence(
             if incomplete_race or completed_count < len(candidate_strategies)
             else f"Best overall ({completed_count}/{len(candidate_strategies)})"
         )
-        # Finalize winning candidate with a single fast finalist simulation (prefix-cached for Verify)
-        # Only enable repair-loop re-simulation if the finalist actually has red findings.
+        # Finalize winning candidate with a single fast finalist simulation ONLY on small/medium assemblies
+        # (<= 36 parts) so large assemblies (e.g., 150+ parts) don't block Auto-Record at 91%.
+        # For large assemblies, full-resolution simulation runs in the Verify step (prefix-cached).
         win_objs = [AssemblyStep(**s_d) for s_d in best_out["steps"]]
         finalist_sim_report = None
-        if mode == "full" and glb_files:
+        if mode == "full" and glb_files and len(active_subset) <= 36:
             try:
                 from ..simulator import simulate_sequence
                 if progress_cb:
@@ -747,7 +748,9 @@ def generate_auto_recorded_sequence(
         }
         if "skip_simulation" in inspect.signature(diag_fn).parameters:
             diag_kwargs["skip_simulation"] = not bool(
-                finalist_sim_report is not None and getattr(finalist_sim_report, "red_count", 0) > 0
+                finalist_sim_report is not None
+                and getattr(finalist_sim_report, "red_count", 0) > 0
+                and len(active_subset) <= 36
             )
         best_out = diag_fn(
             tree,
@@ -859,6 +862,10 @@ def generate_auto_recorded_sequence(
             s_d["operation"] = "close"
             s_d["joint_state"] = s_d.get("joint_state") or "final"
             s_d["gate_check"] = s_d.get("gate_check") or "Fit & gap check"
+        gate_val = s_d.get("gate_check")
+        notes_val = str(s_d.get("notes") or "")
+        if gate_val and notes_val and f"Check: {gate_val}" not in notes_val:
+            s_d["notes"] = f"{notes_val}\nCheck: {gate_val}."
 
     if progress_cb:
         progress_cb(100.0, f"Auto-recorded {len(combined)} steps ({_STRATEGY_LABELS.get(selected_strategy, selected_strategy)})")
@@ -867,6 +874,16 @@ def generate_auto_recorded_sequence(
     final_steps_objs = [AssemblyStep(**s) for s in combined]
     raw_sequence_fingerprint = _sequence_signature(raw_steps_objs)
     final_sequence_fingerprint = _sequence_signature(final_steps_objs)
+    raw_steps_ref: Optional[str] = None
+    if cache_dir and file_hash and raw_sequence_steps:
+        try:
+            raw_dir = Path(cache_dir) / file_hash / "raw_steps"
+            raw_path = raw_dir / f"{raw_sequence_fingerprint}.json"
+            if not raw_path.exists():
+                atomic_write_text(raw_path, json.dumps(raw_sequence_steps, separators=(",", ":")))
+            raw_steps_ref = f"raw_steps/{raw_sequence_fingerprint}.json"
+        except Exception as exc:
+            _LOGGER.warning("Failed to persist raw_steps snapshot: %s", exc)
     repair_diff: list[dict] = []
     if raw_sequence_fingerprint != final_sequence_fingerprint:
         repair_diff.append({
@@ -892,6 +909,7 @@ def generate_auto_recorded_sequence(
         "steps": combined,
         "mounting_tree": mounting_tree.model_dump(mode="json"),
         "raw_steps": raw_sequence_steps,
+        "raw_steps_ref": raw_steps_ref,
         "raw_sequence_fingerprint": raw_sequence_fingerprint,
         "final_sequence_fingerprint": final_sequence_fingerprint,
         "repair_diff": repair_diff,

@@ -160,13 +160,14 @@
     }
     .notes-body {
       font-size: 8.5pt;
-      line-height: 1.35;
+      line-height: 1.32;
       color: #000000;
-      max-height: 44mm;
+      max-height: 62mm;
       overflow: hidden;
     }
     .notes-body p {
-      margin: 0 0 1.2mm 0;
+      margin: 0 0 0.9mm 0;
+      white-space: pre-line;
     }
     .step-meta-strip {
       display: flex;
@@ -473,7 +474,7 @@
       document.getElementById('thPn').textContent = L.part_no || 'Part No.';
       document.getElementById('thQty').textContent = L.qty || 'Qty';
       document.getElementById('thSn').textContent = L.step_name || 'STEP name';
-      document.getElementById('notesHdr').textContent = (L.notes_title || 'NOTES').toUpperCase();
+      document.getElementById('notesHdr').textContent = (L.notes_title || 'WORK INSTRUCTIONS').toUpperCase();
 
       // Notes & Step Metadata (D1)
       const notesBox = document.getElementById('notesBox');

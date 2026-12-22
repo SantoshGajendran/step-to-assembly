@@ -74,6 +74,7 @@ export interface SequenceStagePanelProps {
   onInsertNode: (node: AssemblyNode, stepIdx: number) => void;
   onAutoRecord: (mode: 'full' | 'remaining', granularity: AutoRecordGranularity, strategyOverride?: SequenceStrategyChoice) => void;
   onGroupFastener: (partNo: string) => void;
+  onPreviewCluster?: (leafIds: string[]) => void;
   onWatchPlayback: () => void;
   onRequestClearSequence: () => void;
   onResetToAuto: () => void;
@@ -145,6 +146,7 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
   onInsertNode,
   onAutoRecord,
   onGroupFastener,
+  onPreviewCluster,
   onWatchPlayback,
   onRequestClearSequence,
   onResetToAuto,
@@ -512,6 +514,7 @@ export const SequenceStagePanel: React.FC<SequenceStagePanelProps> = ({
                 : undefined
             }
             onGroupFastener={onGroupFastener}
+            onPreviewCluster={onPreviewCluster}
             onWatchPlayback={onWatchPlayback}
           />
         </div>

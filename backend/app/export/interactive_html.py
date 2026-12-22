@@ -296,6 +296,7 @@ def export_interactive_html(
       infoEl.appendChild(stTitle); infoEl.appendChild(br); infoEl.appendChild(stNotes);
 
       sopTitle.textContent = s.title;
+      sopNotes.style.whiteSpace = 'pre-line';
       sopNotes.textContent = s.notes || '';
       const addBadge = (txt, warn) => {{
         const sp = document.createElement('span');
