@@ -228,6 +228,86 @@ def apply_up_axis_to_result(
     )
 
 
+def rotate_project_state(
+    *,
+    from_up: UpAxisChoice,
+    to_up: UpAxisChoice,
+    tree: Optional[AssemblyNode] = None,
+    steps: Optional[list[AssemblyStep]] = None,
+    recorded_sequence: Optional[RecordedSequence] = None,
+    build_variants: Optional[list[BuildVariant]] = None,
+    settings: Optional[ProjectSettings] = None,
+    rotate_cameras: bool = True,
+) -> tuple[
+    list[AssemblyStep],
+    Optional[RecordedSequence],
+    list[BuildVariant],
+    Optional[ProjectSettings],
+]:
+    """Single shared helper to rotate project steps, recorded_sequence (including raw_steps),
+    build_variants (steps, raw_steps, line_axis), and settings.subassembly_cameras from
+    `from_up` into `to_up`. Recomputes step BOMs when `tree` (in `to_up` frame) is provided.
+    """
+    needs_rot = from_up != to_up
+    r_delta = (
+        rotation_matrix_for_up_axis(to_up) @ rotation_matrix_for_up_axis(from_up).T
+        if needs_rot
+        else None
+    )
+
+    def _rot_steps(src: list[AssemblyStep]) -> list[AssemblyStep]:
+        if not src:
+            return []
+        rotated = rotate_steps_by_matrix(src, r_delta) if (needs_rot and r_delta is not None) else list(src)
+        return recompute_step_boms(rotated, tree) if tree is not None else rotated
+
+    out_steps = _rot_steps(list(steps or []))
+
+    out_rec: Optional[RecordedSequence] = None
+    if recorded_sequence is not None:
+        out_rec = RecordedSequence(
+            steps=_rot_steps(list(recorded_sequence.steps or [])),
+            base_unit_id=recorded_sequence.base_unit_id,
+            base_instance_path=recorded_sequence.base_instance_path,
+            updated_at=recorded_sequence.updated_at,
+            raw_steps=_rot_steps(list(recorded_sequence.raw_steps or [])) if recorded_sequence.raw_steps else [],
+            raw_steps_ref=recorded_sequence.raw_steps_ref,
+            provenance=recorded_sequence.provenance,
+        )
+
+    out_variants: list[BuildVariant] = []
+    for bv in (build_variants or []):
+        out_variants.append(
+            bv.model_copy(
+                update={
+                    "steps": _rot_steps(list(bv.steps or [])),
+                    "raw_steps": _rot_steps(list(bv.raw_steps or [])) if bv.raw_steps else [],
+                    "line_axis": (
+                        _rotate_line_axis_preset(bv.line_axis, r_delta)
+                        if (needs_rot and r_delta is not None and bv.line_axis)
+                        else bv.line_axis
+                    ),
+                }
+            )
+        )
+
+    out_settings = settings
+    if settings is not None:
+        next_cams = (
+            rotate_cameras_dict(settings.subassembly_cameras, r_delta)
+            if (rotate_cameras and needs_rot and r_delta is not None and settings.subassembly_cameras)
+            else settings.subassembly_cameras
+        )
+        out_settings = settings.model_copy(
+            update={
+                "up_axis": to_up,
+                "subassembly_cameras": next_cams,
+            }
+        )
+
+    return out_steps, out_rec, out_variants, out_settings
+
+
 def _build_volume_maps(tree: Optional[AssemblyNode]) -> tuple[dict[str, float], dict[tuple[str, str], float]]:
     by_id: dict[str, float] = {}
     by_key: dict[tuple[str, str], float] = {}

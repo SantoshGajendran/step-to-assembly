@@ -26,6 +26,7 @@ from ..project_migration import (
     ensure_build_variants,
     recompute_step_boms,
     rotate_cameras_dict,
+    rotate_project_state,
     rotate_steps_by_matrix,
     rotation_matrix_for_up_axis,
     suggest_up_axis,
@@ -472,41 +473,20 @@ def preview_orient_project(file_hash: str, req: OrientRequest):
     r_delta = rotation_matrix_for_up_axis(new_up) @ rotation_matrix_for_up_axis(old_up).T
 
     hydrated = apply_up_axis_to_result(raw_result.model_copy(update={"project_file_path": str(proj_path)}), new_up)
-    steps_in = rotate_steps_by_matrix(req.steps, r_delta) if (req.steps and new_up != old_up) else (req.steps or hydrated.steps)
-    hydrated.steps = recompute_step_boms(steps_in, hydrated.tree)
-
-    if req.recorded_sequence is not None:
-        rec_steps = (
-            rotate_steps_by_matrix(req.recorded_sequence.steps, r_delta)
-            if new_up != old_up
-            else req.recorded_sequence.steps
-        )
-        raw_rec_steps = (
-            rotate_steps_by_matrix(req.recorded_sequence.raw_steps, r_delta)
-            if new_up != old_up and req.recorded_sequence.raw_steps
-            else req.recorded_sequence.raw_steps
-        )
-        hydrated.recorded_sequence = RecordedSequence(
-            steps=recompute_step_boms(rec_steps, hydrated.tree),
-            base_unit_id=req.recorded_sequence.base_unit_id,
-            base_instance_path=req.recorded_sequence.base_instance_path,
-            updated_at=req.recorded_sequence.updated_at,
-            raw_steps=recompute_step_boms(raw_rec_steps, hydrated.tree) if raw_rec_steps else [],
-            provenance=req.recorded_sequence.provenance,
-        )
-    else:
-        hydrated.recorded_sequence = None
-
-    next_cams = (
-        rotate_cameras_dict(base_settings.subassembly_cameras, r_delta)
-        if new_up != old_up and base_settings.subassembly_cameras
-        else base_settings.subassembly_cameras
+    rot_steps, rot_rec, _, rot_settings = rotate_project_state(
+        from_up=old_up,
+        to_up=new_up,
+        tree=hydrated.tree,
+        steps=(req.steps or hydrated.steps),
+        recorded_sequence=req.recorded_sequence,
+        settings=base_settings,
     )
-    hydrated.settings = base_settings.model_copy(
+    hydrated.steps = rot_steps
+    hydrated.recorded_sequence = rot_rec
+    hydrated.settings = (rot_settings or base_settings).model_copy(
         update={
             "up_axis": new_up,
             "up_axis_suggested": raw_result.settings.up_axis_suggested or suggest_up_axis(raw_result.tree),
-            "subassembly_cameras": next_cams,
         }
     )
     hydrated.units = hydrated.settings.units
@@ -530,49 +510,35 @@ def save_project(file_hash: str, payload: ProjectFile):
         r_delta = rotation_matrix_for_up_axis(new_up) @ rotation_matrix_for_up_axis(old_up).T
 
         hydrated_for_new = apply_up_axis_to_result(raw_result, new_up)
-        steps_in = rotate_steps_by_matrix(payload.steps, r_delta) if new_up != old_up else payload.steps
-        saved_steps = recompute_step_boms(steps_in, hydrated_for_new.tree)
-
-        saved_rec = None
-        if payload.recorded_sequence is not None:
-            rec_steps = (
-                rotate_steps_by_matrix(payload.recorded_sequence.steps, r_delta)
-                if new_up != old_up
-                else payload.recorded_sequence.steps
-            )
-            saved_rec = RecordedSequence(
-                steps=recompute_step_boms(rec_steps, hydrated_for_new.tree),
-                base_unit_id=payload.recorded_sequence.base_unit_id,
-                base_instance_path=payload.recorded_sequence.base_instance_path,
-                updated_at=payload.recorded_sequence.updated_at,
-                raw_steps=payload.recorded_sequence.raw_steps,
-                provenance=payload.recorded_sequence.provenance,
-            )
-            if saved_rec.provenance is not None:
-                raw_fp = manual_sequence_fingerprint(saved_rec.raw_steps)
-                final_fp = manual_sequence_fingerprint(saved_rec.steps)
-                conformance = (
-                    "modified"
-                    if final_fp != raw_fp
-                    else (
-                        "honored"
-                        if saved_rec.provenance.strategy_conformance in {"modified", "repaired_not_honored"}
-                        else saved_rec.provenance.strategy_conformance
-                    )
+        saved_steps, saved_rec, rotated_incoming_variants, saved_settings = rotate_project_state(
+            from_up=old_up,
+            to_up=new_up,
+            tree=hydrated_for_new.tree,
+            steps=payload.steps,
+            recorded_sequence=payload.recorded_sequence,
+            build_variants=list(payload.build_variants or []),
+            settings=payload.settings,
+        )
+        saved_settings = saved_settings or payload.settings
+        if saved_rec is not None and saved_rec.provenance is not None:
+            raw_fp = manual_sequence_fingerprint(saved_rec.raw_steps)
+            final_fp = manual_sequence_fingerprint(saved_rec.steps)
+            conformance = (
+                "modified"
+                if final_fp != raw_fp
+                else (
+                    "honored"
+                    if saved_rec.provenance.strategy_conformance in {"modified", "repaired_not_honored"}
+                    else saved_rec.provenance.strategy_conformance
                 )
-                saved_rec.provenance = saved_rec.provenance.model_copy(
-                    update={
-                        "raw_sequence_fingerprint": raw_fp,
-                        "final_sequence_fingerprint": final_fp,
-                        "strategy_conformance": conformance,
-                        "physical_status": "unresolved",
-                    }
-                )
-
-        saved_settings = payload.settings
-        if new_up != old_up and payload.settings.subassembly_cameras:
-            saved_settings = payload.settings.model_copy(
-                update={"subassembly_cameras": rotate_cameras_dict(payload.settings.subassembly_cameras, r_delta)}
+            )
+            saved_rec.provenance = saved_rec.provenance.model_copy(
+                update={
+                    "raw_sequence_fingerprint": raw_fp,
+                    "final_sequence_fingerprint": final_fp,
+                    "strategy_conformance": conformance,
+                    "physical_status": "unresolved",
+                }
             )
         if (
             saved_rec is not None
@@ -617,19 +583,10 @@ def save_project(file_hash: str, payload: ProjectFile):
         now_iso = datetime.now(timezone.utc).isoformat()
         incoming_variants = list(payload.build_variants or [])
         if incoming_variants:
-            rotated_variants: list[BuildVariant] = []
-            for bv in incoming_variants:
-                bv_steps = rotate_steps_by_matrix(bv.steps, r_delta) if new_up != old_up else bv.steps
-                bv_raw = rotate_steps_by_matrix(bv.raw_steps, r_delta) if new_up != old_up else bv.raw_steps
-                rotated_variants.append(
-                    bv.model_copy(
-                        update={
-                            "steps": recompute_step_boms(bv_steps, hydrated_for_new.tree),
-                            "raw_steps": recompute_step_boms(bv_raw, hydrated_for_new.tree) if bv_raw else [],
-                            "updated_at": bv.updated_at or now_iso,
-                        }
-                    )
-                )
+            rotated_variants: list[BuildVariant] = [
+                bv.model_copy(update={"updated_at": bv.updated_at or now_iso})
+                for bv in rotated_incoming_variants
+            ]
             saved_variants, saved_active_vid = ensure_build_variants(
                 steps=saved_steps,
                 recorded_sequence=saved_rec,

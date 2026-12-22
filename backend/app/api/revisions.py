@@ -18,6 +18,7 @@ from ..project_migration import (
     match_recorded_sequence,
     recompute_step_boms,
     rotate_cameras_dict,
+    rotate_project_state,
     rotate_steps_by_matrix,
     rotation_matrix_for_up_axis,
 )
@@ -98,27 +99,20 @@ def carryover_from_revision(file_hash: str, req: RevisionCarryoverRequest):
         proj_path = resolve_proj_path(target_raw, file_hash)
         existing = hydrate_fn(target_raw, proj_path)
         target_for_carried_axis = apply_up_axis_to_result(target_raw, source.settings.up_axis)
-        r_delta = (
-            rotation_matrix_for_up_axis(source.settings.up_axis)
-            @ rotation_matrix_for_up_axis(target_raw.settings.up_axis).T
-        )
+        # `source` is already hydrated into `source.settings.up_axis` — never double-rotate its cameras.
         carried_settings = source.settings.model_copy(
             update={
                 "up_axis_suggested": existing.settings.up_axis_suggested,
                 "item_numbers": carried_item_numbers,
-                "subassembly_cameras": (
-                    rotate_cameras_dict(source.settings.subassembly_cameras, r_delta)
-                    if source.settings.subassembly_cameras and source.settings.up_axis != target_raw.settings.up_axis
-                    else source.settings.subassembly_cameras
-                ),
             }
         )
         now_iso = datetime.now(timezone.utc).isoformat()
-        aligned_baseline_steps = recompute_step_boms(
-            rotate_steps_by_matrix(target_raw.steps, r_delta)
-            if source.settings.up_axis != target_raw.settings.up_axis
-            else target_raw.steps,
-            target_for_carried_axis.tree,
+        aligned_baseline_steps, _, _, _ = rotate_project_state(
+            from_up=target_raw.settings.up_axis,
+            to_up=source.settings.up_axis,
+            tree=target_for_carried_axis.tree,
+            steps=target_raw.steps,
+            rotate_cameras=False,
         )
         raw_variants, _ = ensure_build_variants(
             steps=aligned_baseline_steps,
@@ -127,28 +121,19 @@ def carryover_from_revision(file_hash: str, req: RevisionCarryoverRequest):
             build_variants=list(existing.build_variants),
             active_variant_id=existing.active_variant_id,
         )
-        r_var_delta = (
-            rotation_matrix_for_up_axis(source.settings.up_axis)
-            @ rotation_matrix_for_up_axis(existing.settings.up_axis).T
+        _, _, rotated_variants, _ = rotate_project_state(
+            from_up=existing.settings.up_axis,
+            to_up=source.settings.up_axis,
+            tree=target_for_carried_axis.tree,
+            build_variants=raw_variants,
+            rotate_cameras=False,
         )
-        variants: list[BuildVariant] = []
-        for bv in raw_variants:
-            if source.settings.up_axis != existing.settings.up_axis:
-                variants.append(
-                    bv.model_copy(
-                        update={
-                            "steps": recompute_step_boms(rotate_steps_by_matrix(bv.steps, r_var_delta), target_for_carried_axis.tree),
-                            "raw_steps": (
-                                recompute_step_boms(rotate_steps_by_matrix(bv.raw_steps, r_var_delta), target_for_carried_axis.tree)
-                                if bv.raw_steps
-                                else []
-                            ),
-                            "updated_at": now_iso,
-                        }
-                    )
-                )
-            else:
-                variants.append(bv)
+        variants: list[BuildVariant] = [
+            bv.model_copy(update={"updated_at": now_iso})
+            if source.settings.up_axis != existing.settings.up_axis
+            else bv
+            for bv in rotated_variants
+        ]
         active_vid = existing.active_variant_id
         if req.create_variant:
             vid = f"rev_{req.source_hash[:6]}_{uuid.uuid4().hex[:4]}"
