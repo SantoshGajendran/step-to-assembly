@@ -208,7 +208,13 @@ def _run_auto_fix_core(
     cache_dir = main_attr("CACHE_DIR", CACHE_DIR)
     job_mgr = main_attr("_job_manager", _job_manager)
     result, eff_settings = hydrate_for_live_settings(file_hash, req.settings)
-    expected_hash = compute_step_state_hash(result.tree, req.steps, eff_settings)
+    expected_hash = compute_step_state_hash(
+        result.tree,
+        req.steps,
+        eff_settings,
+        variant_id=req.variant_id,
+        sequence_source=req.sequence_source,
+    )
     saved_report = None
     if req.simulation_job_id:
         in_mem_report = job_mgr.get_simulation_report(req.simulation_job_id)

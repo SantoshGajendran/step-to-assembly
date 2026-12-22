@@ -224,6 +224,7 @@ def compute_step_state_hash(
     settings: ProjectSettings,
     granularity: str = "units",
     variant_id: Optional[str] = None,
+    sequence_source: Optional[str] = None,
 ) -> str:
     """Hash the full saved project state so any edit invalidates the simulation badge."""
     leaves = sorted(_collect_leaves(tree), key=lambda leaf: (leaf.instance_path, leaf.id))
@@ -232,6 +233,7 @@ def compute_step_state_hash(
         "parser_version": PARSER_VERSION,
         "granularity": granularity,
         "variant_id": variant_id,
+        "sequence_source": sequence_source,
         "settings": {
             "up_axis": settings.up_axis,
             "build_axis": settings.build_axis,
@@ -310,9 +312,17 @@ def compute_simulation_badge(
     report: Optional[SimulationReport] = None,
     granularity: str = "units",
     variant_id: Optional[str] = None,
+    sequence_source: Optional[str] = None,
 ) -> SimulationBadge:
     """Compute Phase 5 export badge strictly from the saved project state."""
-    saved_hash = compute_step_state_hash(tree, steps, settings, granularity=granularity, variant_id=variant_id)
+    saved_hash = compute_step_state_hash(
+        tree,
+        steps,
+        settings,
+        granularity=granularity,
+        variant_id=variant_id,
+        sequence_source=sequence_source,
+    )
     if report is None:
         return SimulationBadge(
             status="not_simulated",

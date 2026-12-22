@@ -159,16 +159,25 @@ def compute_export_readiness(
 
 def saved_export_state_hash(result: ImportResult) -> str:
     """Compute canonical saved-state fingerprint matching frontend/simulation badge checks."""
-    active_steps = (
-        result.recorded_sequence.steps
-        if result.recorded_sequence and result.recorded_sequence.steps
-        else result.steps
+    active_bv = next(
+        (v for v in (result.build_variants or []) if v.variant_id == result.active_variant_id),
+        None,
     )
+    if active_bv is not None and active_bv.is_baseline:
+        active_steps = active_bv.steps or result.steps
+        seq_source = "automatic"
+    elif result.recorded_sequence and result.recorded_sequence.steps:
+        active_steps = result.recorded_sequence.steps
+        seq_source = "recorded"
+    else:
+        active_steps = result.steps
+        seq_source = "automatic"
     return compute_step_state_hash(
         result.tree,
         active_steps,
         result.settings,
         variant_id=result.active_variant_id,
+        sequence_source=seq_source,
     )
 
 
@@ -215,13 +224,44 @@ def build_live_export_result(file_hash: str, req: LiveExportStateRequest) -> Imp
     hydrated.units = eff_settings.units
     hydrated.assembly_name = eff_settings.assembly_name_override or raw_result.raw_assembly_name or raw_result.assembly_name
     hydrated.steps = recompute_step_boms(req.steps, hydrated.tree) if req.steps else saved.steps
-    if req.sequence_source == "recorded":
+    if req.clear_recorded_sequence:
+        hydrated.recorded_sequence = None
+    elif req.recorded_sequence is not None:
         hydrated.recorded_sequence = RecordedSequence(
-            steps=hydrated.steps,
-            updated_at=saved.recorded_sequence.updated_at if saved.recorded_sequence else None,
-            raw_steps=saved.recorded_sequence.raw_steps if saved.recorded_sequence else [],
-            provenance=saved.recorded_sequence.provenance if saved.recorded_sequence else None,
+            steps=recompute_step_boms(req.recorded_sequence.steps, hydrated.tree),
+            base_unit_id=req.recorded_sequence.base_unit_id,
+            base_instance_path=req.recorded_sequence.base_instance_path,
+            updated_at=req.recorded_sequence.updated_at or (saved.recorded_sequence.updated_at if saved.recorded_sequence else None),
+            raw_steps=(
+                recompute_step_boms(req.recorded_sequence.raw_steps, hydrated.tree)
+                if req.recorded_sequence.raw_steps
+                else (saved.recorded_sequence.raw_steps if saved.recorded_sequence else [])
+            ),
+            raw_steps_ref=req.recorded_sequence.raw_steps_ref or (saved.recorded_sequence.raw_steps_ref if saved.recorded_sequence else None),
+            provenance=req.recorded_sequence.provenance or (saved.recorded_sequence.provenance if saved.recorded_sequence else None),
+        )
+    elif req.sequence_source == "recorded":
+        hydrated.recorded_sequence = (
+            saved.recorded_sequence
+            if (saved.recorded_sequence and saved.recorded_sequence.steps)
+            else RecordedSequence(
+                steps=hydrated.steps,
+                updated_at=saved.recorded_sequence.updated_at if saved.recorded_sequence else None,
+                raw_steps=saved.recorded_sequence.raw_steps if saved.recorded_sequence else [],
+                provenance=saved.recorded_sequence.provenance if saved.recorded_sequence else None,
+            )
         )
     else:
         hydrated.recorded_sequence = saved.recorded_sequence
+    hydrated.state_hash = compute_step_state_hash(
+        hydrated.tree,
+        (
+            hydrated.recorded_sequence.steps
+            if req.sequence_source == "recorded" and hydrated.recorded_sequence and hydrated.recorded_sequence.steps
+            else hydrated.steps
+        ),
+        hydrated.settings,
+        variant_id=req.variant_id or saved.active_variant_id,
+        sequence_source=req.sequence_source,
+    )
     return hydrated

@@ -72,6 +72,7 @@ class ValidateSequenceRequest(BaseModel):
     run_spec: Optional[RunSpec] = None
     is_manual_edit: bool = False
     variant_id: Optional[str] = None
+    sequence_source: Optional[str] = None
     simulation_job_id: Optional[str] = None
 
 

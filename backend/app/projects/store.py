@@ -111,12 +111,26 @@ def _saved_state_hash_for_hydrated(hydrated: ImportResult) -> str:
     custom_fn = main_attr("_saved_export_state_hash", None)
     if callable(custom_fn):
         return custom_fn(hydrated)
-    active_steps = (
-        hydrated.recorded_sequence.steps
-        if hydrated.recorded_sequence and hydrated.recorded_sequence.steps
-        else hydrated.steps
+    active_bv = next(
+        (v for v in (hydrated.build_variants or []) if v.variant_id == hydrated.active_variant_id),
+        None,
     )
-    return compute_step_state_hash(hydrated.tree, active_steps, hydrated.settings, variant_id=hydrated.active_variant_id)
+    if active_bv is not None and active_bv.is_baseline:
+        active_steps = active_bv.steps or hydrated.steps
+        seq_source = "automatic"
+    elif hydrated.recorded_sequence and hydrated.recorded_sequence.steps:
+        active_steps = hydrated.recorded_sequence.steps
+        seq_source = "recorded"
+    else:
+        active_steps = hydrated.steps
+        seq_source = "automatic"
+    return compute_step_state_hash(
+        hydrated.tree,
+        active_steps,
+        hydrated.settings,
+        variant_id=hydrated.active_variant_id,
+        sequence_source=seq_source,
+    )
 
 
 def hydrate_project_result(raw_result: ImportResult, proj_path: Path) -> ImportResult:

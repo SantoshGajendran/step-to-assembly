@@ -148,7 +148,11 @@ def start_simulate_job(file_hash: str, req: SimulateJobRequest):
 
 
 @router.get("/api/project/{file_hash}/simulation-badge", response_model=SimulationBadge)
-def get_simulation_badge(file_hash: str, variant_id: Optional[str] = None):
+def get_simulation_badge(
+    file_hash: str,
+    variant_id: Optional[str] = None,
+    sequence_source: Optional[str] = None,
+):
     """Compute Phase 5 export badge strictly from the saved project state on disk."""
     cache_dir = main_attr("CACHE_DIR", CACHE_DIR)
     raw_result = main_attr("_load_raw_cached_result", load_raw_cached_result)(file_hash)
@@ -156,10 +160,31 @@ def get_simulation_badge(file_hash: str, variant_id: Optional[str] = None):
     saved_res = main_attr("_hydrate_project_result", hydrate_project_result)(raw_result, proj_path)
     if variant_id:
         _, v_steps, v_settings, _ = resolve_variant_context(saved_res, variant_id=variant_id)
+        eff_source = sequence_source
         saved_rep = load_simulation_report(cache_dir, file_hash, variant_id=variant_id)
-        return compute_simulation_badge(saved_res.tree, v_steps, v_settings, saved_rep, variant_id=variant_id)
+        return compute_simulation_badge(
+            saved_res.tree,
+            v_steps,
+            v_settings,
+            saved_rep,
+            variant_id=variant_id,
+            sequence_source=eff_source,
+        )
+    if sequence_source == "recorded" and saved_res.recorded_sequence and saved_res.recorded_sequence.steps:
+        eff_steps = saved_res.recorded_sequence.steps
+        eff_source = "recorded"
+    else:
+        eff_steps = saved_res.steps
+        eff_source = sequence_source
     saved_rep = load_simulation_report(cache_dir, file_hash)
-    return compute_simulation_badge(saved_res.tree, saved_res.steps, saved_res.settings, saved_rep)
+    return compute_simulation_badge(
+        saved_res.tree,
+        eff_steps,
+        saved_res.settings,
+        saved_rep,
+        variant_id=None,
+        sequence_source=eff_source,
+    )
 
 
 @router.get("/api/project/{file_hash}/simulation-report", response_model=SimulationReport)
