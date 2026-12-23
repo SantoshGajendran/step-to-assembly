@@ -23,6 +23,7 @@ export function useSimulation(
   const simTokenRef = useRef(0);
   const pollAbortRef = useRef<AbortController | null>(null);
   const activeSimulationJobRef = useRef<string | null>(null);
+  const lastCompletedSimJobIdRef = useRef<string | null>(null);
   const simulatedFileHashRef = useRef<string | null>(null);
   const lastPhysicsSigRef = useRef<string>('');
 
@@ -85,6 +86,7 @@ export function useSimulation(
     }
     setSimReport(null);
     setSimJob(null);
+    lastCompletedSimJobIdRef.current = null;
     setSimBadge({
       status: wasSimForFile ? 'stale' : 'not_simulated',
       label: wasSimForFile ? 'Stale (needs re-simulation)' : 'Not simulated for the current project state',
@@ -97,7 +99,7 @@ export function useSimulation(
 
     if (!result?.file_hash || dirty) return;
     const ctrl = new AbortController();
-    fetchSimulationBadge(result.file_hash, activeVariantId, ctrl.signal)
+    fetchSimulationBadge(result.file_hash, activeVariantId, ctrl.signal, sequenceSource)
       .then((badge) => {
         if (ctrl.signal.aborted) return;
         setSimBadge(badge);
@@ -184,6 +186,7 @@ export function useSimulation(
         return;
       }
       if (job.status === 'cancelled') {
+        lastCompletedSimJobIdRef.current = job.job_id;
         activeSimulationJobRef.current = null;
         setSimJob(null);
         return;
@@ -206,36 +209,51 @@ export function useSimulation(
           });
           return;
         }
-        const badgeQuery = activeVariantId ? `?variant_id=${encodeURIComponent(activeVariantId)}` : '';
+        const badgeParams = new URLSearchParams();
+        if (activeVariantId) badgeParams.set('variant_id', activeVariantId);
+        if (sequenceSource) badgeParams.set('sequence_source', sequenceSource);
+        const badgeQuery = badgeParams.toString() ? `?${badgeParams.toString()}` : '';
         const badgeRes = await fetch(`/api/project/${result.file_hash}/simulation-badge${badgeQuery}`, {
           signal: pollCtrl.signal,
         });
         if (badgeRes.ok) {
           const bData: SimulationBadge = await badgeRes.json();
+          // B2.2: Never fabricate a green "passed" badge for unsaved (dirty) or stale states.
           let resolvedBadge = bData;
-          if ((bData.status === 'not_simulated' || (dirty && bData.status === 'stale')) && loadedRep) {
+          if (bData.status === 'not_simulated' && loadedRep && !dirty) {
             const unchk = loadedRep.unchecked_items?.length ?? 0;
-            const ok = loadedRep.verdict === 'green' || loadedRep.verdict === 'amber';
+            const isAmber = loadedRep.verdict === 'amber';
+            const isOk = loadedRep.verdict === 'green' || isAmber;
             resolvedBadge = {
-              status: ok ? (unchk > 0 ? 'passed_with_unchecked' : 'passed') : 'failed',
-              label: ok
+              status: isOk ? (unchk > 0 || isAmber ? 'passed_with_unchecked' : 'passed') : 'failed',
+              label: isOk
                 ? unchk > 0
                   ? `Passed with ${unchk} unchecked`
+                  : isAmber
+                  ? 'Passed with warnings (amber)'
                   : 'Passed (modelled checks)'
                 : `Failed (${loadedRep.red_count} blocking)`,
               variant_id: activeVariantId,
               step_state_hash: loadedRep.step_state_hash,
               saved_state_hash: '',
               simulator_version: loadedRep.simulator_version,
+              verdict: loadedRep.verdict,
               assumptions: loadedRep.assumptions ?? [],
               unchecked_items: loadedRep.unchecked_items ?? [],
             };
+          } else if (dirty && bData.status !== 'stale') {
+            resolvedBadge = {
+              ...bData,
+              status: 'stale',
+              label: 'Unsaved edits — save & re-simulate to verify',
+            };
           }
           setSimBadge(resolvedBadge);
-          if (activeVariantId) {
+          if (activeVariantId && !dirty) {
             onBadgeUpdated?.(activeVariantId, resolvedBadge);
           }
         }
+        lastCompletedSimJobIdRef.current = job.job_id;
         activeSimulationJobRef.current = null;
         setSimJob(null);
       }
@@ -264,6 +282,7 @@ export function useSimulation(
     setShowSimPanel,
     simTokenRef,
     activeSimulationJobRef,
+    lastCompletedSimJobIdRef,
     simulatedFileHashRef,
     handleCancelSimulation,
     handleRunSimulation,

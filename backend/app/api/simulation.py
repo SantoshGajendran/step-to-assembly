@@ -74,24 +74,33 @@ def start_simulate_job(file_hash: str, req: SimulateJobRequest):
     saved_res = hydrate_fn(raw_result, proj_path)
 
     target_vid = req.variant_id
+    eff_source: Optional[str] = req.sequence_source
     if req.use_saved:
         if target_vid:
             _, eff_steps, eff_settings, _ = resolve_variant_context(saved_res, variant_id=target_vid)
         else:
             eff_settings = saved_res.settings
-            eff_steps = (
-                saved_res.recorded_sequence.steps
-                if (req.sequence_source == "recorded" and saved_res.recorded_sequence and saved_res.recorded_sequence.steps)
-                else saved_res.steps
-            )
+            if req.sequence_source == "recorded" and saved_res.recorded_sequence and saved_res.recorded_sequence.steps:
+                eff_steps = saved_res.recorded_sequence.steps
+                eff_source = "recorded"
+            else:
+                eff_steps = saved_res.steps
+                eff_source = req.sequence_source or "automatic"
         state_src: Literal["live_request", "saved_project"] = "saved_project"
     else:
         saved_res, eff_settings = hydrate_for_live_settings(file_hash, req.settings)
         eff_steps = req.steps
+        eff_source = req.sequence_source
         state_src = "live_request"
 
     solver_up = effective_solver_up_axis(eff_settings)
-    expected_state_hash = compute_step_state_hash(saved_res.tree, eff_steps, eff_settings, variant_id=target_vid)
+    expected_state_hash = compute_step_state_hash(
+        saved_res.tree,
+        eff_steps,
+        eff_settings,
+        variant_id=target_vid,
+        sequence_source=eff_source,
+    )
     job_id = f"sim_{str(uuid.uuid4())[:8]}"
     initial = JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued simulation")
 
@@ -122,6 +131,7 @@ def start_simulate_job(file_hash: str, req: SimulateJobRequest):
             cancel_check=cancel_check,
             variant_id=target_vid,
             up_axis=solver_up,
+            sequence_source=eff_source,
         )
         rep = rep.model_copy(update={"state_source": state_src})
         if req.use_saved:
@@ -138,7 +148,13 @@ def start_simulate_job(file_hash: str, req: SimulateJobRequest):
                         if (req.sequence_source == "recorded" and cur_saved.recorded_sequence and cur_saved.recorded_sequence.steps)
                         else cur_saved.steps
                     )
-                cur_state_hash = compute_step_state_hash(cur_saved.tree, cur_steps, cur_settings, variant_id=target_vid)
+                cur_state_hash = compute_step_state_hash(
+                    cur_saved.tree,
+                    cur_steps,
+                    cur_settings,
+                    variant_id=target_vid,
+                    sequence_source=eff_source,
+                )
                 if cur_state_hash == expected_state_hash:
                     save_simulation_report(cache_dir, saved_res.file_hash, rep, variant_id=target_vid)
         job_mgr.cache_simulation_report(job_id, rep)

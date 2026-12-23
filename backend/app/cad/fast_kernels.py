@@ -11,12 +11,15 @@ from __future__ import annotations
 import logging
 import math
 import sys
+import threading
 
 import numpy as np
 
 _LOGGER = logging.getLogger(__name__)
 
 _NUMBA_AVAILABLE = False
+_NUMBA_INIT_DONE = False
+_NUMBA_INIT_LOCK = threading.Lock()
 _NUMBA_ERROR: str | None = None
 
 
@@ -578,33 +581,446 @@ def _build_numba_kernels():
 
         return False
 
-    # Warm-compile both kernels once with real dtypes so TypingError / cache RuntimeError
+    @njit(cache=use_cache, nogil=True)
+    def _seg_tri_hit(
+        sx: float, sy: float, sz: float,
+        ex: float, ey: float, ez: float,
+        v0x: float, v0y: float, v0z: float,
+        v1x: float, v1y: float, v1z: float,
+        v2x: float, v2y: float, v2z: float,
+        eps: float,
+    ) -> bool:
+        dx = ex - sx
+        dy = ey - sy
+        dz = ez - sz
+        seg_len = (dx * dx + dy * dy + dz * dz) ** 0.5
+        if seg_len <= 1e-8:
+            return False
+        inv_l = 1.0 / seg_len
+        dx *= inv_l
+        dy *= inv_l
+        dz *= inv_l
+
+        e1x = v1x - v0x
+        e1y = v1y - v0y
+        e1z = v1z - v0z
+        e2x = v2x - v0x
+        e2y = v2y - v0y
+        e2z = v2z - v0z
+
+        hx = dy * e2z - dz * e2y
+        hy = dz * e2x - dx * e2z
+        hz = dx * e2y - dy * e2x
+        a = e1x * hx + e1y * hy + e1z * hz
+        if a > -1e-9 and a < 1e-9:
+            return False
+        f = 1.0 / a
+        tx = sx - v0x
+        ty = sy - v0y
+        tz = sz - v0z
+        u = f * (tx * hx + ty * hy + tz * hz)
+        if u <= 1e-4 or u >= 1.0 - 1e-4:
+            return False
+        qx = ty * e1z - tz * e1y
+        qy = tz * e1x - tx * e1z
+        qz = tx * e1y - ty * e1x
+        v = f * (dx * qx + dy * qy + dz * qz)
+        if v <= 1e-4 or (u + v) >= 1.0 - 1e-4:
+            return False
+        t = f * (e2x * qx + e2y * qy + e2z * qz)
+        end_eps = 1e-3 if 1e-3 < 0.05 * seg_len else 0.05 * seg_len
+        return t > end_eps and t < seg_len - end_eps
+
+    @njit(cache=use_cache, nogil=True)
+    def _triangles_intersect_jit(
+        tris_a: np.ndarray,
+        ta_min: np.ndarray,
+        ta_max: np.ndarray,
+        tris_b: np.ndarray,
+        tb_min: np.ndarray,
+        tb_max: np.ndarray,
+        ox: float, oy: float, oz: float,
+        bmin_bx: float, bmin_by: float, bmin_bz: float,
+        bmax_bx: float, bmax_by: float, bmax_bz: float,
+        eps: float,
+    ) -> bool:
+        n_a = tris_a.shape[0]
+        n_b = tris_b.shape[0]
+        if n_a == 0 or n_b == 0:
+            return False
+
+        # Pass 1: collect triangles of A overlapping B's global box, build tight A box
+        cand_a = np.empty(n_a, dtype=np.int64)
+        ma = 0
+        sa_lx, sa_ly, sa_lz = 1e300, 1e300, 1e300
+        sa_hx, sa_hy, sa_hz = -1e300, -1e300, -1e300
+        for i in range(n_a):
+            ax0 = ta_min[i, 0] + ox
+            ax1 = ta_max[i, 0] + ox
+            if ax1 < bmin_bx - eps or ax0 > bmax_bx + eps:
+                continue
+            ay0 = ta_min[i, 1] + oy
+            ay1 = ta_max[i, 1] + oy
+            if ay1 < bmin_by - eps or ay0 > bmax_by + eps:
+                continue
+            az0 = ta_min[i, 2] + oz
+            az1 = ta_max[i, 2] + oz
+            if az1 < bmin_bz - eps or az0 > bmax_bz + eps:
+                continue
+            cand_a[ma] = i
+            ma += 1
+            if ax0 < sa_lx: sa_lx = ax0
+            if ax1 > sa_hx: sa_hx = ax1
+            if ay0 < sa_ly: sa_ly = ay0
+            if ay1 > sa_hy: sa_hy = ay1
+            if az0 < sa_lz: sa_lz = az0
+            if az1 > sa_hz: sa_hz = az1
+        if ma == 0:
+            return False
+
+        # Pass 2: collect triangles of B overlapping tight A box, build tight B box
+        cand_b = np.empty(n_b, dtype=np.int64)
+        mb = 0
+        sb_lx, sb_ly, sb_lz = 1e300, 1e300, 1e300
+        sb_hx, sb_hy, sb_hz = -1e300, -1e300, -1e300
+        for j in range(n_b):
+            bx0 = tb_min[j, 0]
+            bx1 = tb_max[j, 0]
+            if bx1 < sa_lx - eps or bx0 > sa_hx + eps:
+                continue
+            by0 = tb_min[j, 1]
+            by1 = tb_max[j, 1]
+            if by1 < sa_ly - eps or by0 > sa_hy + eps:
+                continue
+            bz0 = tb_min[j, 2]
+            bz1 = tb_max[j, 2]
+            if bz1 < sa_lz - eps or bz0 > sa_hz + eps:
+                continue
+            cand_b[mb] = j
+            mb += 1
+            if bx0 < sb_lx: sb_lx = bx0
+            if bx1 > sb_hx: sb_hx = bx1
+            if by0 < sb_ly: sb_ly = by0
+            if by1 > sb_hy: sb_hy = by1
+            if bz0 < sb_lz: sb_lz = bz0
+            if bz1 > sb_hz: sb_hz = bz1
+        if mb == 0:
+            return False
+
+        # Pass 3: tighten A against tight B box
+        keep_a = np.empty(ma, dtype=np.int64)
+        ka = 0
+        for idx in range(ma):
+            i = cand_a[idx]
+            if (ta_max[i, 0] + ox < sb_lx - eps or ta_min[i, 0] + ox > sb_hx + eps or
+                ta_max[i, 1] + oy < sb_ly - eps or ta_min[i, 1] + oy > sb_hy + eps or
+                ta_max[i, 2] + oz < sb_lz - eps or ta_min[i, 2] + oz > sb_hz + eps):
+                continue
+            keep_a[ka] = i
+            ka += 1
+        if ka == 0:
+            return False
+
+        # Best sweep axis (widest span of mutual overlap box)
+        sx = (sa_hx if sa_hx < sb_hx else sb_hx) - (sa_lx if sa_lx > sb_lx else sb_lx)
+        sy = (sa_hy if sa_hy < sb_hy else sb_hy) - (sa_ly if sa_ly > sb_ly else sb_ly)
+        sz = (sa_hz if sa_hz < sb_hz else sb_hz) - (sa_lz if sa_lz > sb_lz else sb_lz)
+        ax = 0
+        if sy > sx and sy >= sz:
+            ax = 1
+        elif sz > sx and sz > sy:
+            ax = 2
+        off_ax = ox if ax == 0 else (oy if ax == 1 else oz)
+
+        # Sort B along best axis for sweep-and-prune
+        b_lo = np.empty(mb, dtype=np.float64)
+        for idx in range(mb):
+            b_lo[idx] = tb_min[cand_b[idx], ax]
+        order_b = np.argsort(b_lo)
+        b_sorted = np.empty(mb, dtype=np.int64)
+        b_lo_s = np.empty(mb, dtype=np.float64)
+        b_hi_max = np.empty(mb, dtype=np.float64)
+        cur_max = -1e300
+        for k in range(mb):
+            j = cand_b[order_b[k]]
+            b_sorted[k] = j
+            b_lo_s[k] = tb_min[j, ax]
+            hi = tb_max[j, ax]
+            if hi > cur_max:
+                cur_max = hi
+            b_hi_max[k] = cur_max
+
+        # Sweep-and-prune pairwise triangle AABB overlap + bidirectional edge-vs-tri
+        for ia in range(ka):
+            i = keep_a[ia]
+            ax0 = ta_min[i, 0] + ox
+            ax1 = ta_max[i, 0] + ox
+            ay0 = ta_min[i, 1] + oy
+            ay1 = ta_max[i, 1] + oy
+            az0 = ta_min[i, 2] + oz
+            az1 = ta_max[i, 2] + oz
+            alo = ta_min[i, ax] + off_ax - eps
+            ahi = ta_max[i, ax] + off_ax + eps
+
+            p0x = tris_a[i, 0, 0] + ox; p0y = tris_a[i, 0, 1] + oy; p0z = tris_a[i, 0, 2] + oz
+            p1x = tris_a[i, 1, 0] + ox; p1y = tris_a[i, 1, 1] + oy; p1z = tris_a[i, 1, 2] + oz
+            p2x = tris_a[i, 2, 0] + ox; p2y = tris_a[i, 2, 1] + oy; p2z = tris_a[i, 2, 2] + oz
+
+            for k in range(mb):
+                if b_lo_s[k] > ahi:
+                    break
+                if b_hi_max[k] < alo:
+                    continue
+                j = b_sorted[k]
+                if (tb_max[j, 0] < ax0 - eps or tb_min[j, 0] > ax1 + eps or
+                    tb_max[j, 1] < ay0 - eps or tb_min[j, 1] > ay1 + eps or
+                    tb_max[j, 2] < az0 - eps or tb_min[j, 2] > az1 + eps):
+                    continue
+                q0x = tris_b[j, 0, 0]; q0y = tris_b[j, 0, 1]; q0z = tris_b[j, 0, 2]
+                q1x = tris_b[j, 1, 0]; q1y = tris_b[j, 1, 1]; q1z = tris_b[j, 1, 2]
+                q2x = tris_b[j, 2, 0]; q2y = tris_b[j, 2, 1]; q2z = tris_b[j, 2, 2]
+                if (_seg_tri_hit(p0x, p0y, p0z, p1x, p1y, p1z, q0x, q0y, q0z, q1x, q1y, q1z, q2x, q2y, q2z, eps) or
+                    _seg_tri_hit(p1x, p1y, p1z, p2x, p2y, p2z, q0x, q0y, q0z, q1x, q1y, q1z, q2x, q2y, q2z, eps) or
+                    _seg_tri_hit(p2x, p2y, p2z, p0x, p0y, p0z, q0x, q0y, q0z, q1x, q1y, q1z, q2x, q2y, q2z, eps) or
+                    _seg_tri_hit(q0x, q0y, q0z, q1x, q1y, q1z, p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, eps) or
+                    _seg_tri_hit(q1x, q1y, q1z, q2x, q2y, q2z, p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, eps) or
+                    _seg_tri_hit(q2x, q2y, q2z, q0x, q0y, q0z, p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, eps)):
+                    return True
+        return False
+
+    @njit(cache=use_cache, nogil=True)
+    def _coplanar_sliding_overlap_jit(
+        tris_a: np.ndarray,
+        ta_min: np.ndarray,
+        ta_max: np.ndarray,
+        na: np.ndarray,
+        tris_b: np.ndarray,
+        tb_min: np.ndarray,
+        tb_max: np.ndarray,
+        nb: np.ndarray,
+        ox: float, oy: float, oz: float,
+        bmin_bx: float, bmin_by: float, bmin_bz: float,
+        bmax_bx: float, bmax_by: float, bmax_bz: float,
+        dx: float, dy: float, dz: float,
+        gap_tol: float,
+    ) -> bool:
+        n_a = tris_a.shape[0]
+        n_b = tris_b.shape[0]
+        if n_a == 0 or n_b == 0:
+            return False
+
+        cand_a = np.empty(n_a, dtype=np.int64)
+        ma = 0
+        sa_lx, sa_ly, sa_lz = 1e300, 1e300, 1e300
+        sa_hx, sa_hy, sa_hz = -1e300, -1e300, -1e300
+        for i in range(n_a):
+            ax0 = ta_min[i, 0] + ox
+            ax1 = ta_max[i, 0] + ox
+            if ax1 < bmin_bx - gap_tol or ax0 > bmax_bx + gap_tol:
+                continue
+            ay0 = ta_min[i, 1] + oy
+            ay1 = ta_max[i, 1] + oy
+            if ay1 < bmin_by - gap_tol or ay0 > bmax_by + gap_tol:
+                continue
+            az0 = ta_min[i, 2] + oz
+            az1 = ta_max[i, 2] + oz
+            if az1 < bmin_bz - gap_tol or az0 > bmax_bz + gap_tol:
+                continue
+            nd = na[i, 0] * dx + na[i, 1] * dy + na[i, 2] * dz
+            if nd > 0.25 or nd < -0.25:
+                continue
+            cand_a[ma] = i
+            ma += 1
+            if ax0 < sa_lx: sa_lx = ax0
+            if ax1 > sa_hx: sa_hx = ax1
+            if ay0 < sa_ly: sa_ly = ay0
+            if ay1 > sa_hy: sa_hy = ay1
+            if az0 < sa_lz: sa_lz = az0
+            if az1 > sa_hz: sa_hz = az1
+        if ma == 0:
+            return False
+
+        cand_b = np.empty(n_b, dtype=np.int64)
+        mb = 0
+        for j in range(n_b):
+            bx0 = tb_min[j, 0]
+            bx1 = tb_max[j, 0]
+            if bx1 < sa_lx - gap_tol or bx0 > sa_hx + gap_tol:
+                continue
+            by0 = tb_min[j, 1]
+            by1 = tb_max[j, 1]
+            if by1 < sa_ly - gap_tol or by0 > sa_hy + gap_tol:
+                continue
+            bz0 = tb_min[j, 2]
+            bz1 = tb_max[j, 2]
+            if bz1 < sa_lz - gap_tol or bz0 > sa_hz + gap_tol:
+                continue
+            nd = nb[j, 0] * dx + nb[j, 1] * dy + nb[j, 2] * dz
+            if nd > 0.36 or nd < -0.36:
+                continue
+            cand_b[mb] = j
+            mb += 1
+        if mb == 0:
+            return False
+
+        for ia in range(ma):
+            i = cand_a[ia]
+            nax, nay, naz = na[i, 0], na[i, 1], na[i, 2]
+            anx = -nax if nax < 0 else nax
+            any_ = -nay if nay < 0 else nay
+            anz = -naz if naz < 0 else naz
+            drop_ax = 0
+            if any_ > anx and any_ >= anz:
+                drop_ax = 1
+            elif anz > anx and anz > any_:
+                drop_ax = 2
+            ax0 = ta_min[i, 0] + ox; ax1 = ta_max[i, 0] + ox
+            ay0 = ta_min[i, 1] + oy; ay1 = ta_max[i, 1] + oy
+            az0 = ta_min[i, 2] + oz; az1 = ta_max[i, 2] + oz
+            v0x = tris_a[i, 0, 0] + ox; v0y = tris_a[i, 0, 1] + oy; v0z = tris_a[i, 0, 2] + oz
+
+            for ib in range(mb):
+                j = cand_b[ib]
+                dot = nax * nb[j, 0] + nay * nb[j, 1] + naz * nb[j, 2]
+                if dot < 0.0:
+                    dot = -dot
+                if dot <= 0.995:
+                    continue
+                pd = (v0x - tris_b[j, 0, 0]) * nax + (v0y - tris_b[j, 0, 1]) * nay + (v0z - tris_b[j, 0, 2]) * naz
+                if pd < 0.0:
+                    pd = -pd
+                if pd > gap_tol:
+                    continue
+                if drop_ax != 0:
+                    lo = ax0 if ax0 > tb_min[j, 0] else tb_min[j, 0]
+                    hi = ax1 if ax1 < tb_max[j, 0] else tb_max[j, 0]
+                    if hi - lo <= 0.2:
+                        continue
+                if drop_ax != 1:
+                    lo = ay0 if ay0 > tb_min[j, 1] else tb_min[j, 1]
+                    hi = ay1 if ay1 < tb_max[j, 1] else tb_max[j, 1]
+                    if hi - lo <= 0.2:
+                        continue
+                if drop_ax != 2:
+                    lo = az0 if az0 > tb_min[j, 2] else tb_min[j, 2]
+                    hi = az1 if az1 < tb_max[j, 2] else tb_max[j, 2]
+                    if hi - lo <= 0.2:
+                        continue
+                return True
+        return False
+
+    # Warm-compile kernels once with real dtypes so TypingError / cache RuntimeError
     # are caught immediately at init instead of mid-request.
     dummy_tris = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], dtype=np.float64)
     dummy_min = dummy_tris.min(axis=1)
     dummy_max = dummy_tris.max(axis=1)
+    dummy_norm = np.array([[0.0, 0.0, 1.0]], dtype=np.float64)
     dummy_origins = np.array([[0.25, 0.25, -1.0]], dtype=np.float64)
     dummy_dir = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     dummy_end = np.array([[0.25, 0.25, 1.0]], dtype=np.float64)
 
     _ = _ray_bundle_hits_mesh_jit(dummy_tris, dummy_min, dummy_max, dummy_origins, dummy_dir, 0.1, 10.0)
     _ = _segments_intersect_triangles_jit(dummy_origins, dummy_end, dummy_tris, 1e-6)
-    return _ray_bundle_hits_mesh_jit, _segments_intersect_triangles_jit
+    _ = _triangles_intersect_jit(dummy_tris, dummy_min, dummy_max, dummy_tris, dummy_min, dummy_max, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1e-5)
+    _ = _coplanar_sliding_overlap_jit(dummy_tris, dummy_min, dummy_max, dummy_norm, dummy_tris, dummy_min, dummy_max, dummy_norm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.05)
+    return _ray_bundle_hits_mesh_jit, _segments_intersect_triangles_jit, _triangles_intersect_jit, _coplanar_sliding_overlap_jit
 
 
 _ray_bundle_jit = None
 _segments_jit = None
-try:
-    _ray_bundle_jit, _segments_jit = _build_numba_kernels()
-    _NUMBA_AVAILABLE = True
-except Exception as _exc:
-    _NUMBA_AVAILABLE = False
-    _NUMBA_ERROR = f"{type(_exc).__name__}: {_exc}"
-    _LOGGER.warning("Numba fast kernels unavailable; falling back to NumPy: %s", _NUMBA_ERROR)
+_triangles_jit = None
+_coplanar_jit = None
+
+
+def _ensure_numba_kernels() -> bool:
+    """Lazy thread-safe Numba initialization so cold imports and parse workers stay fast."""
+    global _NUMBA_AVAILABLE, _NUMBA_INIT_DONE, _NUMBA_ERROR
+    global _ray_bundle_jit, _segments_jit, _triangles_jit, _coplanar_jit
+    if _NUMBA_INIT_DONE:
+        return _NUMBA_AVAILABLE
+    with _NUMBA_INIT_LOCK:
+        if _NUMBA_INIT_DONE:
+            return _NUMBA_AVAILABLE
+        try:
+            _ray_bundle_jit, _segments_jit, _triangles_jit, _coplanar_jit = _build_numba_kernels()
+            _NUMBA_AVAILABLE = True
+        except Exception as _exc:
+            _NUMBA_AVAILABLE = False
+            _NUMBA_ERROR = f"{type(_exc).__name__}: {_exc}"
+            _LOGGER.warning("Numba fast kernels unavailable; falling back to NumPy: %s", _NUMBA_ERROR)
+        finally:
+            _NUMBA_INIT_DONE = True
+        return _NUMBA_AVAILABLE
+
+
+def fast_triangles_intersect(
+    tris_a: np.ndarray,
+    ta_min: np.ndarray,
+    ta_max: np.ndarray,
+    tris_b: np.ndarray,
+    tb_min: np.ndarray,
+    tb_max: np.ndarray,
+    offset_a: np.ndarray | None,
+    bounds_b: tuple[np.ndarray, np.ndarray],
+    eps: float = 1e-5,
+) -> bool | None:
+    """Zero-allocation Numba triangle-triangle intersection with best-axis sweep-and-prune."""
+    if not (_ensure_numba_kernels() and _triangles_jit is not None):
+        return None
+    if len(tris_a) == 0 or len(tris_b) == 0:
+        return False
+    ox = float(offset_a[0]) if offset_a is not None else 0.0
+    oy = float(offset_a[1]) if offset_a is not None else 0.0
+    oz = float(offset_a[2]) if offset_a is not None else 0.0
+    bmin_b, bmax_b = bounds_b
+    return bool(
+        _triangles_jit(
+            tris_a, ta_min, ta_max, tris_b, tb_min, tb_max,
+            ox, oy, oz,
+            float(bmin_b[0]), float(bmin_b[1]), float(bmin_b[2]),
+            float(bmax_b[0]), float(bmax_b[1]), float(bmax_b[2]),
+            float(eps),
+        )
+    )
+
+
+def fast_coplanar_sliding_overlap(
+    tris_a: np.ndarray,
+    ta_min: np.ndarray,
+    ta_max: np.ndarray,
+    na: np.ndarray,
+    tris_b: np.ndarray,
+    tb_min: np.ndarray,
+    tb_max: np.ndarray,
+    nb: np.ndarray,
+    offset_a: np.ndarray | None,
+    bounds_b: tuple[np.ndarray, np.ndarray],
+    seg_dir: np.ndarray,
+    gap_tol: float = 0.05,
+) -> bool | None:
+    """Zero-allocation Numba coplanar sliding overlap check."""
+    if not (_ensure_numba_kernels() and _coplanar_jit is not None):
+        return None
+    if len(tris_a) == 0 or len(tris_b) == 0:
+        return False
+    ox = float(offset_a[0]) if offset_a is not None else 0.0
+    oy = float(offset_a[1]) if offset_a is not None else 0.0
+    oz = float(offset_a[2]) if offset_a is not None else 0.0
+    bmin_b, bmax_b = bounds_b
+    return bool(
+        _coplanar_jit(
+            tris_a, ta_min, ta_max, na, tris_b, tb_min, tb_max, nb,
+            ox, oy, oz,
+            float(bmin_b[0]), float(bmin_b[1]), float(bmin_b[2]),
+            float(bmax_b[0]), float(bmax_b[1]), float(bmax_b[2]),
+            float(seg_dir[0]), float(seg_dir[1]), float(seg_dir[2]),
+            float(gap_tol),
+        )
+    )
 
 
 def numba_enabled() -> bool:
-    return _NUMBA_AVAILABLE
+    return _ensure_numba_kernels()
 
 
 def fast_ray_bundle_hits_mesh(
@@ -619,7 +1035,7 @@ def fast_ray_bundle_hits_mesh(
     """Fast ray-bundle vs triangle-mesh intersection (Numba when available, NumPy fallback)."""
     if len(tris) == 0 or len(origins) == 0:
         return False
-    if _NUMBA_AVAILABLE and _ray_bundle_jit is not None:
+    if _ensure_numba_kernels() and _ray_bundle_jit is not None:
         return bool(
             _ray_bundle_jit(
                 np.ascontiguousarray(tris, dtype=np.float64),
@@ -641,7 +1057,7 @@ def fast_segments_intersect_triangles(
     eps: float = 1e-6,
 ) -> bool | None:
     """Fast Moller-Trumbore segment-vs-triangle test via Numba; returns None if Numba unavailable."""
-    if not (_NUMBA_AVAILABLE and _segments_jit is not None):
+    if not (_ensure_numba_kernels() and _segments_jit is not None):
         return None
     if len(seg_starts) == 0 or len(tris) == 0:
         return False

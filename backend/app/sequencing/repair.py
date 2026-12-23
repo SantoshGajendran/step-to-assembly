@@ -1378,7 +1378,7 @@ def diagnose_and_fix_sequence(
             moved_part = src_sp.model_copy(
                 update={
                     "remove_dir": [float(best_dir[0]), float(best_dir[1]), float(best_dir[2])],
-                    "collision_free": True,
+                    "collision_free": False,
                     "collision_checked": False,
                     "suggested": True,
                 }

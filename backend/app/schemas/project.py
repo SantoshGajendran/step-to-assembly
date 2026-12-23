@@ -69,6 +69,7 @@ class ProjectSettings(BaseModel):
     line_axis: Optional[LineAxisChoice] = None
     exposure_band_margin: float = Field(default=0.25, ge=0.0, le=1.0)
     role_overrides: dict[str, Literal["base", "upright", "deck", "inner", "panel", "door", "fastener"]] = Field(default_factory=dict)
+    part_type_overrides: dict[str, str] = Field(default_factory=dict)
     anchor_unit_id: Optional[str] = None
     anchor_instance_path: Optional[str] = None
     anchor_part_no: Optional[str] = None

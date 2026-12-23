@@ -76,6 +76,8 @@ export interface SimulationBadge {
   assumptions: string[];
   unchecked_items?: Array<{ unit_id: string; reason: string }>;
   timestamp?: string | null;
+  sequence_complete?: boolean | null;
+  physical_verification_complete?: boolean | null;
 }
 
 export interface SimulationReport {
@@ -91,7 +93,7 @@ export interface SimulationReport {
   disagreements: SimulationDisagreement[];
   total_elapsed_s: number;
   pruning_ratio: number;
-  peak_ram_mb: number;
+  peak_ram_mb: number | null;
   green_count: number;
   amber_count: number;
   red_count: number;

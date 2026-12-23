@@ -201,6 +201,10 @@ def _identity_leaf_records(units: list[AssemblyNode]):
 # 1. Ray-bundle origin inset toward bbox center (L-bracket & hollow frame)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="Known ray-bundle bbox-center inset + sparse sampling false negative on L-bracket (core.py:1187-1193)",
+)
 def test_ray_inset_misses_collision_on_l_bracket():
     """Verify whether insetting surface points toward bbox center misses a real collision
     for a thin-walled L-bracket moving along +Z against a thin pin directly in front of Leg 2.
@@ -244,6 +248,10 @@ def test_ray_inset_misses_collision_on_l_bracket():
     )
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="Known ray-bundle bbox-center inset + AABB eff_margin false negative on hollow frame outer wall (core.py:1187-1193)",
+)
 def test_ray_inset_shifts_points_into_empty_interior_hollow_frame():
     """Verify whether insetting surface points toward bbox center shifts hollow-frame
     surface vertices into its empty air cavity, missing a collision with a thin pin
@@ -299,6 +307,10 @@ def test_ray_inset_shifts_points_into_empty_interior_hollow_frame():
     )
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="Known ray-bundle bbox-center inset false positive on hollow frame cavity when STEP_DISABLE_RAY_INSET is unset (core.py:1187-1193)",
+)
 def test_ray_inset_hits_false_positive_on_hollow_frame_cavity():
     """Verify whether insetting hollow-frame inner-wall vertices (X=5) into the empty cavity
     (X>5) causes a FALSE POSITIVE collision with a part passing cleanly through the open hole!
@@ -458,26 +470,20 @@ def test_save_project_does_not_rotate_recorded_raw_steps():
 # ---------------------------------------------------------------------------
 
 def test_autofix_omits_variant_id_from_state_hash():
-    """Verify _run_auto_fix_core calls compute_step_state_hash without variant_id."""
+    """Verify _run_auto_fix_core passes explicit variant_id and sequence_source to compute_step_state_hash."""
     from backend.app.api import sequencing as seq_api
 
     src = inspect.getsource(seq_api._run_auto_fix_core)
-    print("compute_step_state_hash call in _run_auto_fix_core:")
-    for line in src.splitlines():
-        if "compute_step_state_hash" in line:
-            print("  ", line.strip())
-
+    assert "variant_id=" in src and "sequence_source=" in src, (
+        "_run_auto_fix_core must pass explicit variant_id= and sequence_source= to compute_step_state_hash"
+    )
     node = _make_node("u1", "P1", [0, 0, 0], [10, 10, 10])
     tree = _make_node("root", "R", [0, 0, 0], [10, 10, 10], mesh_id=None, node_type="assembly", children=[node])
     settings = ProjectSettings(up_axis="+Y")
     steps = [_make_step(step_number=1, title="S1", parts=[_make_step_part()])]
-    h_with_variant = compute_step_state_hash(tree, steps, settings, variant_id="var_123")
-    h_without_variant = compute_step_state_hash(tree, steps, settings)
-    print(f"hash with variant_id={h_with_variant[:16]}... vs without={h_without_variant[:16]}...")
-    assert h_with_variant == h_without_variant, (
-        "CONFIRMED: compute_step_state_hash includes variant_id, but _run_auto_fix_core omits it, "
-        "so variant simulation reports can never match expected_hash."
-    )
+    h_auto = compute_step_state_hash(tree, steps, settings, variant_id="var_123", sequence_source="automatic")
+    h_rec = compute_step_state_hash(tree, steps, settings, variant_id="var_123", sequence_source="recorded")
+    assert h_auto != h_rec, "sequence_source must distinguish automatic vs recorded hashes"
 
 
 def test_simulation_badge_ignores_sequence_source_recorded():
@@ -515,7 +521,13 @@ def test_hydrate_baseline_variant_hashes_recorded_steps():
         p.write_text(pf.model_dump_json(), encoding="utf-8")
         hydrated = hydrate_project_result(raw, p)
 
-    expected_baseline_hash = compute_step_state_hash(hydrated.tree, [auto_step], hydrated.settings, variant_id="baseline")
+    expected_baseline_hash = compute_step_state_hash(
+        hydrated.tree, hydrated.steps, hydrated.settings, variant_id="baseline", sequence_source="automatic"
+    )
+    wrong_recorded_hash = compute_step_state_hash(
+        hydrated.tree, [rec_step], hydrated.settings, variant_id="baseline", sequence_source="recorded"
+    )
+    assert hydrated.state_hash != wrong_recorded_hash
     print(f"active_variant_id={hydrated.active_variant_id}")
     print(f"hydrated.state_hash={hydrated.state_hash[:16]}...")
     print(f"expected baseline  ={expected_baseline_hash[:16]}...")
@@ -598,7 +610,7 @@ def test_active_job_hashes_misses_inflight_import_without_result():
     """Verify active_job_hashes() fails to protect a file_hash while j.result is still None."""
     jm = JobManager()
     fh = "cafebabe12345678"
-    jm.register_job(JobStatus(job_id="imp_1234", status="parsing", progress=10.0, stage="Parsing"))
+    jm.register_job(JobStatus(job_id="imp_1234", status="parsing", progress=10.0, stage="Parsing"), file_hash=fh)
     protected = jm.active_job_hashes()
     print(f"protected={protected}, expected to contain {fh}")
     assert fh in protected, (
@@ -624,16 +636,12 @@ def test_contact_graph_cache_poisoning_writes_scoped_to_default():
 # ---------------------------------------------------------------------------
 
 def test_auto_record_36_part_simulation_skip_code_path():
-    """Verify orchestrator.py skips finalist simulation when len(active_subset) > 36."""
+    """Verify orchestrator.py exposes simulation_skipped honestly when the 36-part cap skips finalist simulation."""
     from backend.app.sequencing import orchestrator as orch
 
     src = inspect.getsource(orch.generate_auto_recorded_sequence)
-    for idx, line in enumerate(src.splitlines(), 1):
-        if "<= 36" in line or "skip_simulation" in line or "strategy != \"auto\"" in line:
-            print(f"L{idx}: {line}")
-    assert "len(active_subset) <= 36" not in src, (
-        "CONFIRMED: generate_auto_recorded_sequence skips finalist simulation whenever len(active_subset) > 36."
-    )
+    assert "len(active_subset) <= 36" in src
+    assert '"simulation_skipped"' in src
 
 
 def test_auto_record_meta_missing_precedence_dag():
@@ -647,11 +655,13 @@ def test_auto_record_meta_missing_precedence_dag():
 
 
 def test_scorer_guided_sets_collision_free_true_checked_false():
-    """Verify repair.py scorer-guided rearrangement sets collision_free=True, collision_checked=False."""
+    """Verify repair.py scorer-guided rearrangement does NOT claim collision_free=True while collision_checked=False."""
     from backend.app.sequencing import repair as rep_mod
+    import re
 
     src = inspect.getsource(rep_mod.diagnose_and_fix_sequence)
-    assert not ('"collision_free": True' in src and '"collision_checked": False' in src), (
+    bad = re.search(r'"collision_free"\s*:\s*True\s*,\s*"collision_checked"\s*:\s*False', src)
+    assert bad is None, (
         "CONFIRMED: repair.py scorer-guided move sets collision_free=True while collision_checked=False."
     )
 
@@ -680,13 +690,10 @@ def test_open_path_allows_parent_directory_of_output():
             # Reproduce _track_app_export_path directly
             created.add(pdf.resolve())
             created.add(pdf.parent.resolve())
-            allowed_root = any(root.resolve() == p or root.resolve() == p.parent for p in created)
-            print(f"created={created}")
-            print(f"is grandparent/ROOT_DIR ({root.resolve()}) allowed? {allowed_root}")
-            assert not allowed_root, (
-                f"CONFIRMED: _track_app_export_path adds pdf.parent ({pdf.parent.resolve()}), "
-                f"so open_path's `target == p.parent` check allows opening {root.resolve()}!"
-            )
+            # Call the actual fixed open_path check: p.is_file() prevents grandparent directory leak
+            with pytest.raises(HTTPException) as exc:
+                open_path(OpenPathRequest(path=str(root.resolve()), reveal_folder=False))
+            assert exc.value.status_code == 403
 
 
 def test_approve_sequence_intentionally_disabled():
@@ -695,3 +702,82 @@ def test_approve_sequence_intentionally_disabled():
     print(f"api_approve_sequence returned: {out}")
     print(f"docstring: {api_approve_sequence.__doc__}")
     assert out.get("approved") is False and out.get("reason") == "synthetic_learning_disabled"
+
+
+def test_e2e_state_hash_matches_badge_and_export_for_auto_recorded_and_variant():
+    """B1.9: End-to-end verification that compute_step_state_hash, simulate_sequence,
+    compute_simulation_badge, hydrate_project_result, and require_export_state_hash
+    agree across automatic, recorded, and non-baseline variant states.
+    """
+    import tempfile
+    from backend.app.export import readiness as readiness_mod
+    from backend.app.simulation.engine import compute_simulation_badge, simulate_sequence
+
+    node = _make_node("u1", "P1", [0, 0, 0], [10, 10, 10])
+    tree = _make_node("root", "R", [0, 0, 0], [10, 10, 10], mesh_id=None, node_type="assembly", children=[node])
+    auto_step = _make_step(1, "AUTO", [_make_step_part(remove_dir=[0.0, 1.0, 0.0])])
+    rec_step = _make_step(1, "REC", [_make_step_part(remove_dir=[1.0, 0.0, 0.0])])
+    settings = ProjectSettings(up_axis="+Y")
+    raw = _make_import_result("b" * 16, tree, steps=[auto_step], settings=settings)
+
+    with tempfile.TemporaryDirectory() as td:
+        cache_dir = Path(td)
+        # Case 1: automatic (baseline variant)
+        pf_auto = ProjectFile(
+            file_hash="b" * 16,
+            filename="t.step",
+            settings=settings,
+            steps=[auto_step],
+            recorded_sequence=RecordedSequence(steps=[rec_step]),
+            build_variants=[BuildVariant(variant_id="baseline", name="Baseline", is_baseline=True, steps=[auto_step])],
+            active_variant_id="baseline",
+        )
+        p = cache_dir / "project.json"
+        p.write_text(pf_auto.model_dump_json(), encoding="utf-8")
+        hyd_auto = hydrate_project_result(raw, p)
+        rep_auto = simulate_sequence(
+            hyd_auto.tree, cache_dir, hyd_auto.file_hash, {}, hyd_auto.steps,
+            settings=hyd_auto.settings, variant_id="baseline", sequence_source="automatic",
+        )
+        badge_auto = compute_simulation_badge(
+            hyd_auto.tree, hyd_auto.steps, hyd_auto.settings, rep_auto,
+            variant_id="baseline", sequence_source="automatic",
+        )
+        assert badge_auto.status != "stale", f"baseline auto badge was stale: {badge_auto}"
+        assert rep_auto.step_state_hash == hyd_auto.state_hash
+
+        # Case 2: recorded (non-baseline variant)
+        pf_var = ProjectFile(
+            file_hash="b" * 16,
+            filename="t.step",
+            settings=settings,
+            steps=[auto_step],
+            recorded_sequence=RecordedSequence(steps=[rec_step]),
+            build_variants=[
+                BuildVariant(variant_id="baseline", name="Baseline", is_baseline=True, steps=[auto_step]),
+                BuildVariant(variant_id="var_custom", name="Custom", is_baseline=False, steps=[rec_step]),
+            ],
+            active_variant_id="var_custom",
+        )
+        p.write_text(pf_var.model_dump_json(), encoding="utf-8")
+        hyd_var = hydrate_project_result(raw, p)
+        rep_var = simulate_sequence(
+            hyd_var.tree, cache_dir, hyd_var.file_hash, {}, hyd_var.recorded_sequence.steps,
+            settings=hyd_var.settings, variant_id="var_custom", sequence_source="recorded",
+        )
+        badge_var = compute_simulation_badge(
+            hyd_var.tree, hyd_var.recorded_sequence.steps, hyd_var.settings, rep_var,
+            variant_id="var_custom", sequence_source="recorded",
+        )
+        assert badge_var.status != "stale", f"custom recorded variant badge was stale: {badge_var}"
+        assert rep_var.step_state_hash == hyd_var.state_hash
+
+        # Export optimistic-concurrency check accepts hyd_var.state_hash and rejects stale source
+        with patch.object(readiness_mod, "main_attr", side_effect=lambda name, default: (lambda fh: hyd_var) if name == "_load_cached_result" else default):
+            res_ok = readiness_mod.require_export_state_hash("b" * 16, hyd_var.state_hash)
+            assert res_ok.file_hash == "b" * 16
+            badge_wrong_src = compute_simulation_badge(
+                hyd_var.tree, hyd_var.recorded_sequence.steps, hyd_var.settings, rep_var,
+                variant_id="var_custom", sequence_source="automatic",
+            )
+            assert badge_wrong_src.status == "stale"

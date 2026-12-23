@@ -108,6 +108,16 @@ def _triangles_intersect(
     if len(tris_a) == 0 or len(tris_b) == 0:
         return False
 
+    if tri_bounds_a is not None and tri_bounds_b is not None:
+        from ..cad.fast_kernels import fast_triangles_intersect
+        jit_hit = fast_triangles_intersect(
+            tris_a, tri_bounds_a[0], tri_bounds_a[1],
+            tris_b, tri_bounds_b[0], tri_bounds_b[1],
+            offset_a, bounds_b, eps=eps,
+        )
+        if jit_hit is not None:
+            return jit_hit
+
     if tri_bounds_a is not None:
         ta_min = tri_bounds_a[0] + offset_a if offset_a is not None else tri_bounds_a[0]
         ta_max = tri_bounds_a[1] + offset_a if offset_a is not None else tri_bounds_a[1]
@@ -117,15 +127,26 @@ def _triangles_intersect(
     mask_a = np.all((ta_max >= bmin_b - eps) & (ta_min <= bmax_b + eps), axis=1)
     if not np.any(mask_a):
         return False
-    ta_sub = (tris_a[mask_a] + offset_a) if offset_a is not None else tris_a[mask_a]
+    ta_min_a = ta_min[mask_a]
+    ta_max_a = ta_max[mask_a]
+    sub_a_min = ta_min_a.min(axis=0)
+    sub_a_max = ta_max_a.max(axis=0)
 
     if tri_bounds_b is not None:
         tb_min, tb_max = tri_bounds_b
     else:
         tb_min, tb_max = tris_b.min(axis=1), tris_b.max(axis=1)
-    mask_b = np.all((tb_max >= bmin_a - eps) & (tb_min <= bmax_a + eps), axis=1)
+    mask_b = np.all((tb_max >= sub_a_min - eps) & (tb_min <= sub_a_max + eps), axis=1)
     if not np.any(mask_b):
         return False
+    tb_min_b = tb_min[mask_b]
+    tb_max_b = tb_max[mask_b]
+    sub_b_min = tb_min_b.min(axis=0)
+    sub_b_max = tb_max_b.max(axis=0)
+    keep_a = np.all((ta_max_a >= sub_b_min - eps) & (ta_min_a <= sub_b_max + eps), axis=1)
+    if not np.any(keep_a):
+        return False
+    ta_sub = (tris_a[mask_a][keep_a] + offset_a) if offset_a is not None else tris_a[mask_a][keep_a]
     tb_sub = tris_b[mask_b]
 
     p0, p1, p2 = ta_sub[:, 0, :], ta_sub[:, 1, :], ta_sub[:, 2, :]
@@ -234,6 +255,10 @@ def _coplanar_sliding_overlap(
     offset_a: Optional[np.ndarray],
     seg_dir: np.ndarray,
     gap_tol: float = 0.05,
+    tri_bounds_a: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    tri_bounds_b: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    tri_normals_a: Optional[np.ndarray] = None,
+    tri_normals_b: Optional[np.ndarray] = None,
 ) -> bool:
     """Detect two coplanar faces sliding across each other at ~0mm gap with 2D area overlap."""
     bmin_a = bounds_a[0] + offset_a if offset_a is not None else bounds_a[0]
@@ -241,37 +266,73 @@ def _coplanar_sliding_overlap(
     bmin_b, bmax_b = bounds_b
     if np.any(bmax_a < bmin_b - gap_tol) or np.any(bmax_b < bmin_a - gap_tol):
         return False
-    ta = tris_a + offset_a if offset_a is not None else tris_a
-    ta_min, ta_max = ta.min(axis=1), ta.max(axis=1)
+    if len(tris_a) == 0 or len(tris_b) == 0:
+        return False
+    if tri_bounds_a is not None and tri_bounds_b is not None and tri_normals_a is not None and tri_normals_b is not None:
+        from ..cad.fast_kernels import fast_coplanar_sliding_overlap
+        jit_hit = fast_coplanar_sliding_overlap(
+            tris_a, tri_bounds_a[0], tri_bounds_a[1], tri_normals_a,
+            tris_b, tri_bounds_b[0], tri_bounds_b[1], tri_normals_b,
+            offset_a, bounds_b, seg_dir, gap_tol=gap_tol,
+        )
+        if jit_hit is not None:
+            return jit_hit
+    if tri_bounds_a is not None:
+        ta_min = tri_bounds_a[0] + offset_a if offset_a is not None else tri_bounds_a[0]
+        ta_max = tri_bounds_a[1] + offset_a if offset_a is not None else tri_bounds_a[1]
+    else:
+        ta_raw = tris_a + offset_a if offset_a is not None else tris_a
+        ta_min, ta_max = ta_raw.min(axis=1), ta_raw.max(axis=1)
     mask_a = np.all((ta_max >= bmin_b - gap_tol) & (ta_min <= bmax_b + gap_tol), axis=1)
-    tb_min, tb_max = tris_b.min(axis=1), tris_b.max(axis=1)
-    mask_b = np.all((tb_max >= bmin_a - gap_tol) & (tb_min <= bmax_a + gap_tol), axis=1)
-    ta_sub, tb_sub = ta[mask_a], tris_b[mask_b]
-    if len(ta_sub) == 0 or len(tb_sub) == 0:
+    if not np.any(mask_a):
+        return False
+    sub_a_min = ta_min[mask_a].min(axis=0)
+    sub_a_max = ta_max[mask_a].max(axis=0)
+    if tri_bounds_b is not None:
+        tb_min, tb_max = tri_bounds_b
+    else:
+        tb_min, tb_max = tris_b.min(axis=1), tris_b.max(axis=1)
+    mask_b = np.all((tb_max >= sub_a_min - gap_tol) & (tb_min <= sub_a_max + gap_tol), axis=1)
+    if not np.any(mask_b):
+        return False
+    sub_b_min = tb_min[mask_b].min(axis=0)
+    sub_b_max = tb_max[mask_b].max(axis=0)
+    keep_a = np.all((ta_max[mask_a] >= sub_b_min - gap_tol) & (ta_min[mask_a] <= sub_b_max + gap_tol), axis=1)
+    if not np.any(keep_a):
         return False
 
-    na = np.cross(ta_sub[:, 1] - ta_sub[:, 0], ta_sub[:, 2] - ta_sub[:, 0])
-    na_l = np.linalg.norm(na, axis=1, keepdims=True)
-    na = na / np.maximum(1e-12, na_l)
+    if tri_normals_a is not None:
+        na = tri_normals_a[mask_a][keep_a]
+    else:
+        ta_tmp = tris_a[mask_a][keep_a]
+        na = np.cross(ta_tmp[:, 1] - ta_tmp[:, 0], ta_tmp[:, 2] - ta_tmp[:, 0])
+        na_l = np.linalg.norm(na, axis=1, keepdims=True)
+        na = na / np.maximum(1e-12, na_l)
     # Pre-filter faces nearly parallel to motion direction BEFORE building na @ nb.T
     slide_a = np.abs(na @ seg_dir) <= 0.25
     if not np.any(slide_a):
         return False
     na = na[slide_a]
-    ta_sub = ta_sub[slide_a]
-    ta_sub_min = ta_min[mask_a][slide_a]
-    ta_sub_max = ta_max[mask_a][slide_a]
+    ta_sub_v0 = tris_a[mask_a][keep_a][slide_a, 0]
+    if offset_a is not None:
+        ta_sub_v0 = ta_sub_v0 + offset_a
+    ta_sub_min = ta_min[mask_a][keep_a][slide_a]
+    ta_sub_max = ta_max[mask_a][keep_a][slide_a]
 
-    nb = np.cross(tb_sub[:, 1] - tb_sub[:, 0], tb_sub[:, 2] - tb_sub[:, 0])
-    nb_l = np.linalg.norm(nb, axis=1, keepdims=True)
-    nb = nb / np.maximum(1e-12, nb_l)
+    if tri_normals_b is not None:
+        nb = tri_normals_b[mask_b]
+    else:
+        tb_tmp = tris_b[mask_b]
+        nb = np.cross(tb_tmp[:, 1] - tb_tmp[:, 0], tb_tmp[:, 2] - tb_tmp[:, 0])
+        nb_l = np.linalg.norm(nb, axis=1, keepdims=True)
+        nb = nb / np.maximum(1e-12, nb_l)
     # Conservative upper bound: if |na·nb| > 0.995 and |na·d| <= 0.25, then
     # |nb·d| <= 0.25 + sqrt(2*(1-0.995)) = 0.35 < 0.36, so zero valid pairs can be dropped.
     slide_b = np.abs(nb @ seg_dir) <= 0.36
     if not np.any(slide_b):
         return False
     nb = nb[slide_b]
-    tb_sub = tb_sub[slide_b]
+    tb_sub_v0 = tris_b[mask_b][slide_b, 0]
     tb_sub_min = tb_min[mask_b][slide_b]
     tb_sub_max = tb_max[mask_b][slide_b]
 
@@ -286,7 +347,7 @@ def _coplanar_sliding_overlap(
         ia = ia_loc + s_a
         n_vecs = na[ia]
         # Vectorized plane separation check
-        plane_d = np.abs(np.einsum("ij,ij->i", ta_sub[ia, 0] - tb_sub[ib, 0], n_vecs))
+        plane_d = np.abs(np.einsum("ij,ij->i", ta_sub_v0[ia] - tb_sub_v0[ib], n_vecs))
         close_mask = plane_d <= gap_tol
         if not np.any(close_mask):
             continue

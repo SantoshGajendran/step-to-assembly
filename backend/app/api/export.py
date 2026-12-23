@@ -318,9 +318,23 @@ def start_pdf3d_export_job(file_hash: str, req: Pdf3dExportRequest, request: Req
         )
         pdf_path = Path(meta["pdf_path"])
         _track_app_export_path(pdf_path)
+        if meta.get("html_path"):
+            _track_app_export_path(Path(meta["html_path"]))
+        has_3d = bool(meta.get("has_3d_annotation", True))
+        fallback_reason = meta.get("fallback_reason")
+        if not has_3d:
+            stage_msg = (
+                f"Saved flat PDF fallback (3D annotation failed: {fallback_reason or 'unknown error'}): "
+                f"{meta['pdf_path']} ({meta['size_mb']} MB, {meta['elapsed_sec']}s)"
+            )
+        else:
+            stage_msg = (
+                f"Saved: {meta['pdf_path']} ({meta['size_mb']} MB, "
+                f"{meta['views_count']} views, {meta['elapsed_sec']}s)"
+            )
         return {
             "output_path": str(pdf_path),
-            "stage": f"Saved: {meta['pdf_path']} ({meta['size_mb']} MB, {meta['views_count']} views, {meta['elapsed_sec']}s)",
+            "stage": stage_msg,
         }
 
     return submit_background_job(job_id, initial, _run, fail_stage="3D PDF export failed")
@@ -335,7 +349,7 @@ def open_path(req: OpenPathRequest):
     target = raw_target.parent if (req.reveal_folder and raw_target.is_file()) else raw_target
 
     with job_mgr.jobs_lock:
-        allowed = any(target == p or target == p.parent for p in created)
+        allowed = any(target == p or (p.is_file() and target == p.parent) for p in created)
     if not allowed:
         raise HTTPException(
             status_code=403,
@@ -457,24 +471,42 @@ def export_pngs(
 
 
 @router.get("/api/export/{file_hash}/bom.csv")
-def export_bom_csv(file_hash: str, state_hash: Optional[str] = None):
+def export_bom_csv(
+    file_hash: str,
+    state_hash: Optional[str] = None,
+    sequence_source: Optional[Literal["automatic", "recorded"]] = None,
+    variant_id: Optional[str] = None,
+):
     """Export flattened/top-level BOM CSV stream."""
-    result = require_export_state_hash(file_hash, state_hash)
+    raw_res = require_export_state_hash(file_hash, state_hash)
+    eff_in = sequence_source or (
+        "recorded" if (raw_res.recorded_sequence and raw_res.recorded_sequence.steps) else "automatic"
+    )
+    result, eff_seq_src = apply_variant_for_export(raw_res, variant_id=variant_id, sequence_source=eff_in)
     fname = sanitize_export_filename(f"{result.assembly_name}_BOM.csv") or "assembly_BOM.csv"
     return Response(
-        content=export_bom_csv_bytes(result),
+        content=export_bom_csv_bytes(result, sequence_source=eff_seq_src),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
 
 
 @router.get("/api/export/{file_hash}/bom.xlsx")
-def export_bom_xlsx(file_hash: str, state_hash: Optional[str] = None):
+def export_bom_xlsx(
+    file_hash: str,
+    state_hash: Optional[str] = None,
+    sequence_source: Optional[Literal["automatic", "recorded"]] = None,
+    variant_id: Optional[str] = None,
+):
     """Export formatted Excel workbook containing top-level and flat BOM tabs."""
-    result = require_export_state_hash(file_hash, state_hash)
+    raw_res = require_export_state_hash(file_hash, state_hash)
+    eff_in = sequence_source or (
+        "recorded" if (raw_res.recorded_sequence and raw_res.recorded_sequence.steps) else "automatic"
+    )
+    result, eff_seq_src = apply_variant_for_export(raw_res, variant_id=variant_id, sequence_source=eff_in)
     fname = sanitize_export_filename(f"{result.assembly_name}_BOM.xlsx") or "assembly_BOM.xlsx"
     return Response(
-        content=export_bom_xlsx_bytes(result),
+        content=export_bom_xlsx_bytes(result, sequence_source=eff_seq_src),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )

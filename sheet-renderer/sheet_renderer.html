@@ -878,13 +878,22 @@
           while (pendingRenderSpec) {
             const spec = pendingRenderSpec;
             pendingRenderSpec = null;
-            await window.renderSheet(spec);
-            fitSheetToViewport();
-            window.parent?.postMessage({
-              type: 'sheet-rendered',
-              sheetNum: spec.sheet_num,
-              occludedParts: window.__lastSheetTelemetry?.occludedParts || [],
-            }, '*');
+            try {
+              await window.renderSheet(spec);
+              fitSheetToViewport();
+              window.parent?.postMessage({
+                type: 'sheet-rendered',
+                sheetNum: spec.sheet_num,
+                occludedParts: window.__lastSheetTelemetry?.occludedParts || [],
+              }, '*');
+            } catch (err) {
+              console.error('[sheet_renderer] renderSheet failed:', err);
+              window.parent?.postMessage({
+                type: 'sheet-render-error',
+                sheetNum: spec.sheet_num,
+                error: err instanceof Error ? err.message : String(err),
+              }, '*');
+            }
           }
         } finally {
           renderBusy = false;

@@ -172,6 +172,7 @@ export interface RecordedSequence {
   base_instance_path?: string | null;
   updated_at?: string | null;
   raw_steps?: AssemblyStep[];
+  raw_steps_ref?: string | null;
   provenance?: SequenceProvenance | null;
 }
 

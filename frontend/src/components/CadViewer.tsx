@@ -213,12 +213,19 @@ export const CadViewer: React.FC<{
     const loader = new GLTFLoader();
     const entries = Object.entries(glbFiles);
     const loaded = new Map<string, MeshAsset>();
+    const failedMeshes: string[] = [];
+    let settledSoFar = 0;
     setSettledCount(0);
 
     Promise.all(
       entries.map(
         ([meshId, url]) =>
           new Promise<void>((resolve) => {
+            const markSettled = () => {
+              settledSoFar += 1;
+              if (!cancelled) setSettledCount(settledSoFar);
+              resolve();
+            };
             loader.load(
               url,
               (gltf) => {
@@ -240,18 +247,29 @@ export const CadViewer: React.FC<{
                         ? new THREE.EdgesGeometry(new THREE.BufferGeometry())
                         : new THREE.EdgesGeometry(merged, 24);
                     loaded.set(meshId, { geometry: merged, edges });
+                  } else {
+                    failedMeshes.push(meshId);
+                    console.error(`[CadViewer] mergeGeometries returned null for mesh ${meshId} (${url})`);
                   }
+                } else {
+                  failedMeshes.push(meshId);
+                  console.error(`[CadViewer] No mesh geometry found in GLB ${meshId} (${url})`);
                 }
-                resolve();
+                markSettled();
               },
               undefined,
-              () => {
-                resolve();
+              (err) => {
+                failedMeshes.push(meshId);
+                console.error(`[CadViewer] Failed to load GLB ${meshId} (${url}):`, err);
+                markSettled();
               }
             );
           })
       )
     ).then(() => {
+      if (failedMeshes.length > 0 && !cancelled) {
+        console.error(`[CadViewer] ${failedMeshes.length} of ${entries.length} GLB mesh(es) failed to load:`, failedMeshes);
+      }
       if (cancelled) {
         loaded.forEach((a) => {
           a.geometry.dispose();
@@ -343,7 +361,7 @@ export const CadViewer: React.FC<{
             if (tc) {
               const ts = new THREE.Vector3(...tc.start_offset).add(c);
               const te = new THREE.Vector3(...tc.end_offset).add(c);
-              const td = te.clone().sub(ts).normalize();
+              const td = ts.clone().sub(te).normalize();
               arrowList.push({
                 id: `cone_${sp.unit_id}`,
                 start: [te.x, te.y, te.z],
@@ -663,15 +681,18 @@ export const CadViewer: React.FC<{
     return () => onMeshLoadingChange?.(null);
   }, [onMeshLoadingChange, settledCount, totalMeshes]);
 
+  const onMeshesSettledRef = useRef(onMeshesSettled);
+  onMeshesSettledRef.current = onMeshesSettled;
+
   useEffect(() => {
     if (totalMeshes > 0 && settledCount >= totalMeshes && settledNotifiedHashRef.current !== fileHash) {
       settledNotifiedHashRef.current = fileHash;
       const timer = setTimeout(() => {
-        onMeshesSettled?.(fileHash);
+        onMeshesSettledRef.current?.(fileHash);
       }, 350);
       return () => clearTimeout(timer);
     }
-  }, [fileHash, totalMeshes, settledCount, onMeshesSettled]);
+  }, [fileHash, totalMeshes, settledCount]);
 
   return (
     <div

@@ -23,8 +23,12 @@ export function fetchSimulationBadge(
   fileHash: string,
   variantId?: string | null,
   signal?: AbortSignal,
+  sequenceSource?: 'automatic' | 'recorded',
 ): Promise<SimulationBadge> {
-  const q = variantId ? `?variant_id=${encodeURIComponent(variantId)}` : '';
+  const params = new URLSearchParams();
+  if (variantId) params.set('variant_id', variantId);
+  if (sequenceSource) params.set('sequence_source', sequenceSource);
+  const q = params.toString() ? `?${params.toString()}` : '';
   return apiFetch<SimulationBadge>(`/api/project/${encodeURIComponent(fileHash)}/simulation-badge${q}`, { signal });
 }
 

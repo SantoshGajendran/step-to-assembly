@@ -118,3 +118,74 @@ def select_safe_hierarchical_groups(
             fallback.append(grp)
 
     return accepted, fallback
+
+
+def _parent_group_key(instance_path: str) -> str:
+    """Return the immediate parent subassembly path (empty string for top-level parts)."""
+    s = (instance_path or "").strip()
+    if "/" not in s:
+        return ""
+    return s.rsplit("/", 1)[0].strip()
+
+
+def align_rigid_unit_motion(
+    steps: list[dict],
+    unit_instance_paths: dict[str, str],
+    *,
+    min_dir_dot: float = 0.85,
+) -> list[dict]:
+    """
+    Group co-step parts that belong to the same subassembly (parent `instance_path`)
+    and already share compatible motion axes (`dot >= min_dir_dot`), then align them
+    to move together as one coherent rigid unit (single shared `remove_dir` and common
+    `explode_dist` = max distance in the group so no member starts inside an obstacle).
+
+    Safe by construction: never overrides parts with opposing/perpendicular directions,
+    never changes step order, and never modifies locked steps.
+    """
+    aligned: list[dict] = []
+    for st in steps:
+        if not isinstance(st, dict) or st.get("locked"):
+            aligned.append(st)
+            continue
+        parts = list(st.get("parts") or [])
+        if len(parts) < 2:
+            aligned.append(st)
+            continue
+
+        by_parent: dict[str, list[dict]] = {}
+        for p in parts:
+            uid = str(p.get("unit_id") or "")
+            pkey = _parent_group_key(unit_instance_paths.get(uid, ""))
+            if pkey:
+                by_parent.setdefault(pkey, []).append(p)
+
+        for pkey, grp in by_parent.items():
+            if len(grp) < 2:
+                continue
+            dirs: list[np.ndarray] = []
+            for p in grp:
+                rd = np.asarray(p.get("remove_dir") or [0.0, 1.0, 0.0], dtype=np.float64)
+                ln = float(np.linalg.norm(rd))
+                if ln > 1e-8:
+                    dirs.append(rd / ln)
+            if len(dirs) != len(grp):
+                continue
+            # Require all members to agree on a compatible direction
+            ref = dirs[0]
+            if not all(float(np.dot(ref, d)) >= float(min_dir_dot) for d in dirs[1:]):
+                continue
+            mean_dir = np.mean(np.stack(dirs, axis=0), axis=0)
+            mn = float(np.linalg.norm(mean_dir))
+            if mn <= 1e-8:
+                continue
+            shared_dir = [round(float(x), 6) for x in (mean_dir / mn)]
+            shared_dist = round(max(float(p.get("explode_dist") or 0.0) for p in grp), 3)
+            for p in grp:
+                p["remove_dir"] = list(shared_dir)
+                p["explode_dist"] = shared_dist
+
+        st_copy = dict(st)
+        st_copy["parts"] = parts
+        aligned.append(st_copy)
+    return aligned

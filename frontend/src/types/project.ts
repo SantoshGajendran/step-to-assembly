@@ -47,6 +47,7 @@ export interface ProjectSettings {
   include_subassemblies: boolean;
   included_subassembly_ids?: string[] | null;
   suppressed_leaf_ids?: string[];
+  geometry_exemptions?: Record<string, string>;
   ignored_qa_keys?: string[];
   part_metadata?: Record<string, PartMeta>;
   subassembly_cameras?: Record<string, StepCamera>;
@@ -62,6 +63,10 @@ export interface ProjectSettings {
   line_axis?: '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z' | null;
   exposure_band_margin?: number;
   role_overrides?: Record<string, 'base' | 'upright' | 'deck' | 'inner' | 'panel' | 'door' | 'fastener'>;
+  part_type_overrides?: Record<string, string>;
+  min_parts_per_step?: number;
+  use_mate_axes?: boolean;
+  deterministic_auto_race?: boolean;
   anchor_unit_id?: string | null;
   anchor_instance_path?: string | null;
   anchor_part_no?: string | null;

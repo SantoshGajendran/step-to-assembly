@@ -1045,8 +1045,6 @@ def _prepare_solver_context(
                 }
             )
             atomic_write_text(scoped_cg_path, cg_payload)
-            if not default_cg_path.exists():
-                atomic_write_text(default_cg_path, cg_payload)
 
     geom = _extract_geometry(units, boxes, up_vec, contact_tol_mm)
     geom.geom_digest = _get_geometry_digest(units, up_axis="+Y", build_axis=up_vec.tolist())
@@ -1176,6 +1174,7 @@ def _find_blocking_obstacles_for_dir(
     mesh_cache: dict[str, trimesh.Trimesh],
     intersector_cache: dict[str, object],
     stop_after: Optional[int] = None,
+    enable_inset: Optional[bool] = None,
 ) -> list[int]:
     """Return unit indices in `active_indices` that block unit `idx` moving along unit vector `d`."""
     raw_pts = pts_list[idx]
@@ -1186,8 +1185,10 @@ def _find_blocking_obstacles_for_dir(
     contact_eps = max(0.65, min(max(0.65, tolerance_mm * 1.25), max(0.65, 0.35 * min_thick)))
     max_dist = model_diag
 
-    # Slightly inset ray origins from tight tangent CAD skins/holes (e.g. bolts/pins in holes, flush flanges)
-    if len(raw_pts) > 0 and min_thick >= 1.2:
+    # Slightly inset ray origins from tight tangent CAD skins/holes (e.g. bolts/pins in holes, flush flanges).
+    # Feature flag: set STEP_DISABLE_RAY_INSET=1 (or enable_inset=False) to disable for hollow/open frames.
+    use_inset = (os.environ.get("STEP_DISABLE_RAY_INSET") != "1") if enable_inset is None else bool(enable_inset)
+    if use_inset and len(raw_pts) > 0 and min_thick >= 1.2:
         c_i = 0.5 * (bmin_i + bmax_i)
         inset_per_axis = np.minimum(max(0.4, 0.45 * tolerance_mm), 0.12 * span_i)
         scale_i = np.maximum(0.72, 1.0 - (inset_per_axis / np.maximum(1e-3, 0.5 * span_i)))

@@ -828,7 +828,7 @@ def generate_auto_recorded_sequence(
 
     # Populate station, operation, joint_state, and gate_check cleanly on unlocked auto steps when unset
     floating_unit_ids: set[str] = set()
-    if mode == "remaining" or strategy != "auto":
+    if mode == "remaining" or eff_strategy != "auto":
         # Fast O(N) support check using already-computed holders/adj (deep swept-path simulation runs in Verify step)
         idx_by_uid = {u.id: idx for idx, u in enumerate(units)}
         placed_so_far: set[int] = set()
@@ -929,7 +929,9 @@ def generate_auto_recorded_sequence(
         "joints_total_count": joints_total_out,
         "forced_precedence": forced_precedence_out,
         "deadlock_sccs": deadlock_sccs_out,
+        "precedence_dag": dag_for_replay,
         "hierarchical_groups_accepted": len(safe_hierarchical_groups),
         "hierarchical_groups_fallback": len(fallback_hierarchical_groups),
+        "simulation_skipped": bool(locals().get("finalist_sim_report") is None),
     }
 

@@ -35,6 +35,10 @@ def _sanitize_excel_cell(val: object) -> object:
     return val
 
 
+def _norm_header(h: object) -> str:
+    return str(h or "").strip().lower().replace(" ", "_").rstrip(".")
+
+
 def _parse_bom_preview_rows(result: ImportResult, rows: list[dict[str, str]]) -> dict:
     valid_roles = set(_VALID_ROLES)
     role_aliases = _ROLE_ALIASES
@@ -44,7 +48,7 @@ def _parse_bom_preview_rows(result: ImportResult, rows: list[dict[str, str]]) ->
             detail="The uploaded file has no data rows. Export the Excel template, fill in at least one row, and try again.",
         )
 
-    sample_headers = {str(k or "").strip().lower().replace(" ", "_") for k in rows[0].keys()}
+    sample_headers = {_norm_header(k) for k in rows[0].keys()}
     if not (sample_headers & set(_PN_HEADER_ALIASES)):
         found = ", ".join(sorted(h for h in sample_headers if h)) or "(none)"
         raise HTTPException(
@@ -70,7 +74,7 @@ def _parse_bom_preview_rows(result: ImportResult, rows: list[dict[str, str]]) ->
     proposed_roles: dict[str, str] = {}
     proposed_meta: dict[str, dict] = {}
     for row_idx, row in enumerate(rows, start=2):
-        norm_row = {str(k or "").strip().lower().replace(" ", "_"): str(v or "").strip() for k, v in row.items()}
+        norm_row = {_norm_header(k): str(v or "").strip() for k, v in row.items()}
         raw_pn = (
             norm_row.get("part_no")
             or norm_row.get("part_number")

@@ -153,33 +153,216 @@ def _extract_meta_text(extracted_metadata: object | None) -> str:
     return f"{pname} {desc}".strip()
 
 
+def infer_part_form_from_geometry(
+    *,
+    brep_features: object | None = None,
+    bbox_dims: tuple[float, float, float] | None = None,
+    volume_mm3: float = 0.0,
+    instance_count: int = 1,
+    context_hint: dict | None = None,
+    mate_evidence: dict | None = None,
+) -> dict | None:
+    """
+    Dynamically identify physical part form (`part_type`) and suggested `assembly_role`
+    from B-Rep features, bbox aspect/fill ratios, repeated-instance count, assembly-graph
+    context, and optional mate evidence. Returns None (caller yields `unknown`) when
+    evidence is weak or ambiguous.
+    """
+    dims = None
+    if bbox_dims is not None and len(bbox_dims) == 3:
+        dims = sorted(max(0.0, float(x)) for x in bbox_dims)
+    elif brep_features is not None:
+        raw_d = getattr(brep_features, "sorted_bbox_mm", None)
+        if isinstance(raw_d, (list, tuple)) and len(raw_d) == 3:
+            dims = sorted(max(0.0, float(x)) for x in raw_d)
+
+    if dims is None or dims[2] <= 1e-6:
+        return None
+
+    d_min, d_mid, d_max = dims
+    bbox_vol = max(1e-6, d_min * d_mid * d_max)
+    vol = float(volume_mm3 or 0.0)
+    if vol <= 0.0 and brep_features is not None:
+        vol = float(getattr(brep_features, "volume_mm3", 0.0) or 0.0)
+    fill_ratio = min(1.0, vol / bbox_vol) if vol > 0.0 else 0.0
+
+    surf_area = float(getattr(brep_features, "surface_area_mm2", 0.0) or 0.0) if brep_features is not None else 0.0
+    wall_mm = (2.0 * vol / surf_area) if (vol > 0.0 and surf_area > 1e-6) else None
+
+    face_counts = (getattr(brep_features, "face_counts", None) or {}) if brep_features is not None else {}
+    n_plane = int(face_counts.get("plane", 0) or 0)
+    n_cyl = int(face_counts.get("cylinder", 0) or 0)
+    n_total = max(1, sum(int(v or 0) for v in face_counts.values())) if face_counts else 0
+    plane_ratio = (n_plane / n_total) if n_total else 0.0
+    cyl_ratio = (n_cyl / n_total) if n_total else 0.0
+
+    cyls = list(getattr(brep_features, "cylinders", None) or []) if brep_features is not None else []
+    n_int_cyl = sum(1 for c in cyls if getattr(c, "surface_sense", None) == "internal")
+    n_ext_cyl = sum(1 for c in cyls if getattr(c, "surface_sense", None) == "external")
+    hole_diams = list(getattr(brep_features, "hole_diameters_mm", None) or []) if brep_features is not None else []
+    hole_count = len(hole_diams)
+
+    ctx = dict(context_hint or {})
+    mates = dict(mate_evidence or {})
+    is_grounded = bool(ctx.get("is_grounded", False))
+    is_ext_flush = bool(ctx.get("is_exterior_flush", False))
+    is_int_recessed = bool(ctx.get("is_interior_recessed", False))
+    has_coaxial_mate = bool(mates.get("coaxial_mate", False))
+    fastens_parts = int(mates.get("fastens_part_count", 0) or 0)
+
+    thin_ratio = d_min / d_max
+    flat_ratio = d_min / max(1e-6, d_mid)        # small for flat plates/washers/discs
+    face_roundness = d_max / max(1e-6, d_mid)    # ~1.0 for square/round flat discs & washers
+    elong_ratio = d_max / max(1e-6, d_mid)       # large for shafts/rods/beams/tubes
+    cross_roundness = d_mid / max(1e-6, d_min)   # ~1.0 for circular cross-section rods/tubes
+
+    evidence: list[str] = [f"bbox_sorted_mm:{d_min:.1f}x{d_mid:.1f}x{d_max:.1f}"]
+    if fill_ratio > 0.0:
+        evidence.append(f"fill_ratio:{fill_ratio:.2f}")
+    if wall_mm is not None:
+        evidence.append(f"est_wall_mm:{wall_mm:.2f}")
+    if n_total > 0:
+        evidence.append(f"faces:P={n_plane},C={n_cyl}")
+    if hole_count > 0:
+        evidence.append(f"holes:{hole_count}")
+    if instance_count > 1:
+        evidence.append(f"instance_count:{instance_count}")
+    if has_coaxial_mate:
+        evidence.append("mate:coaxial")
+    if fastens_parts >= 2:
+        evidence.append(f"mate:fastens_{fastens_parts}")
+
+    def _res(part_type: str, role: str, score: float, extra_ev: str) -> dict:
+        tier = "high" if score >= 0.8 else ("medium" if score >= 0.55 else "low")
+        return {
+            "part_type": part_type,
+            "assembly_role": role,
+            "source": "brep_geometry",
+            "confidence_tier": tier,
+            "confidence": round(score, 2),
+            "confirmed": False,
+            "evidence": [*evidence, extra_ev],
+        }
+
+    # 1. Flat annular washer / ring / flange disc (checked BEFORE fastener & bar rules using disc ratios)
+    if (
+        n_int_cyl >= 1
+        and n_ext_cyl >= 1
+        and cyl_ratio >= 0.35
+        and face_roundness <= 1.35
+        and flat_ratio <= 0.45
+    ):
+        role = "fastener" if (instance_count >= 4 and d_max <= 45.0) else "inner"
+        return _res("washer_or_collar" if d_max <= 45.0 else "flange_or_ring", role, 0.72, "flat_coaxial_ring_disc")
+
+    # 2. Hollow tube / bushing / spacer (coaxial int+ext cylinder, non-disc length)
+    if n_int_cyl >= 1 and n_ext_cyl >= 1 and cyl_ratio >= 0.35 and cross_roundness <= 1.35:
+        score = 0.74 if has_coaxial_mate else 0.66
+        return _res("bushing_or_spacer", "inner", score, "coaxial_int_ext_tube")
+
+    # 3. Repeated small truly cylindrical hardware -> fastener candidate (NEVER flat plates!)
+    is_cyl_solid = (
+        d_max <= 80.0
+        and cross_roundness <= 1.35
+        and flat_ratio > 0.35
+        and (cyl_ratio >= 0.35 or (n_ext_cyl >= 1 and n_plane <= 3))
+    )
+    if (is_cyl_solid and instance_count >= 4) or (is_cyl_solid and fastens_parts >= 2):
+        score = 0.78 if fastens_parts >= 2 else 0.66
+        return _res("fastener_candidate", "fastener", score, "small_cylindrical_hardware")
+
+    # 4. Elongated cylindrical shaft / rod / pin
+    if elong_ratio >= 2.8 and cross_roundness <= 1.35 and (cyl_ratio >= 0.35 or n_ext_cyl >= 1):
+        score = 0.74 if has_coaxial_mate else 0.66
+        return _res("shaft_or_rod", "inner", score, "elongated_cylindrical")
+
+    # 5. Elongated structural beam / rail / extrusion
+    if elong_ratio >= 2.8 and (plane_ratio >= 0.45 or n_plane >= 4):
+        role = "base" if is_grounded else "upright"
+        return _res("beam_or_rail", role, 0.60, "elongated_planar_section")
+
+    # 6. Thin flat sheet-metal plate / panel / cover / door / deck
+    if thin_ratio <= 0.08 and (fill_ratio == 0.0 or fill_ratio >= 0.45) and (plane_ratio >= 0.35 or n_plane >= 2 or n_total == 0):
+        if is_grounded:
+            role = "base"
+        elif is_ext_flush and not is_int_recessed:
+            role = "panel"
+        elif is_int_recessed:
+            role = "deck"
+        else:
+            role = "panel" if d_max >= 150.0 else "deck"
+        return _res("flat_sheet", role, 0.62 if n_total > 0 else 0.45, "thin_flat_sheet")
+
+    # 7. Bent sheet-metal bracket / channel (MUST have genuine thin-wall evidence, not just n_plane >= 6)
+    if (
+        fill_ratio > 0.0
+        and fill_ratio <= 0.42
+        and wall_mm is not None
+        and wall_mm <= max(8.0, 0.18 * d_min)
+        and plane_ratio >= 0.55
+        and thin_ratio <= 0.70
+    ):
+        if is_grounded:
+            role = "base"
+        elif is_ext_flush and d_max >= 200.0:
+            role = "panel"
+        else:
+            role = "upright"
+        return _res("bent_bracket", role, 0.60, "thin_wall_low_fill_sheet_metal")
+
+    # 8. Flange / hub (roughly square/round with multiple holes)
+    if hole_count >= 2 and face_roundness <= 1.5 and n_cyl >= 2 and flat_ratio <= 0.45:
+        return _res("flange_or_hub", "inner", 0.58, "multi_hole_cylindrical_plate")
+
+    # 9. Bulky machined/cast housing or block
+    if fill_ratio >= 0.55 and (hole_count >= 2 or n_plane >= 5):
+        role = "base" if is_grounded else "inner"
+        return _res("housing_or_block", role, 0.52, "bulky_solid_with_features")
+
+    # Weak evidence -> return None so caller keeps `unknown`
+    return None
+
+
 def classify_part_with_evidence(
     part_no: str,
     step_name: str = "",
     role_overrides: dict[str, str] | None = None,
     override_rows: Iterable[dict] = (),
     extracted_metadata: object | None = None,
+    *,
+    part_type_overrides: dict[str, str] | None = None,
+    brep_features: object | None = None,
+    bbox_dims: tuple[float, float, float] | None = None,
+    volume_mm3: float = 0.0,
+    instance_count: int = 1,
+    context_hint: dict | None = None,
+    mate_evidence: dict | None = None,
 ) -> dict:
     """
     Deterministic explainable part classifier separating `part_type` from `assembly_role`.
     Uses rule-based confidence tiers (not calibrated probabilities) and preserves explicit/confirmed overrides.
     """
     explicit = dict(role_overrides or {})
+    explicit_ptypes = dict(part_type_overrides or {})
     pn = (part_no or "").strip()
     sn = (step_name or "").strip()
     norm_pn = normalize_part_no(pn)
+    override_ptype = next((str(explicit_ptypes[k]).lower() for k in (pn, sn, norm_pn) if k and k in explicit_ptypes), None)
 
     for key in (pn, sn, norm_pn):
         if key and key in explicit:
             role = str(explicit[key]).lower()
+            evs = [f"explicit_role_override:{key}"]
+            if override_ptype:
+                evs.append(f"explicit_part_type_override:{override_ptype}")
             return {
-                "part_type": role,
+                "part_type": override_ptype or role,
                 "assembly_role": role,
                 "source": "explicit_exact",
                 "confidence_tier": "confirmed",
                 "confidence": 1.0,
                 "confirmed": True,
-                "evidence": [f"explicit_role_override:{key}"],
+                "evidence": evs,
             }
 
     prefixes = [
@@ -190,14 +373,17 @@ def classify_part_with_evidence(
     if prefixes:
         best_prefix = sorted(prefixes, key=lambda kv: len(kv[0]), reverse=True)[0]
         role = str(best_prefix[1]).lower()
+        evs = [f"explicit_prefix_override:{best_prefix[0]}"]
+        if override_ptype:
+            evs.append(f"explicit_part_type_override:{override_ptype}")
         return {
-            "part_type": role,
+            "part_type": override_ptype or role,
             "assembly_role": role,
             "source": "explicit_prefix",
             "confidence_tier": "confirmed",
             "confidence": 1.0,
             "confirmed": True,
-            "evidence": [f"explicit_prefix_override:{best_prefix[0]}"],
+            "evidence": evs,
         }
 
     norm_key = norm_pn.lower()
@@ -205,33 +391,99 @@ def classify_part_with_evidence(
         r_pn = normalize_part_no(str(row.get("normalized_part_no", ""))).lower()
         r_role = str(row.get("role", "")).lower()
         if norm_key and r_pn == norm_key and r_role:
+            evs = [f"override_memory:{norm_key}"]
+            if override_ptype:
+                evs.append(f"explicit_part_type_override:{override_ptype}")
             return {
-                "part_type": str(row.get("part_type") or r_role).lower(),
+                "part_type": override_ptype or str(row.get("part_type") or r_role).lower(),
                 "assembly_role": r_role,
                 "source": "override_memory",
                 "confidence_tier": "confirmed",
                 "confidence": 1.0,
                 "confirmed": True,
-                "evidence": [f"override_memory:{norm_key}"],
+                "evidence": evs,
             }
+
+    # Explicit part_type_override ALWAYS wins over heuristic designations, keywords, and geometry
+    if override_ptype:
+        return {
+            "part_type": override_ptype,
+            "assembly_role": "inner",
+            "source": "explicit_part_type",
+            "confidence_tier": "confirmed",
+            "confidence": 1.0,
+            "confirmed": True,
+            "evidence": [f"explicit_part_type_override:{override_ptype}"],
+        }
 
     base_text = f"{pn} {sn}".strip()
     meta_text = _extract_meta_text(extracted_metadata)
     text = f"{base_text} {meta_text}".strip() if meta_text else base_text
+
+    # Collect ALL designation matches and ALL keyword matches (avoid first-match-wins bugs like "Motor Mount" / "Bearing 6205 Cover")
+    des_hits: list[tuple[int, str, str, str, float, str]] = []
     for pat, ptype, role, tier, score, ev in _STANDARD_DESIGNATION_RULES:
-        if pat.search(text):
-            evs = [ev]
-            if not pat.search(base_text) and meta_text:
-                evs.append("xcaf_metadata_fallback")
+        m = pat.search(text)
+        if m:
+            des_hits.append((m.end(), ptype, role, tier, score, ev))
+
+    text_l = text.lower()
+    base_l = base_text.lower()
+    tokens_seq = re.findall(r"[a-z0-9]+", text_l)
+    tokens = set(tokens_seq)
+    base_tokens = set(re.findall(r"[a-z0-9]+", base_l))
+    kw_hits: list[tuple[int, str, str]] = []
+    for role_name, keywords in _TOKEN_ROLE_KEYWORDS:
+        for kw in keywords:
+            if kw in tokens or ("_" in kw and kw in text_l):
+                pos = max((i for i, tok in enumerate(tokens_seq) if tok == kw), default=-1)
+                kw_hits.append((pos, kw, role_name))
+
+    # Head-noun modifier override: mounting/cover/panel/housing head noun beats component modifier (e.g. "Motor Mount", "Bearing 6205 Cover")
+    _HEAD_NOUN_ROLES = {"mount", "bracket", "gusset", "cover", "lid", "cap", "panel", "guard", "shroud", "housing"}
+    _MODIFIER_TYPES = {"motor", "bearing", "gear", "shaft", "pinion", "sprocket", "pulley"}
+    if des_hits:
+        # Prefer last head-noun designation (e.g. "bracket" in "Motor Mount") over modifier ("motor")
+        head_des = [h for h in des_hits if h[1] in _HEAD_NOUN_ROLES]
+        head_kw = [h for h in kw_hits if h[1] in _HEAD_NOUN_ROLES]
+        if head_des and any(h[1] in _MODIFIER_TYPES for h in des_hits):
+            best = max(head_des, key=lambda h: h[0])
+            evs = [best[5], "head_noun_preferred"]
             return {
-                "part_type": ptype,
-                "assembly_role": role,
+                "part_type": best[1],
+                "assembly_role": best[2],
                 "source": "standard_designation",
-                "confidence_tier": tier,
-                "confidence": score,
+                "confidence_tier": best[3],
+                "confidence": best[4],
                 "confirmed": False,
                 "evidence": evs,
             }
+        if head_kw and all(h[1] in _MODIFIER_TYPES for h in des_hits):
+            best_kw = max(head_kw, key=lambda h: h[0])
+            evs = [f"token_keyword:{best_kw[1]}", "head_noun_preferred_over_modifier"]
+            return {
+                "part_type": best_kw[1],
+                "assembly_role": best_kw[2],
+                "source": "token_keyword",
+                "confidence_tier": "medium",
+                "confidence": 0.65,
+                "confirmed": False,
+                "evidence": evs,
+            }
+        # Otherwise take highest-confidence designation (tie-broken by rightmost match)
+        best = max(des_hits, key=lambda h: (h[4], h[0]))
+        evs = [best[5]]
+        if meta_text and not any(pat.search(base_text) for pat, pt, *_ in _STANDARD_DESIGNATION_RULES if pt == best[1]):
+            evs.append("xcaf_metadata_fallback")
+        return {
+            "part_type": best[1],
+            "assembly_role": best[2],
+            "source": "standard_designation",
+            "confidence_tier": best[3],
+            "confidence": best[4],
+            "confirmed": False,
+            "evidence": evs,
+        }
 
     # Bare 4-digit bearing code only when standalone (not e.g. PART_6205)
     for candidate in (pn, sn, norm_pn):
@@ -246,25 +498,55 @@ def classify_part_with_evidence(
                 "evidence": [f"possible_bearing_designation:{candidate}"],
             }
 
-    text_l = text.lower()
-    base_l = base_text.lower()
-    tokens = set(re.findall(r"[a-z0-9]+", text_l))
-    base_tokens = set(re.findall(r"[a-z0-9]+", base_l))
-    for role_name, keywords in _TOKEN_ROLE_KEYWORDS:
-        matched_kws = [kw for kw in keywords if kw in tokens or ("_" in kw and kw in text_l)]
-        if matched_kws:
-            evs = [f"token_keyword:{matched_kws[0]}"]
-            if not any(kw in base_tokens or ("_" in kw and kw in base_l) for kw in matched_kws) and meta_text:
-                evs.append("xcaf_metadata_fallback")
+    if kw_hits:
+        distinct_roles = sorted({r for _, _, r in kw_hits})
+        # Grounded base-frame exception: "BASE_FRAME" / "CHASSIS_FRAME" is unambiguously a base
+        if set(distinct_roles) == {"base", "upright"} and any(kw in {"base", "chassis", "plinth", "bedplate", "skid"} for _, kw, _ in kw_hits):
+            base_kw = next(h for h in kw_hits if h[2] == "base")
             return {
-                "part_type": matched_kws[0],
-                "assembly_role": role_name,
+                "part_type": base_kw[1],
+                "assembly_role": "base",
                 "source": "token_keyword",
                 "confidence_tier": "medium",
-                "confidence": 0.60,
+                "confidence": 0.65,
                 "confirmed": False,
-                "evidence": evs,
+                "evidence": [f"token_keyword:{base_kw[1]}", "base_preferred_over_frame"],
             }
+        if len(distinct_roles) >= 2:
+            # Ambiguous multi-role keyword string (e.g. "Door Hinge Pin") -> do not fake a confident single match
+            return {
+                "part_type": "unknown",
+                "assembly_role": "inner",
+                "source": "ambiguous_keyword",
+                "confidence_tier": "low",
+                "confidence": 0.35,
+                "confirmed": False,
+                "evidence": [f"ambiguous_keywords:{','.join(sorted({k for _, k, _ in kw_hits}))}"],
+            }
+        best_kw = max(kw_hits, key=lambda h: h[0])
+        evs = [f"token_keyword:{best_kw[1]}"]
+        if not (best_kw[1] in base_tokens or ("_" in best_kw[1] and best_kw[1] in base_l)) and meta_text:
+            evs.append("xcaf_metadata_fallback")
+        return {
+            "part_type": best_kw[1],
+            "assembly_role": best_kw[2],
+            "source": "token_keyword",
+            "confidence_tier": "medium",
+            "confidence": 0.60,
+            "confirmed": False,
+            "evidence": evs,
+        }
+
+    geom_res = infer_part_form_from_geometry(
+        brep_features=brep_features,
+        bbox_dims=bbox_dims,
+        volume_mm3=volume_mm3,
+        instance_count=instance_count,
+        context_hint=context_hint,
+        mate_evidence=mate_evidence,
+    )
+    if geom_res is not None:
+        return geom_res
 
     return {
         "part_type": "unknown",

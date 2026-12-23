@@ -61,7 +61,10 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
           <Button
             variant="primary"
             onClick={async () => {
-              if (dirty) await onSaveProject();
+              if (dirty) {
+                const ok = await onSaveProject();
+                if (!ok) return;
+              }
               onClose();
             }}
           >
@@ -272,7 +275,10 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
               variant="secondary"
               size="sm"
               onClick={async () => {
-                if (dirty) await onSaveProject();
+                if (dirty) {
+                  const ok = await onSaveProject();
+                  if (!ok) return;
+                }
                 onClose();
                 onOpenBomMetaModal();
               }}

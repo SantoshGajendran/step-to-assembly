@@ -432,6 +432,7 @@ export function App() {
     setShowSimPanel,
     simTokenRef,
     activeSimulationJobRef,
+    lastCompletedSimJobIdRef,
     simulatedFileHashRef,
     handleCancelSimulation,
     handleRunSimulation,
@@ -1095,18 +1096,27 @@ export function App() {
     });
   };
 
-  const handleQuickRotateUpAxis = async (nextAxis: UpAxisChoice) => {
-    if (!result) return;
+  const handleQuickRotateUpAxis = async (nextAxis: UpAxisChoice): Promise<ImportResult | null> => {
+    if (!result) return null;
     const prevAxis = result.settings.up_axis;
-    if (nextAxis === prevAxis) return;
+    if (nextAxis === prevAxis) return result;
     try {
       const recPayload =
         recordedSteps.length > 0 || result.recorded_sequence
           ? {
               steps: recordedSteps.map((s, i) => ({ ...s, step_number: i + 1 })),
-              base_unit_id: recordedSteps[0]?.parts[0]?.unit_id ?? null,
-              base_instance_path: recordedSteps[0]?.parts[0]?.instance_path ?? null,
+              base_unit_id:
+                result.recorded_sequence?.base_unit_id ??
+                recordedSteps[0]?.parts[0]?.unit_id ??
+                null,
+              base_instance_path:
+                result.recorded_sequence?.base_instance_path ??
+                recordedSteps[0]?.parts[0]?.instance_path ??
+                null,
               updated_at: new Date().toISOString(),
+              raw_steps: result.recorded_sequence?.raw_steps ?? [],
+              raw_steps_ref: result.recorded_sequence?.raw_steps_ref ?? null,
+              provenance: result.recorded_sequence?.provenance ?? null,
             }
           : null;
       const res = await fetch(`/api/project/${result.file_hash}/orient`, {
@@ -1129,7 +1139,7 @@ export function App() {
         setPendingUpAxisFrom(null);
         setDirty(true);
         setSaveMsg(`Rotated to ${nextAxis} (Save to persist)`);
-        return;
+        return rotated;
       }
     } catch {
       // fall through to local fallback
@@ -1142,6 +1152,7 @@ export function App() {
     setResult(patched);
     setDirty(true);
     setSaveMsg('Orientation changed. Save to apply.');
+    return patched;
   };
 
   const handleRecomputeDirections = async () => {
@@ -1744,7 +1755,9 @@ export function App() {
           steps: activeSteps,
           settings: result.settings,
           variant_id: activeVariantId,
-          simulation_job_id: simJob?.job_id || null,
+          sequence_source: sequenceSource,
+          run_spec: result.recorded_sequence?.provenance?.run_spec ?? null,
+          simulation_job_id: simJob?.job_id || lastCompletedSimJobIdRef.current || null,
         }),
       });
       if (!res.ok) {
@@ -1757,6 +1770,9 @@ export function App() {
       let data: Record<string, any> | null = null;
       while (!ctrl.signal.aborted) {
         const jr = await fetch(`/api/jobs/${jobInit.job_id}`, { signal: ctrl.signal });
+        if (!jr.ok) {
+          throw new Error(`Auto-Fix status check failed (HTTP ${jr.status}).`);
+        }
         const jd: JobStatus = await jr.json();
         setAutoFixJob(jd);
         if (jd.status === 'done') {
@@ -2702,6 +2718,15 @@ export function App() {
       cancelJobId: autoFixJob?.job_id,
     });
   }
+  if (isJobActive(simJob)) {
+    globalLoadingTasks.push({
+      id: simJob.job_id ? `sim-${simJob.job_id}` : 'simulation',
+      label: 'Running simulation',
+      detail: simJob.stage,
+      progress: simJob.progress,
+      cancelJobId: simJob.job_id || undefined,
+    });
+  }
 
   const reviewIssueCount = sequenceDiagnostics.filter((issue) => issue.severity !== 'info').length;
   const setupJoints = detectedJoints.length > 0 ? detectedJoints : result?.settings.joints ?? [];
@@ -2724,6 +2749,10 @@ export function App() {
       : 'Not checked';
 
   const cancelGlobalJob = async (jobId: string) => {
+    if (simJob && simJob.job_id === jobId) {
+      await handleCancelSimulation();
+      return;
+    }
     setAutoRecordJob((prev) => (prev && prev.job_id === jobId ? { ...prev, stage: 'Cancelling…' } : prev));
     setAutoFixJob((prev) => (prev && prev.job_id === jobId ? { ...prev, stage: 'Cancelling…' } : prev));
     try {
@@ -2737,13 +2766,28 @@ export function App() {
   const confirmBaseAndAxis = async (axis: UpAxisChoice) => {
     if (!result || !baseSuggestion?.unit_id) return;
     const unit = nodeById.get(baseSuggestion.unit_id);
-    if (axis !== result.settings.up_axis) await handleQuickRotateUpAxis(axis);
-    updateSettings({
+    const rotated = axis !== result.settings.up_axis ? await handleQuickRotateUpAxis(axis) : null;
+    const anchorPatch: Partial<ProjectSettings> = {
       anchor_unit_id: baseSuggestion.unit_id,
       anchor_instance_path: baseSuggestion.instance_path ?? unit?.instance_path ?? null,
       anchor_part_no: baseSuggestion.part_no ?? unit?.part_no ?? null,
       up_axis: axis,
-    });
+    };
+    if (rotated) {
+      pushGlobalSnap();
+      const nextSettings = { ...rotated.settings, ...anchorPatch };
+      setResult({
+        ...rotated,
+        units: nextSettings.units,
+        mounting_tree: null,
+        state_hash: '',
+        assembly_name: nextSettings.assembly_name_override || rotated.raw_assembly_name || rotated.assembly_name,
+        settings: nextSettings,
+      });
+      setDirty(true);
+    } else {
+      updateSettings(anchorPatch);
+    }
     if (unit && recordedSteps.length === 0) addNodesToRecorded([unit], 0);
     setSaveMsg(`Confirmed Base ${baseSuggestion.part_no || baseSuggestion.unit_id} & ${axis} up-axis`);
   };
@@ -2760,7 +2804,19 @@ export function App() {
   };
 
   const downloadProjectExport = async (kind: 'bom' | 'pngs' | 'interactive-html' | 'bundle') => {
-    if (!result || (dirty && !(await saveProject()))) return;
+    if (!result) return;
+    let exportStateHash = result.state_hash ?? '';
+    if (dirty || !exportStateHash) {
+      const saved = await saveProject();
+      if (!saved) return;
+      if (typeof saved === 'string' && saved.trim()) {
+        exportStateHash = saved;
+      }
+    }
+    if (!exportStateHash) {
+      setApiError('Cannot export without a saved project state hash. Please save again.');
+      return;
+    }
     if (kind === 'interactive-html' || kind === 'bundle') {
       if (stageExportReadiness?.can_export === false) {
         setApiError('Export is blocked. Resolve the issues in Export options first.');
@@ -2776,21 +2832,24 @@ export function App() {
         return;
       }
       const variantParam = activeVariantId ? `&variant_id=${encodeURIComponent(activeVariantId)}` : '';
+      const stateHashParam = `&state_hash=${encodeURIComponent(exportStateHash)}`;
       const targetUrl =
         kind === 'interactive-html'
-          ? `/api/export/${result.file_hash}/interactive-html?sequence_source=${sequenceSource}${variantParam}&output_dir=output&warnings_acknowledged=false&state_hash=${encodeURIComponent(result.state_hash ?? '')}`
-          : `/api/export/${result.file_hash}/bundle?warnings_acknowledged=false&state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
+          ? `/api/export/${result.file_hash}/interactive-html?sequence_source=${sequenceSource}${variantParam}&output_dir=output&warnings_acknowledged=false${stateHashParam}`
+          : `/api/export/${result.file_hash}/bundle?warnings_acknowledged=false${stateHashParam}`;
       window.open(targetUrl, '_blank');
       return;
     }
+    const stateHashParam = `&state_hash=${encodeURIComponent(exportStateHash)}`;
+    const variantParam = activeVariantId ? `&variant_id=${encodeURIComponent(activeVariantId)}` : '';
     const url =
       kind === 'bom'
-        ? `/api/export/${result.file_hash}/bom.xlsx?state_hash=${encodeURIComponent(result.state_hash ?? '')}`
+        ? `/api/export/${result.file_hash}/bom.xlsx?sequence_source=${sequenceSource}${variantParam}${stateHashParam}`
         : `/api/export/${result.file_hash}/pngs?sequence_source=${sequenceSource}&include_subassemblies=${result.settings.include_subassemblies}${
             result.settings.included_subassembly_ids
               ? `&included_subassembly_ids=${encodeURIComponent(result.settings.included_subassembly_ids.join(','))}`
               : ''
-          }&state_hash=${encodeURIComponent(result.state_hash ?? '')}`;
+          }${stateHashParam}`;
     try {
       const res = await fetch(url);
       if (!res.ok) {
@@ -3813,7 +3872,7 @@ export function App() {
           )}
           </div>
 
-          {result && showSimPanel && (simJob || simReport || simBadge) && (
+          {result && showSimPanel && !isJobActive(simJob) && (simJob || simReport || simBadge) && (
             <SimulationDrawer
               simJob={simJob}
               simReport={simReport}

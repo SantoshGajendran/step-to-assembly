@@ -205,12 +205,12 @@ def load_raw_cached_result(file_hash: str) -> ImportResult:
         memo_key = (str(p), file_hash)
         cached = _RAW_RESULT_MEMO.get(memo_key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return cached[2].model_copy()
+            return cached[2].model_copy(deep=True)
         res = ImportResult.model_validate_json(p.read_text(encoding="utf-8"))
         if len(_RAW_RESULT_MEMO) >= 16:
             _RAW_RESULT_MEMO.clear()
         _RAW_RESULT_MEMO[memo_key] = (st.st_mtime_ns, st.st_size, res)
-        return res.model_copy()
+        return res.model_copy(deep=True)
 
 
 def load_cached_result(file_hash: str) -> ImportResult:

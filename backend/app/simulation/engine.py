@@ -121,6 +121,69 @@ _UNIT_DATA_CACHE: "OrderedDict[tuple, tuple[dict[str, dict], dict[str, tuple[str
 _UNIT_DATA_CACHE_MAX = 32
 
 
+def _is_geometric_coaxial_bore_fit(
+    ud: dict,
+    cud: dict,
+    rdir: np.ndarray,
+) -> bool:
+    """Purely geometric check: elongated shaft sliding along its axis through a clear open bore.
+
+    Safety guarantee: fires 5 core rays (centerline + 4 inner-core points at 0.5*r) across the
+    obstacle's full axial span along `rdir`. ANY hit on the obstacle (e.g. solid end-stop plate
+    or cross pin blocking the bore) returns False so real blockers stay `red`.
+    """
+    tris_b = cud.get("tris")
+    if tris_b is None or len(tris_b) == 0:
+        return False
+    bmin_a, bmax_a = ud["bounds"]
+    bmin_b, bmax_b = cud["bounds"]
+    ext_a = bmax_a - bmin_a
+    ext_b = bmax_b - bmin_b
+    d = np.asarray(rdir, dtype=np.float64)
+    dn = float(np.linalg.norm(d))
+    if dn < 1e-8:
+        return False
+    d = d / dn
+    ax = int(np.argmax(np.abs(d)))
+    if abs(float(d[ax])) < 0.98:
+        return False
+    k1 = (ax + 1) % 3
+    k2 = (ax + 2) % 3
+    len_a = float(ext_a[ax])
+    cross_1 = float(ext_a[k1])
+    cross_2 = float(ext_a[k2])
+    max_cross = max(cross_1, cross_2)
+    min_cross = max(1e-6, min(cross_1, cross_2))
+    # Must be an elongated shaft/rod with roughly circular/square cross-section
+    if max_cross < 1.0 or (len_a / max_cross) < 3.0 or (max_cross / min_cross) > 1.35:
+        return False
+    # Obstacle must surround the shaft in both perpendicular axes (not an adjacent side plate)
+    if (
+        float(bmin_b[k1]) > float(bmin_a[k1]) - 0.25
+        or float(bmax_b[k1]) < float(bmax_a[k1]) + 0.25
+        or float(bmin_b[k2]) > float(bmin_a[k2]) - 0.25
+        or float(bmax_b[k2]) < float(bmax_a[k2]) + 0.25
+    ):
+        return False
+    # Fire 5 core rays (centerline + 4 points at 0.35*diameter offset) across obstacle axial span
+    c_a = 0.5 * (bmin_a + bmax_a)
+    r_core = 0.25 * min_cross
+    ax_lo = min(float(bmin_a[ax]), float(bmin_b[ax])) - 5.0
+    ax_hi = max(float(bmax_a[ax]), float(bmax_b[ax])) + 5.0
+    offsets_perp = ((0.0, 0.0), (r_core, 0.0), (-r_core, 0.0), (0.0, r_core), (0.0, -r_core))
+    starts = np.zeros((5, 3), dtype=np.float64)
+    ends = np.zeros((5, 3), dtype=np.float64)
+    for i, (o1, o2) in enumerate(offsets_perp):
+        starts[i, ax] = ax_lo
+        starts[i, k1] = float(c_a[k1]) + o1
+        starts[i, k2] = float(c_a[k2]) + o2
+        ends[i, ax] = ax_hi
+        ends[i, k1] = float(c_a[k1]) + o1
+        ends[i, k2] = float(c_a[k2]) + o2
+    from .geometry_checks import _segments_intersect_triangles_vec
+    return not _segments_intersect_triangles_vec(starts, ends, tris_b, eps=1e-5)
+
+
 def _prefix_cache_lock(cache_dir: Path, file_hash: str) -> threading.Lock:
     key = str((cache_dir / file_hash).resolve())
     with _PREFIX_CACHE_LOCKS_GUARD:
@@ -233,7 +296,6 @@ def compute_step_state_hash(
         "parser_version": PARSER_VERSION,
         "granularity": granularity,
         "variant_id": variant_id,
-        "sequence_source": sequence_source,
         "settings": {
             "up_axis": settings.up_axis,
             "build_axis": settings.build_axis,
@@ -265,6 +327,8 @@ def compute_step_state_hash(
         ],
         "steps": [step.model_dump(mode="json") for step in steps],
     }
+    if sequence_source is not None:
+        payload["sequence_source"] = sequence_source
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -364,7 +428,8 @@ def compute_simulation_badge(
             sequence_complete=report.sequence_complete,
             physical_verification_complete=report.physical_verification_complete,
         )
-    unchecked_count = len(getattr(report, "unchecked_items", []) or [])
+    unchecked_items = list(getattr(report, "unchecked_items", []) or [])
+    unchecked_count = len(unchecked_items)
     if report.verdict == "amber" or unchecked_count > 0:
         return SimulationBadge(
             status="passed_with_unchecked",
@@ -375,6 +440,7 @@ def compute_simulation_badge(
             simulator_version=report.simulator_version,
             verdict=report.verdict,
             assumptions=report.assumptions,
+            unchecked_items=unchecked_items,
             timestamp=report.timestamp or None,
             sequence_complete=report.sequence_complete,
             physical_verification_complete=report.physical_verification_complete,
@@ -408,6 +474,7 @@ def simulate_sequence(
     cancel_check: Optional[Callable[[], bool]] = None,
     variant_id: Optional[str] = None,
     up_axis: Optional[str] = None,
+    sequence_source: Optional[str] = None,
 ) -> SimulationReport:
     """Run independent kinematic simulation across all steps using full-resolution meshes."""
     return _simulate_sequence_impl(
@@ -424,6 +491,7 @@ def simulate_sequence(
         cancel_check=cancel_check,
         variant_id=variant_id,
         up_axis=up_axis,
+        sequence_source=sequence_source,
     )
 
 
@@ -445,6 +513,7 @@ def _simulate_sequence_impl(
     cancel_check: Optional[Callable[[], bool]] = None,
     variant_id: Optional[str] = None,
     up_axis: Optional[str] = None,
+    sequence_source: Optional[str] = None,
 ) -> SimulationReport:
     t_start = time.perf_counter()
     eff_settings = settings or ProjectSettings()
@@ -605,12 +674,19 @@ def _simulate_sequence_impl(
                     pts = cm.sample(n_samp, seed=42) if supports_seed else cm.sample(n_samp)
                     tris_arr = np.asarray(cm.triangles, dtype=np.float64)
                     tri_bounds = (tris_arr.min(axis=1), tris_arr.max(axis=1)) if len(tris_arr) > 0 else (np.zeros((0, 3)), np.zeros((0, 3)))
+                    if len(tris_arr) > 0:
+                        _tn = np.cross(tris_arr[:, 1] - tris_arr[:, 0], tris_arr[:, 2] - tris_arr[:, 0])
+                        _tn_l = np.linalg.norm(_tn, axis=1, keepdims=True)
+                        tri_normals = _tn / np.maximum(1e-12, _tn_l)
+                    else:
+                        tri_normals = np.zeros((0, 3), dtype=np.float64)
                     bmin, bmax = np.asarray(cm.bounds[0], dtype=np.float64), np.asarray(cm.bounds[1], dtype=np.float64)
                     min_thick = max(0.5, float(np.min(np.maximum(0.5, bmax - bmin))))
                     unit_data[u.id] = {
                         "mesh": cm,
                         "tris": tris_arr,
                         "tri_bounds": tri_bounds,
+                        "tri_normals": tri_normals,
                         "bounds": (bmin, bmax),
                         "pts": np.asarray(pts, dtype=np.float64),
                         "tree": cKDTree(pts) if len(pts) else None,
@@ -623,6 +699,7 @@ def _simulate_sequence_impl(
                         "mesh": trimesh.Trimesh(),
                         "tris": np.zeros((0, 3, 3), dtype=np.float64),
                         "tri_bounds": (np.zeros((0, 3)), np.zeros((0, 3))),
+                        "tri_normals": np.zeros((0, 3), dtype=np.float64),
                         "bounds": (np.zeros(3), np.zeros(3)),
                         "pts": np.zeros((0, 3), dtype=np.float64),
                         "tree": None,
@@ -633,6 +710,7 @@ def _simulate_sequence_impl(
                     "mesh": cm if cm is not None else trimesh.Trimesh(),
                     "tris": np.zeros((0, 3, 3), dtype=np.float64),
                     "tri_bounds": (np.zeros((0, 3)), np.zeros((0, 3))),
+                    "tri_normals": np.zeros((0, 3), dtype=np.float64),
                     "bounds": (np.zeros(3), np.zeros(3)),
                     "pts": np.zeros((0, 3), dtype=np.float64),
                     "tree": None,
@@ -904,7 +982,12 @@ def _simulate_sequence_impl(
             total_pairs_checked += len(placed_ids)
             kept_pairs_checked += len(cand_uids)
 
-            intended_map = {cuid: _intended_joint_pair(uid, cuid, eff_settings) for cuid in cand_uids}
+            intended_map = {}
+            for cuid in cand_uids:
+                pair_info = _intended_joint_pair(uid, cuid, eff_settings)
+                if not pair_info[0] and _is_geometric_coaxial_bore_fit(ud, unit_data[cuid], rdir):
+                    pair_info = (True, False, "coaxial_bore")
+                intended_map[cuid] = pair_info
             # Check if start of explode_dist is already colliding -> explode_too_short
             start_off = np.array(segs[0].start_offset, dtype=np.float64)
             explode_too_short = False
@@ -979,7 +1062,11 @@ def _simulate_sequence_impl(
                                 tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
                             )
                             if not hit_now and near_miss and not is_final_seated:
-                                hit_now = _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off, seg_dir)
+                                hit_now = _coplanar_sliding_overlap(
+                                    ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], off, seg_dir,
+                                    tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
+                                    tri_normals_a=ud.get("tri_normals"), tri_normals_b=cud.get("tri_normals"),
+                                )
                             if not hit_now and len(ud["pts"]) > 0:
                                 pt_c = 0.5 * (ud["bounds"][0] + ud["bounds"][1]) + off
                                 cont_state = _point_containment_state(pt_c, cud["mesh"], cud["tris"], cud["bounds"])
@@ -1015,7 +1102,11 @@ def _simulate_sequence_impl(
                                                 ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=cand_off,
                                                 tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
                                             )
-                                            and not _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], cand_off, seg_dir)
+                                            and not _coplanar_sliding_overlap(
+                                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], cand_off, seg_dir,
+                                                tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
+                                                tri_normals_a=ud.get("tri_normals"), tri_normals_b=cud.get("tri_normals"),
+                                            )
                                         ):
                                             break
                                         hi *= 2.0
@@ -1033,7 +1124,11 @@ def _simulate_sequence_impl(
                                                 ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], offset_a=cand_off,
                                                 tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
                                             )
-                                            or _coplanar_sliding_overlap(ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], cand_off, seg_dir)
+                                            or _coplanar_sliding_overlap(
+                                                ud["tris"], ud["bounds"], cud["tris"], cud["bounds"], cand_off, seg_dir,
+                                                tri_bounds_a=ud.get("tri_bounds"), tri_bounds_b=cud.get("tri_bounds"),
+                                                tri_normals_a=ud.get("tri_normals"), tri_normals_b=cud.get("tri_normals"),
+                                            )
                                         ):
                                             lo = mid
                                         else:
@@ -1055,8 +1150,18 @@ def _simulate_sequence_impl(
                 confidence = "guessed"
 
             # Single tolerance policy verdict
-            if max_retract > fit_tol or max_local_pen > fit_tol:
+            all_hits_non_watertight = bool(hit_uids) and all(
+                not unit_data[h]["mesh"].is_watertight for h in hit_uids if h in unit_data
+            )
+            flush_non_wt_contact = (
+                max_retract == 0.0
+                and not explode_too_short
+                and all_hits_non_watertight
+            )
+            if max_retract > fit_tol or (max_local_pen > fit_tol and not flush_non_wt_contact):
                 verdict: Literal["green", "amber", "red"] = "red"
+            elif flush_non_wt_contact and max_local_pen > fit_tol:
+                verdict = "amber"
             elif intended_joint_hit and intended_joint_pen > fit_tol and intended_joint_confirmed:
                 verdict = "red"
             elif intended_joint_hit and intended_joint_pen > fit_tol:
@@ -1329,7 +1434,13 @@ def _simulate_sequence_impl(
                 for uid, reason in sorted(geometry_exemptions.items())
             ],
         ],
-        step_state_hash=compute_step_state_hash(tree, steps, eff_settings, variant_id=variant_id),
+        step_state_hash=compute_step_state_hash(
+            tree,
+            steps,
+            eff_settings,
+            variant_id=variant_id,
+            sequence_source=sequence_source,
+        ),
         fit_tolerance_mm=fit_tol,
         tolerance_mm=contact_tol,
         verdict=overall,

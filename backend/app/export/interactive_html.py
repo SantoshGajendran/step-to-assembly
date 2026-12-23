@@ -58,7 +58,8 @@ def export_interactive_html(
                     "f": m.faces.ravel().tolist(),
                 }
 
-    leaves = _collect_leaves(result.tree)
+    suppressed = set(result.settings.suppressed_leaf_ids or [])
+    leaves = [l for l in _collect_leaves(result.tree) if l.id not in suppressed]
     instances = [
         {"id": l.id, "part_no": l.part_no, "step_name": l.step_name, "mesh_id": l.mesh_id, "transform": l.transform}
         for l in leaves
@@ -94,7 +95,9 @@ def export_interactive_html(
     )
 
     three_path = _find_three_module_path()
-    three_b64 = base64.b64encode(three_path.read_bytes()).decode("ascii") if three_path else ""
+    if three_path is None:
+        raise RuntimeError("Interactive HTML export requires Three.js (three.module.js not found).")
+    three_b64 = base64.b64encode(three_path.read_bytes()).decode("ascii")
     safe_title = html_lib.escape(result.assembly_name)
     sim_badge = compute_simulation_badge(
         result.tree,

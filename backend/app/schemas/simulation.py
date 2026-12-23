@@ -77,6 +77,7 @@ class SimulationBadge(BaseModel):
     simulator_version: str = SIMULATOR_VERSION
     verdict: Optional[Literal["green", "amber", "red"]] = None
     assumptions: list[str] = Field(default_factory=list)
+    unchecked_items: list[dict] = Field(default_factory=list)
     timestamp: Optional[str] = None
     sequence_complete: Optional[bool] = None
     physical_verification_complete: Optional[bool] = None

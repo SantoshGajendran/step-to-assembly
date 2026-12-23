@@ -133,7 +133,10 @@ def upload_step(file: UploadFile = File(...)):
                     raise
 
     job_id = str(uuid.uuid4())[:8]
-    snap = job_mgr.register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued"))
+    snap = job_mgr.register_job(
+        JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued"),
+        file_hash=file_hash,
+    )
     executor.submit(run_job_fn, job_id, dest)
     return snap
 
@@ -149,8 +152,16 @@ async def import_sample(filename: str = "MD3400-1-V2.STEP"):
     sample_path = samples_dir / Path(filename).name
     if not sample_path.exists():
         raise HTTPException(status_code=404, detail=f"Sample not found: {filename}")
+    sample_hasher = hashlib.sha256()
+    with open(sample_path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            sample_hasher.update(chunk)
+    sample_file_hash = sample_hasher.hexdigest()[:16]
     job_id = str(uuid.uuid4())[:8]
-    snap = job_mgr.register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued"))
+    snap = job_mgr.register_job(
+        JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued"),
+        file_hash=sample_file_hash,
+    )
     executor.submit(run_job_fn, job_id, sample_path)
     return snap
 
@@ -230,7 +241,10 @@ def import_stepasm_bundle(file: UploadFile = File(...)):
             atomic_write_bytes(cache_dir / file_hash / "thumb.png", thumb_bytes)
 
     job_id = str(uuid.uuid4())[:8]
-    snap = job_mgr.register_job(JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued bundle import"))
+    snap = job_mgr.register_job(
+        JobStatus(job_id=job_id, status="queued", progress=0.0, stage="Queued bundle import"),
+        file_hash=file_hash,
+    )
     executor.submit(run_job_fn, job_id, dest_step)
     return snap
 
@@ -470,7 +484,6 @@ def preview_orient_project(file_hash: str, req: OrientRequest):
     old_up = req.prev_up_axis
     new_up = req.next_up_axis
     base_settings = req.settings or raw_result.settings
-    r_delta = rotation_matrix_for_up_axis(new_up) @ rotation_matrix_for_up_axis(old_up).T
 
     hydrated = apply_up_axis_to_result(raw_result.model_copy(update={"project_file_path": str(proj_path)}), new_up)
     rot_steps, rot_rec, _, rot_settings = rotate_project_state(

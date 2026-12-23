@@ -335,11 +335,14 @@ def get_part_classifications(file_hash: str):
                 continue
 
     rep_by_part: dict[str, AssemblyNode] = {}
+    count_by_part: dict[str, int] = {}
     for leaf in leaves:
-        if leaf.part_no and leaf.part_no not in rep_by_part:
-            rep_by_part[leaf.part_no] = leaf
+        if leaf.part_no:
+            count_by_part[leaf.part_no] = count_by_part.get(leaf.part_no, 0) + 1
+            if leaf.part_no not in rep_by_part:
+                rep_by_part[leaf.part_no] = leaf
 
-    # Classify each part once and build confirmed-only reference pool for shape similarity
+    # Classify each part once (using B-Rep form + instance count + metadata) and build confirmed-only ref pool
     classifications: dict[str, dict] = {}
     confirmed_refs: list[dict] = []
     fp_by_part: dict[str, dict] = {}
@@ -347,29 +350,42 @@ def get_part_classifications(file_hash: str):
     for b in result.top_level_bom:
         pn = b.part_no
         rep = rep_by_part.get(pn)
+        feat = get_cached_brep_features(rep.mesh_id, cache_dir=cache_dir) if (rep and rep.mesh_id) else None
+        local_bbox = (rep.bbox.min, rep.bbox.max) if (rep and rep.bbox is not None) else None
+        bbox_dims = (
+            (
+                abs(float(local_bbox[1][0]) - float(local_bbox[0][0])),
+                abs(float(local_bbox[1][1]) - float(local_bbox[0][1])),
+                abs(float(local_bbox[1][2]) - float(local_bbox[0][2])),
+            )
+            if local_bbox is not None
+            else None
+        )
         cls_res = classify_part_with_evidence(
             pn,
             b.step_name,
             role_overrides=result.settings.role_overrides,
             override_rows=override_rows,
             extracted_metadata=rep.extracted_metadata if rep else None,
+            part_type_overrides=getattr(result.settings, "part_type_overrides", None),
+            brep_features=feat,
+            bbox_dims=bbox_dims,
+            volume_mm3=float(rep.volume_mm3 or 0.0) if rep else 0.0,
+            instance_count=max(int(b.qty or 1), int(count_by_part.get(pn, 1))),
         )
         classifications[pn] = cls_res
-        if rep and rep.mesh_id:
-            feat = get_cached_brep_features(rep.mesh_id, cache_dir=cache_dir)
-            if feat is not None:
-                local_bbox = (rep.bbox.min, rep.bbox.max) if rep.bbox is not None else None
-                fp = compute_shape_fingerprint(feat, local_bbox=local_bbox)
-                fp_by_part[pn] = fp
-                if cls_res.get("confirmed") is True:
-                    confirmed_refs.append({
-                        "part_no": pn,
-                        "mesh_id": rep.mesh_id,
-                        "part_type": cls_res["part_type"],
-                        "assembly_role": cls_res["assembly_role"],
-                        "confirmed": True,
-                        "fingerprint": fp,
-                    })
+        if rep and rep.mesh_id and feat is not None:
+            fp = compute_shape_fingerprint(feat, local_bbox=local_bbox)
+            fp_by_part[pn] = fp
+            if cls_res.get("confirmed") is True:
+                confirmed_refs.append({
+                    "part_no": pn,
+                    "mesh_id": rep.mesh_id,
+                    "part_type": cls_res["part_type"],
+                    "assembly_role": cls_res["assembly_role"],
+                    "confirmed": True,
+                    "fingerprint": fp,
+                })
 
     items: list[dict] = []
     for b in result.top_level_bom:
@@ -381,6 +397,7 @@ def get_part_classifications(file_hash: str):
         items.append({
             "part_no": pn,
             "step_name": b.step_name,
+            "instance_count": max(int(b.qty or 1), int(count_by_part.get(pn, 1))),
             **cls_res,
             "similarity_suggestion": sim_suggestion,
         })
@@ -553,6 +570,8 @@ def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
                 result.tree,
                 req.existing_steps,
                 effective_settings,
+                variant_id=req.variant_id,
+                sequence_source=("recorded" if req.existing_steps else "automatic"),
             ),
         )
         provenance = SequenceProvenance(
@@ -686,6 +705,8 @@ def start_auto_record_job(file_hash: str, req: AutoRecordRequest):
                 "joints_total_count": out.get("joints_total_count", 0),
                 "forced_precedence": out.get("forced_precedence", []),
                 "deadlock_sccs": out.get("deadlock_sccs", []),
+                "precedence_dag": out.get("precedence_dag"),
+                "simulation_skipped": bool(out.get("simulation_skipped", False)),
             }
         return {"result": updated_res, "stage": f"Auto-recorded {len(steps_objs)} steps"}
 

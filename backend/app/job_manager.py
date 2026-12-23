@@ -14,6 +14,9 @@ from typing import Optional
 
 from .models import JobStatus, SimulationReport
 
+_PENDING_CANCEL_TTL_SEC = 60.0
+_PENDING_CANCEL_MAX = 512
+
 
 class JobManager:
     """Centralized thread-safe registry for background jobs, metadata, and project RWLocks."""
@@ -24,8 +27,11 @@ class JobManager:
         self.jobs_lock = threading.RLock()
         self.jobs: dict[str, JobStatus] = {}
         self.job_timestamps: dict[str, float] = {}
+        self.job_file_hashes: dict[str, str] = {}
         self.cancelled_jobs: set[str] = set()
         self.stop_use_best_jobs: set[str] = set()
+        self.pending_cancels: OrderedDict[str, float] = OrderedDict()
+        self.pending_stop_use_best: OrderedDict[str, float] = OrderedDict()
         self.auto_record_meta: dict[str, dict] = {}
         self.simulate_reports: OrderedDict[str, SimulationReport] = OrderedDict()
         self.auto_fix_results: OrderedDict[str, dict] = OrderedDict()
@@ -61,16 +67,27 @@ class JobManager:
         for jid in expired:
             self.jobs.pop(jid, None)
             self.job_timestamps.pop(jid, None)
+            self.job_file_hashes.pop(jid, None)
             self.auto_record_meta.pop(jid, None)
             self.cancelled_jobs.discard(jid)
             self.stop_use_best_jobs.discard(jid)
 
-    def register_job(self, job: JobStatus) -> JobStatus:
+    def register_job(self, job: JobStatus, file_hash: Optional[str] = None) -> JobStatus:
         now = time.monotonic()
         with self.jobs_lock:
             self.prune_old_jobs_locked(now)
+            self._prune_pending_locked(now, self.pending_cancels)
+            self._prune_pending_locked(now, self.pending_stop_use_best)
             self.jobs[job.job_id] = job
             self.job_timestamps[job.job_id] = now
+            if file_hash:
+                self.job_file_hashes[job.job_id] = file_hash
+            if job.job_id in self.pending_cancels:
+                self.pending_cancels.pop(job.job_id, None)
+                self.cancelled_jobs.add(job.job_id)
+            if job.job_id in self.pending_stop_use_best:
+                self.pending_stop_use_best.pop(job.job_id, None)
+                self.stop_use_best_jobs.add(job.job_id)
             return job.model_copy(deep=True)
 
     def update_job(self, job_id: str, **updates) -> None:
@@ -95,12 +112,32 @@ class JobManager:
                 if j.status not in {"done", "error", "cancelled"}:
                     if j.result and getattr(j.result, "file_hash", None):
                         out.add(j.result.file_hash)
+                    fh = self.job_file_hashes.get(j.job_id)
+                    if fh:
+                        out.add(fh)
                     out.add(j.job_id)
             return out
 
+    @staticmethod
+    def _prune_pending_locked(now: float, pending: OrderedDict[str, float]) -> None:
+        expired = [jid for jid, ts in pending.items() if (now - ts) > _PENDING_CANCEL_TTL_SEC]
+        for jid in expired:
+            pending.pop(jid, None)
+        while len(pending) > _PENDING_CANCEL_MAX:
+            pending.popitem(last=False)
+
     def cancel_job(self, job_id: str) -> None:
+        now = time.monotonic()
         with self.jobs_lock:
-            self.cancelled_jobs.add(job_id)
+            job = self.jobs.get(job_id)
+            if job is not None:
+                if job.status not in {"done", "error", "cancelled"}:
+                    self.cancelled_jobs.add(job_id)
+                return
+            self._prune_pending_locked(now, self.pending_cancels)
+            self.pending_cancels[job_id] = now
+            self.pending_cancels.move_to_end(job_id)
+            self._prune_pending_locked(now, self.pending_cancels)
 
     def is_job_cancelled(self, job_id: str) -> bool:
         with self.jobs_lock:
@@ -110,10 +147,21 @@ class JobManager:
         with self.jobs_lock:
             self.cancelled_jobs.discard(job_id)
             self.stop_use_best_jobs.discard(job_id)
+            self.pending_cancels.pop(job_id, None)
+            self.pending_stop_use_best.pop(job_id, None)
 
     def request_stop_use_best(self, job_id: str) -> None:
+        now = time.monotonic()
         with self.jobs_lock:
-            self.stop_use_best_jobs.add(job_id)
+            job = self.jobs.get(job_id)
+            if job is not None:
+                if job.status not in {"done", "error", "cancelled"}:
+                    self.stop_use_best_jobs.add(job_id)
+                return
+            self._prune_pending_locked(now, self.pending_stop_use_best)
+            self.pending_stop_use_best[job_id] = now
+            self.pending_stop_use_best.move_to_end(job_id)
+            self._prune_pending_locked(now, self.pending_stop_use_best)
 
     def is_job_stop_use_best(self, job_id: str) -> bool:
         with self.jobs_lock:

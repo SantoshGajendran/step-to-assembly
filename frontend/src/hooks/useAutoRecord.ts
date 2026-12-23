@@ -211,9 +211,14 @@ export function useAutoRecord(deps: AutoRecordDeps) {
           setDeadlockSccs(Array.isArray(meta.deadlock_sccs) ? meta.deadlock_sccs : []);
           setPrecedenceDag(meta.precedence_dag ?? null);
           const unres = Number(meta.unresolved_count ?? diags.filter((d) => d.severity !== 'info').length);
+          const simSkipped = Boolean(meta.simulation_skipped);
           setValidationNote(
             unres === 0
-              ? `Auto-Recorded (${meta.selected_strategy || effStrategy}): 0 unresolved issues.`
+              ? simSkipped
+                ? `Auto-Recorded (${meta.selected_strategy || effStrategy}): 0 heuristic issues (physics simulation skipped — run Verify to simulate).`
+                : `Auto-Recorded (${meta.selected_strategy || effStrategy}): 0 unresolved issues.`
+              : simSkipped
+              ? `Auto-Recorded (${meta.selected_strategy || effStrategy}): ${unres} unresolved root issue(s) (physics simulation skipped — run Verify to simulate).`
               : `Auto-Recorded (${meta.selected_strategy || effStrategy}): ${unres} unresolved root issue(s).`
           );
         }
